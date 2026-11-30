@@ -3,11 +3,15 @@ appId: com.logseq.logseq
 ---
 - launchApp
 - tapOn:
-    id: button.sidebar
+    id: "button.sidebar"
 - tapOn:
-    id: link.sidebar.flashcards
+    id: "link.sidebar.flashcards"
 - assertVisible:
     id: menu.flashcards.deck
+- assertNotVisible:
+    id: 'sync\.(connected|disconnected|failed)'
+- assertNotVisible:
+    id: button.journal-calendar
 - tapOn:
     id: button.flashcards.deck.add
 - tapOn:
@@ -24,6 +28,8 @@ appId: com.logseq.logseq
     id: button.flashcards.deck.create
 - tapOn:
     id: button.flashcards.deck.create
+- assertNotVisible:
+    id: field.flashcards.deck.name
 - assertVisible: No cards due
 - assertVisible:
     id: menu.flashcards.deck
@@ -57,9 +63,9 @@ appId: com.logseq.logseq
 - stopApp
 - launchApp
 - tapOn:
-    id: button.sidebar
+    id: "button.sidebar"
 - tapOn:
-    id: link.sidebar.flashcards
+    id: "link.sidebar.flashcards"
 - tapOn:
     id: menu.flashcards.deck
 - assertVisible: Project reference cards

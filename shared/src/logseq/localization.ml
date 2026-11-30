@@ -2,6 +2,7 @@
 let dictionaries = [
   ("af", [
     ("Create new block", "Skep 'n nuwe blok");
+    ("Line break", "Reëlbreuk");
     ("Back", "Terug");
     ("Close", "Sluit");
     ("Rename page", "Hernoem");
@@ -237,7 +238,17 @@ let dictionaries = [
     ("value", "Waarde")
   ]);
   ("ar", [
+    ("Available tabs", "علامات التبويب المتاحة");
+    ("Journals and Graphs are always available. Use the arrows to reorder tabs.", "اليوميات والرسوم البيانية متاحتان دائمًا. استخدم الأسهم لإعادة ترتيب علامات التبويب.");
+    ("Move tab down", "نقل علامة التبويب إلى أسفل");
+    ("Move tab up", "نقل علامة التبويب إلى أعلى");
+    ("Tabs", "علامات التبويب");
+    ("Tabs actions", "إجراءات علامات التبويب");
+    ("Visible tabs", "علامات التبويب الظاهرة");
+    ("{1}, off", "{1}، مخفي");
+    ("{1}, on", "{1}، ظاهر");
     ("Create new block", "إنشاء كتلة جديدة");
+    ("Line break", "سطر جديد");
     ("Back", "رجوع");
     ("Close", "إغلاق");
     ("Rename page", "إعادة تسمية");
@@ -474,6 +485,7 @@ let dictionaries = [
   ]);
   ("ca", [
     ("Create new block", "Crear bloc nou");
+    ("Line break", "Salt de línia");
     ("Back", "Enrere");
     ("Close", "Tanca");
     ("Rename page", "Reanomenar");
@@ -710,6 +722,7 @@ let dictionaries = [
   ]);
   ("cs", [
     ("Create new block", "Vytvořit nový blok");
+    ("Line break", "Zalomení řádku");
     ("Back", "Zpět");
     ("Close", "Zavřít");
     ("Rename page", "Přejmenovat");
@@ -946,6 +959,7 @@ let dictionaries = [
   ]);
   ("de", [
     ("Create new block", "Neuen Block erstellen");
+    ("Line break", "Zeilenumbruch");
     ("Back", "Zurück");
     ("Close", "Schließen");
     ("Rename page", "Umbenennen");
@@ -1182,6 +1196,7 @@ let dictionaries = [
   ]);
   ("en", [
     ("Create new block", "Create new block");
+    ("Line break", "Line break");
     ("Back", "Back");
     ("Close", "Close");
     ("Rename page", "Rename");
@@ -1434,6 +1449,7 @@ let dictionaries = [
   ]);
   ("es", [
     ("Create new block", "Crear bloque nuevo");
+    ("Line break", "Salto de línea");
     ("Back", "Ir hacia atrás");
     ("Close", "Cerrar");
     ("Rename page", "Renombrar");
@@ -1670,6 +1686,7 @@ let dictionaries = [
   ]);
   ("fa", [
     ("Create new block", "بلوک جدید");
+    ("Line break", "شکستن خط");
     ("Back", "بازگشت");
     ("Close", "بستن");
     ("Rename page", "تغییر نام");
@@ -1906,6 +1923,7 @@ let dictionaries = [
   ]);
   ("fr", [
     ("Create new block", "Créer un nouveau bloc");
+    ("Line break", "Saut de ligne");
     ("Back", "Retour en arrière");
     ("Close", "Fermer");
     ("Rename page", "Renommer");
@@ -2142,6 +2160,7 @@ let dictionaries = [
   ]);
   ("id", [
     ("Create new block", "Buat blok baru");
+    ("Line break", "Baris baru");
     ("Back", "Kembali");
     ("Close", "Tutup");
     ("Rename page", "Ganti nama");
@@ -2378,6 +2397,7 @@ let dictionaries = [
   ]);
   ("it", [
     ("Create new block", "Crea un nuovo blocco");
+    ("Line break", "Interruzione di riga");
     ("Back", "Indietro");
     ("Close", "Chiudi");
     ("Rename page", "Rinomina");
@@ -2614,6 +2634,7 @@ let dictionaries = [
   ]);
   ("ja", [
     ("Create new block", "新しいブロック");
+    ("Line break", "改行");
     ("Back", "戻る");
     ("Close", "閉じる");
     ("Rename page", "名前を変更");
@@ -2850,6 +2871,7 @@ let dictionaries = [
   ]);
   ("ko", [
     ("Create new block", "블록 만들기");
+    ("Line break", "줄바꿈");
     ("Back", "뒤로");
     ("Close", "닫기");
     ("Rename page", "이름 변경");
@@ -3086,6 +3108,7 @@ let dictionaries = [
   ]);
   ("nb-no", [
     ("Create new block", "Opprett ny blokk");
+    ("Line break", "Linjeskift");
     ("Back", "Tilbake");
     ("Close", "Lukk");
     ("Rename page", "Gi nytt navn");
@@ -3322,6 +3345,7 @@ let dictionaries = [
   ]);
   ("nl", [
     ("Create new block", "Maak nieuw blok");
+    ("Line break", "Regeleinde");
     ("Back", "Terug");
     ("Close", "Sluiten");
     ("Rename page", "Hernoemen");
@@ -3558,6 +3582,7 @@ let dictionaries = [
   ]);
   ("pl", [
     ("Create new block", "Utwórz nowy blok");
+    ("Line break", "Podział wiersza");
     ("Back", "Wstecz");
     ("Close", "Zamknij");
     ("Rename page", "Zmień nazwę");
@@ -3794,6 +3819,7 @@ let dictionaries = [
   ]);
   ("pt-br", [
     ("Create new block", "Criar novo bloco");
+    ("Line break", "Quebra de linha");
     ("Back", "Voltar");
     ("Close", "Fechar");
     ("Rename page", "Renomear");
@@ -4030,6 +4056,7 @@ let dictionaries = [
   ]);
   ("pt-pt", [
     ("Create new block", "Criar novo bloco");
+    ("Line break", "Quebra de linha");
     ("Back", "Voltar");
     ("Close", "Fechar");
     ("Rename page", "Renomear");
@@ -4266,6 +4293,7 @@ let dictionaries = [
   ]);
   ("ru", [
     ("Create new block", "Создать новый блок");
+    ("Line break", "Перенос строки");
     ("Back", "Назад");
     ("Close", "Закрыть");
     ("Rename page", "Переименовать");
@@ -4502,6 +4530,7 @@ let dictionaries = [
   ]);
   ("sk", [
     ("Create new block", "Vytvoriť nový blok");
+    ("Line break", "Zalomenie riadku");
     ("Back", "Späť");
     ("Close", "Zavrieť");
     ("Rename page", "Premenovať");
@@ -4738,6 +4767,7 @@ let dictionaries = [
   ]);
   ("tr", [
     ("Create new block", "Yeni blok oluştur");
+    ("Line break", "Satır sonu");
     ("Back", "Geri");
     ("Close", "Kapat");
     ("Rename page", "Yeniden adlandır");
@@ -4981,6 +5011,7 @@ let dictionaries = [
   ]);
   ("uk", [
     ("Create new block", "Створити новий блок");
+    ("Line break", "Розрив рядка");
     ("Back", "Повернутися");
     ("Close", "Закрити");
     ("Rename page", "Перейменувати");
@@ -5224,6 +5255,7 @@ let dictionaries = [
   ]);
   ("vi", [
     ("Create new block", "Tạo khối mới");
+    ("Line break", "Xuống dòng");
     ("Back", "Quay lại");
     ("Close", "Đóng");
     ("Back", "Quay lại");
@@ -5267,8 +5299,78 @@ let dictionaries = [
     ("Yesterday", "Hôm qua");
     ("month", "tháng")
   ]);
+  (* Simplified Chinese has one catalog. Locale ids such as zh-cn and zh-Hans resolve to zh-CN. *)
   ("zh-CN", [
+    ("Edit Profile", "编辑个人资料");
+    ("Home", "首页");
+    ("Tasks", "任务");
+    ("No tasks to show", "暂无任务");
+    ("Notifications", "通知");
+    ("Unread notifications", "有未读通知");
+    ("Unread", "未读");
+    ("Add reaction", "添加表情回应");
+    ("Add reaction {1}", "添加表情回应 {1}");
+    ("Remove reaction {1}", "移除表情回应 {1}");
+    ("Search all emoji", "搜索所有表情");
+    ("Add comment", "添加评论");
+    ("Show comments", "展开评论");
+    ("Hide comments", "收起评论");
+    ("Reply", "回复");
+    ("Graph member", "图谱成员");
+    ("No comments yet", "暂无评论");
+    ("Write a comment", "写评论");
+    ("Post comment", "发送评论");
+    ("Commented", "评论了");
+    ("Reacted", "回应了");
+    ("Mark all as read", "全部标为已读");
+    ("Only show the past month", "仅显示最近一个月");
+    ("No notifications", "暂无通知");
+    ("Enable system notifications", "启用系统通知");
+    ("System notifications", "系统通知");
+    ("Reactions", "表情回应");
+    ("Turn off system notifications", "关闭系统通知");
+    ("This activity is unavailable", "此条动态已无法打开");
+    ("This discussion is unavailable", "此讨论已无法打开");
+    ("System notifications are unavailable", "系统通知暂不可用");
+    ("This build does not support system notifications", "此版本不支持系统通知");
+    ("Sign in to manage system notifications", "请登录后管理系统通知");
+    ("This sync server does not support system notifications", "当前同步服务器不支持系统通知");
+    ("Allow notifications in system settings", "请在系统设置中允许通知");
+    ("Recent", "最近");
+    ("Upcoming", "即将到来");
+    ("No upcoming tasks", "暂无即将到来的任务");
+    ("Task options", "任务选项");
+    ("Time range", "时间范围");
+    ("One week", "一周");
+    ("One month", "一个月");
+    ("Three months", "三个月");
+    ("One year", "一年");
+    ("Repeat", "重复");
+    ("Does not repeat", "不重复");
+    ("Daily", "每天");
+    ("Weekly", "每周");
+    ("Monthly", "每月");
+    ("Yearly", "每年");
+    ("Custom repeat", "自定义重复");
+    ("Group by", "分组依据");
+    ("None", "无");
+    ("Page", "页面");
+    ("Sort pages", "页面排序方式");
+    ("Updated date", "更新日期");
+    ("Created date", "创建日期");
+    ("Sort tasks", "任务排序方式");
+    ("Scheduled date", "计划日期");
+    ("Page order", "页面内顺序");
+    ("Display", "显示样式");
+    ("Compact", "紧凑");
+    ("Expanded", "展开");
+    ("Show completed tasks", "显示已完成的任务");
+    ("Show past-dated tasks", "显示过去日期的任务");
+    ("Overdue", "已逾期");
+    ("Doing", "进行中");
+    ("Planned", "已计划");
     ("Create new block", "创建块");
+    ("Line break", "换行");
     ("Back", "返回");
     ("Close", "关闭");
     ("Rename page", "重命名");
@@ -5387,12 +5489,18 @@ let dictionaries = [
     ("Select a choice", "选择一个选项");
     ("Actions", "操作");
     ("Clear", "清空");
+    ("Time", "时间");
+    ("Mixed dates", "日期不同");
+    ("Choose a valid date and time", "请选择有效的日期和时间");
     ("Set value", "设置值");
     ("Open {1}", "打开 {1}");
     ("Create {1}", "创建 {1}");
     ("About", "关于");
     ("Account", "账户");
+    ("Incorrect password.", "密码不正确。");
+    ("Could not unlock the graph.", "无法解锁图谱。");
     ("Add attachment", "添加附件");
+    ("Add block", "添加块");
     ("Add graph", "添加图谱");
     ("Add sync graph", "添加同步图谱");
     ("Appearance", "外观");
@@ -5429,13 +5537,14 @@ let dictionaries = [
     ("Loading blocks…", "正在加载内容…");
     ("Move down", "下移");
     ("Move up", "上移");
+    ("More editor tools", "更多编辑工具");
     ("No graphs", "没有图谱");
     ("No results", "没有结果");
     ("No tagged nodes", "没有带此标签的内容");
     ("Open runtime log", "打开运行日志");
     ("Outdent", "减少缩进");
     ("Pages", "页面");
-    ("Photo", "拍照");
+    ("Photo", "照片");
     ("Photos", "照片");
     ("Plain text", "纯文本");
     ("Recent", "最近访问");
@@ -5456,37 +5565,24 @@ let dictionaries = [
     ("System", "跟随系统");
     ("Tabs", "标签页");
     ("Tag", "标签");
-    ("Version", "版本")
-  ]);
-  ("zh-cn", [
-    ("Create new block", "创建块");
+    ("Version", "版本");
     ("1 day ago", "1 天前");
     ("1 month ago", "1 个月前");
     ("1 week ago", "1 周前");
     ("1 year ago", "1 年前");
     ("3 days ago", "3 天前");
     ("3 months ago", "3 个月前");
-    ("About", "关于");
-    ("Account", "账户");
     ("Add property", "添加属性");
     ("Advanced", "高级");
     ("Again", "重来");
     ("All", "全部");
     ("All cards", "全部卡片");
-    ("Appearance", "外观");
-    ("Apply", "应用");
     ("Ascending", "升序");
-    ("Audio", "音频");
     ("Calculator", "计算器");
-    ("Cancel", "取消");
-    ("Capture", "速记");
     ("Check log", "查看日志");
     ("Checked", "已检查");
-    ("Close", "关闭");
     ("Collapse", "折叠");
     ("Commands", "命令");
-    ("Comment", "评论");
-    ("Comments", "评论");
     ("Community", "社区");
     ("Copy", "复制");
     ("Create", "创建");
@@ -5499,31 +5595,20 @@ let dictionaries = [
     ("Delete the local copy of \"{1}\" from this device?", "要从此设备删除“{1}”的本地副本吗？");
     ("Cloud copies are not deleted. Unsynced changes on this device will be lost.", "不会删除云端副本。此设备上未同步的更改将丢失。");
     ("Descending", "降序");
-    ("Done", "已完成");
     ("Easy", "简单");
-    ("Editor", "编辑器");
     ("Empty", "空");
     ("Errors only", "仅错误");
     ("Expand", "展开");
     ("False", "否");
-    ("Favorites", "收藏页面");
     ("File", "文件");
-    ("Files", "文件");
     ("Filters", "筛选条件");
-    ("Flashcards", "记忆卡片");
-    ("General", "常规");
     ("Good", "良好");
     ("Graph", "图谱");
     ("Graph name", "图谱名称");
-    ("Graphs", "图谱");
     ("Hard", "困难");
     ("Image link", "图片链接");
-    ("Indent", "缩进");
-    ("Journals", "日志");
     ("Label", "标签");
-    ("Language", "语言");
     ("Link", "链接");
-    ("Linked references", "转到注解");
     ("More", "更多");
     ("Name", "名称");
     ("Navigation", "移动");
@@ -5535,21 +5620,14 @@ let dictionaries = [
     ("Come back later or practice again now.", "稍后再来，或现在再次练习。");
     ("Number", "数字");
     ("Offline", "离线");
-    ("Outdent", "取消缩进");
     ("Page reference", "页面引用");
-    ("Pages", "页面");
-    ("Photo", "照片");
     ("Preparing", "加载中");
     ("Priority", "优先级");
     ("Property", "属性");
-    ("Recent", "最近使用");
     ("Refresh", "刷新");
     ("Remove", "移除");
     ("Remove filter", "移除筛选");
-    ("Revision", "修订");
     ("Scheduled", "计划日期");
-    ("Search", "搜索");
-    ("Settings", "设置");
     ("Share", "分享");
     ("Show more", "更多");
     ("Sign Out", "退出登录");
@@ -5557,9 +5635,6 @@ let dictionaries = [
     ("Status", "状态");
     ("Synced", "已同步");
     ("Syncing", "同步中");
-    ("System", "系统");
-    ("Tabs", "标签页");
-    ("Tag", "标签");
     ("Tagged nodes", "已标记节点");
     ("Tags", "标签");
     ("Text", "文本");
@@ -5572,7 +5647,6 @@ let dictionaries = [
     ("URL", "网址");
     ("Unselect", "取消选择");
     ("Untitled", "无标题");
-    ("Version", "版本");
     ("Yesterday", "昨天");
     ("after", "晚于");
     ("before", "早于");
@@ -5590,10 +5664,184 @@ let dictionaries = [
     ("search", "搜索");
     ("system", "跟随系统");
     ("title", "标题");
-    ("value", "值")
+    ("value", "值");
+    ("Add", "添加");
+    ("Add filter", "添加筛选");
+    ("Add sort", "添加排序");
+    ("Added to today", "已添加到今天");
+    ("Authentication", "身份验证");
+    ("Available tabs", "可用标签页");
+    ("Back to Settings", "返回设置");
+    ("Capture, sync, and review your notes anywhere.", "随时随地记录、同步和复习笔记。");
+    ("Card group", "卡片组");
+    ("Card group actions", "卡片组操作");
+    ("Card group name", "卡片组名称");
+    ("Categories", "分类");
+    ("Choose a graph", "选择图谱");
+    ("Choose an E2EE password for your encrypted graphs. Keep it safe; you will need it on other devices.", "为加密图谱设置端到端加密密码。请妥善保管，在其他设备上需要使用同一密码。");
+    ("Clear priority", "清除优先级");
+    ("Clear task status", "清除任务状态");
+    ("Close suggestions", "关闭建议");
+    ("Collapse {1}", "折叠 {1}");
+    ("Confirm E2EE password", "确认端到端加密密码");
+    ("Connected", "已连接");
+    ("Copy URL", "复制链接");
+    ("Copy reference", "复制引用");
+    ("Cut", "剪切");
+    ("More actions", "更多操作");
+    ("Move", "移动");
+    ("Open block", "打开块");
+    ("Select", "选择");
+    ("Core log", "核心日志");
+    ("Created in the last month", "最近一个月内创建");
+    ("Creating graph…", "正在创建图谱…");
+    ("Custom date…", "自定义日期…");
+    ("Date range", "日期范围");
+    ("Delete block", "删除块");
+    ("Deleting graph…", "正在删除图谱…");
+    ("Disconnected", "已断开");
+    ("E2EE password", "端到端加密密码");
+    ("Edit block {1}", "编辑块 {1}");
+    ("Encrypted", "已加密");
+    ("Encryption cannot be changed after the sync graph is created.", "同步图谱创建后无法更改加密设置。");
+    ("End-to-end encryption", "端到端加密");
+    ("Enter a valid HTTP or HTTPS URL.", "请输入有效的 HTTP 或 HTTPS 地址。");
+    ("Enter your E2EE password to unlock this graph.", "输入端到端加密密码以解锁此图谱。");
+    ("Expand {1}", "展开 {1}");
+    ("Favorite", "收藏");
+    ("Filter by", "筛选");
+    ("Filter value", "筛选值");
+    ("Find a page or tag", "查找页面或标签");
+    ("Focus capture", "聚焦快速记录");
+    ("Go to journal", "转到日记");
+    ("Graph creation actions", "创建图谱操作");
+    ("Graph deletion actions", "删除图谱操作");
+    ("Graph is not ready for sync.", "图谱尚未准备好同步。");
+    ("Graph unlock actions", "解锁图谱操作");
+    ("Insert", "插入");
+    ("Insert content", "插入内容");
+    ("Journals and Graphs are always available. Use the arrows to reorder tabs.", "日记和图谱始终可用。使用箭头调整标签页顺序。");
+    ("Label (optional)", "标签（可选）");
+    ("Last error", "最近的错误");
+    ("Local changes", "本地更改");
+    ("Local graphs", "本地图谱");
+    ("Log", "日志");
+    ("Log actions", "日志操作");
+    ("Log filters", "日志筛选");
+    ("Match conditions", "匹配条件");
+    ("Move tab down", "下移标签页");
+    ("Move tab up", "上移标签页");
+    ("New card group", "新建卡片组");
+    ("New view", "新建视图");
+    ("Newest first", "新的在前");
+    ("No favorites yet", "还没有收藏");
+    ("No graph selected", "未选择图谱");
+    ("No local graphs", "没有本地图谱");
+    ("No log entries", "没有日志");
+    ("No matching pages or tags", "没有匹配的页面或标签");
+    ("No recent pages", "没有最近页面");
+    ("No sync graphs yet", "还没有同步图谱");
+    ("Not connected", "未连接");
+    ("Not saved", "未保存");
+    ("Oldest first", "旧的在前");
+    ("Operator", "运算符");
+    ("Outliner editor", "大纲编辑器");
+    ("Outliner selection", "大纲选区");
+    ("Page deletion actions", "删除页面操作");
+    ("Privacy Policy", "隐私政策");
+    ("Refresh graphs", "刷新图谱");
+    ("Remote graphs", "远程图谱");
+    ("Remote tx", "远程事务");
+    ("Remove attachment", "移除附件");
+    ("Request account deletion", "申请删除账户");
+    ("Saved", "已保存");
+    ("Saved views", "已保存的视图");
+    ("Search pages or tags", "搜索页面或标签");
+    ("Search results", "搜索结果");
+    ("Search values", "搜索值");
+    ("Select block {1}", "选择块 {1}");
+    ("Send", "发送");
+    ("Server URL", "服务器地址");
+    ("Settings actions", "设置操作");
+    ("Shared by others", "他人分享");
+    ("Show answer", "显示答案");
+    ("Show cloze", "显示填空");
+    ("Sign out actions", "退出登录操作");
+    ("Sign out?", "退出登录？");
+    ("Sort", "排序");
+    ("Sort actions", "排序操作");
+    ("Sort direction", "排序方向");
+    ("Sync failed", "同步失败");
+    ("Sync server", "同步服务器");
+    ("Sync status", "同步状态");
+    ("Sync status actions", "同步状态操作");
+    ("Tabs actions", "标签页操作");
+    ("Tag any block with #Card to review it here.", "给块加上 #Card 标签后即可在这里复习。");
+    ("Task status", "任务状态");
+    ("Task: None", "任务：无");
+    ("Task: {1}", "任务：{1}");
+    ("Toggle query results", "展开或折叠查询结果");
+    ("Toggle sidebar", "切换侧边栏");
+    ("UI log", "界面日志");
+    ("Unavailable", "不可用");
+    ("Unavailable group", "不可用的卡片组");
+    ("Unfavorite", "取消收藏");
+    ("Unlock", "解锁");
+    ("Unlock encrypted graphs", "解锁加密图谱");
+    ("Untitled block", "无标题块");
+    ("Up to date", "已是最新");
+    ("Upload asset", "上传附件");
+    ("View settings actions", "视图设置操作");
+    ("View type", "视图类型");
+    ("Views", "视图");
+    ("Visible tabs", "显示的标签页");
+    ("Waiting to save", "等待保存");
+    ("Zoom into {1}", "聚焦到 {1}");
+    ("{1}, off", "{1}，已关闭");
+    ("{1}, on", "{1}，已开启");
+    ("Discord community", "Discord 社区");
+    ("Forum", "论坛");
+    ("Report bug", "报告问题")
   ]);
   ("zh-hant", [
+    ("Home", "首頁");
+    ("Tasks", "任務");
+    ("No tasks to show", "暫無任務");
+    ("Upcoming", "即將到來");
+    ("No upcoming tasks", "暫無即將到來的任務");
+    ("Task options", "任務選項");
+    ("Time range", "時間範圍");
+    ("One week", "一週");
+    ("One month", "一個月");
+    ("Three months", "三個月");
+    ("One year", "一年");
+    ("Repeat", "重複");
+    ("Does not repeat", "不重複");
+    ("Daily", "每天");
+    ("Weekly", "每週");
+    ("Monthly", "每月");
+    ("Yearly", "每年");
+    ("Custom repeat", "自訂重複");
+    ("Select", "選擇");
+    ("Group by", "分組依據");
+    ("None", "無");
+    ("Page", "頁面");
+    ("Sort pages", "頁面排序方式");
+    ("Updated date", "更新日期");
+    ("Created date", "建立日期");
+    ("Sort tasks", "任務排序方式");
+    ("Scheduled date", "計劃日期");
+    ("Page order", "頁面內順序");
+    ("Display", "顯示樣式");
+    ("Compact", "緊湊");
+    ("Expanded", "展開");
+    ("Show completed tasks", "顯示已完成的任務");
+    ("Show past-dated tasks", "顯示過去日期的任務");
+    ("Overdue", "已逾期");
+    ("Doing", "進行中");
+    ("Planned", "已規劃");
     ("Create new block", "建立塊");
+    ("Line break", "換行");
     ("Back", "返回");
     ("Close", "關閉");
     ("Rename page", "重新命名");
@@ -5709,6 +5957,9 @@ let dictionaries = [
     ("Select a choice", "選擇一個選項");
     ("Actions", "操作");
     ("Clear", "清空");
+    ("Time", "時間");
+    ("Mixed dates", "日期不同");
+    ("Choose a valid date and time", "請選擇有效的日期和時間");
     ("Set value", "設定值");
     ("Open {1}", "開啟 {1}");
     ("Create {1}", "建立 {1}");
@@ -5720,6 +5971,10 @@ let dictionaries = [
     ("3 months ago", "3 個月前");
     ("About", "關於");
     ("Account", "帳戶");
+    ("Incorrect password.", "密碼不正確。");
+    ("Could not unlock the graph.", "無法解鎖圖譜。");
+    ("Add block", "新增區塊");
+    ("More editor tools", "更多編輯工具");
     ("Add property", "添加屬性");
     ("Advanced", "進階功能");
     ("Again", "重來");
@@ -6357,3 +6612,148 @@ let translate ~language ~system_language source =
     if String.lowercase_ascii key = locale then List.assoc_opt source entries else None)
     dictionaries
   |> Option.value ~default:source
+
+(* Gregorian date patterns and names from ICU, using the supported UI locales. *)
+let journal_dates = [
+  "af", ("{day} {month}", "{day} {month} {year}",
+    [|"Jan."; "Feb."; "Mrt."; "Apr."; "Mei"; "Jun."; "Jul."; "Aug."; "Sep."; "Okt."; "Nov."; "Des."|],
+    [|"Ma."; "Di."; "Wo."; "Do."; "Vr."; "Sa."; "So."|]);
+  "ar", ("{day} {month}", "{day} {month} {year}",
+    [|"يناير"; "فبراير"; "مارس"; "أبريل"; "مايو"; "يونيو"; "يوليو"; "أغسطس"; "سبتمبر"; "أكتوبر"; "نوفمبر"; "ديسمبر"|],
+    [|"الاثنين"; "الثلاثاء"; "الأربعاء"; "الخميس"; "الجمعة"; "السبت"; "الأحد"|]);
+  "ca", ("{day} {month}", "{day} {month} del {year}",
+    [|"de gen."; "de febr."; "de març"; "d’abr."; "de maig"; "de juny"; "de jul."; "d’ag."; "de set."; "d’oct."; "de nov."; "de des."|],
+    [|"dl."; "dt."; "dc."; "dj."; "dv."; "ds."; "dg."|]);
+  "cs", ("{day}. {month}.", "{day}. {month}. {year}",
+    [|"1"; "2"; "3"; "4"; "5"; "6"; "7"; "8"; "9"; "10"; "11"; "12"|],
+    [|"po"; "út"; "st"; "čt"; "pá"; "so"; "ne"|]);
+  "de", ("{day}. {month}", "{day}. {month} {year}",
+    [|"Jan."; "Feb."; "März"; "Apr."; "Mai"; "Juni"; "Juli"; "Aug."; "Sept."; "Okt."; "Nov."; "Dez."|],
+    [|"Mo"; "Di"; "Mi"; "Do"; "Fr"; "Sa"; "So"|]);
+  "en", ("{month} {day}", "{month} {day}, {year}",
+    [|"Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec"|],
+    [|"Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat"; "Sun"|]);
+  "es", ("{day} {month}", "{day} {month} {year}",
+    [|"ene"; "feb"; "mar"; "abr"; "may"; "jun"; "jul"; "ago"; "sept"; "oct"; "nov"; "dic"|],
+    [|"lun"; "mar"; "mié"; "jue"; "vie"; "sáb"; "dom"|]);
+  "fa", ("{day} {month}", "{day} {month} {year}",
+    [|"ژانویه"; "فوریه"; "مارس"; "آوریل"; "مه"; "ژوئن"; "ژوئیه"; "اوت"; "سپتامبر"; "اکتبر"; "نوامبر"; "دسامبر"|],
+    [|"دوشنبه"; "سه‌شنبه"; "چهارشنبه"; "پنجشنبه"; "جمعه"; "شنبه"; "یکشنبه"|]);
+  "fr", ("{day} {month}", "{day} {month} {year}",
+    [|"janv."; "févr."; "mars"; "avr."; "mai"; "juin"; "juil."; "août"; "sept."; "oct."; "nov."; "déc."|],
+    [|"lun."; "mar."; "mer."; "jeu."; "ven."; "sam."; "dim."|]);
+  "id", ("{day} {month}", "{day} {month} {year}",
+    [|"Jan"; "Feb"; "Mar"; "Apr"; "Mei"; "Jun"; "Jul"; "Agu"; "Sep"; "Okt"; "Nov"; "Des"|],
+    [|"Sen"; "Sel"; "Rab"; "Kam"; "Jum"; "Sab"; "Min"|]);
+  "it", ("{day} {month}", "{day} {month} {year}",
+    [|"gen"; "feb"; "mar"; "apr"; "mag"; "giu"; "lug"; "ago"; "set"; "ott"; "nov"; "dic"|],
+    [|"lun"; "mar"; "mer"; "gio"; "ven"; "sab"; "dom"|]);
+  "ja", ("{month}月{day}日", "{year}年{month}月{day}日",
+    [|"1"; "2"; "3"; "4"; "5"; "6"; "7"; "8"; "9"; "10"; "11"; "12"|],
+    [|"月曜日"; "火曜日"; "水曜日"; "木曜日"; "金曜日"; "土曜日"; "日曜日"|]);
+  "ko", ("{month} {day}일", "{year}년 {month} {day}일",
+    [|"1월"; "2월"; "3월"; "4월"; "5월"; "6월"; "7월"; "8월"; "9월"; "10월"; "11월"; "12월"|],
+    [|"월요일"; "화요일"; "수요일"; "목요일"; "금요일"; "토요일"; "일요일"|]);
+  "nb-no", ("{day}. {month}", "{day}. {month} {year}",
+    [|"jan."; "feb."; "mars"; "apr."; "mai"; "juni"; "juli"; "aug."; "sep."; "okt."; "nov."; "des."|],
+    [|"man."; "tir."; "ons."; "tor."; "fre."; "lør."; "søn."|]);
+  "nl", ("{day} {month}", "{day} {month} {year}",
+    [|"jan"; "feb"; "mrt"; "apr"; "mei"; "jun"; "jul"; "aug"; "sep"; "okt"; "nov"; "dec"|],
+    [|"ma"; "di"; "wo"; "do"; "vr"; "za"; "zo"|]);
+  "pl", ("{day} {month}", "{day} {month} {year}",
+    [|"sty"; "lut"; "mar"; "kwi"; "maj"; "cze"; "lip"; "sie"; "wrz"; "paź"; "lis"; "gru"|],
+    [|"pon."; "wt."; "śr."; "czw."; "pt."; "sob."; "niedz."|]);
+  "pt-br", ("{day} de {month}", "{day} de {month} de {year}",
+    [|"jan."; "fev."; "mar."; "abr."; "mai."; "jun."; "jul."; "ago."; "set."; "out."; "nov."; "dez."|],
+    [|"seg."; "ter."; "qua."; "qui."; "sex."; "sáb."; "dom."|]);
+  "pt-pt", ("{day}/{month}", "{day}/{month}/{year}",
+    [|"01"; "02"; "03"; "04"; "05"; "06"; "07"; "08"; "09"; "10"; "11"; "12"|],
+    [|"segunda"; "terça"; "quarta"; "quinta"; "sexta"; "sábado"; "domingo"|]);
+  "ru", ("{day} {month}", "{day} {month} {year} г.",
+    [|"янв."; "февр."; "мар."; "апр."; "мая"; "июн."; "июл."; "авг."; "сент."; "окт."; "нояб."; "дек."|],
+    [|"пн"; "вт"; "ср"; "чт"; "пт"; "сб"; "вс"|]);
+  "sk", ("{day}. {month}.", "{day}. {month}. {year}",
+    [|"1"; "2"; "3"; "4"; "5"; "6"; "7"; "8"; "9"; "10"; "11"; "12"|],
+    [|"po"; "ut"; "st"; "št"; "pi"; "so"; "ne"|]);
+  "tr", ("{day} {month}", "{day} {month} {year}",
+    [|"Oca"; "Şub"; "Mar"; "Nis"; "May"; "Haz"; "Tem"; "Ağu"; "Eyl"; "Eki"; "Kas"; "Ara"|],
+    [|"Pzt"; "Sal"; "Çar"; "Per"; "Cum"; "Cmt"; "Paz"|]);
+  "uk", ("{day} {month}", "{day} {month} {year} р.",
+    [|"січ."; "лют."; "бер."; "квіт."; "трав."; "черв."; "лип."; "серп."; "вер."; "жовт."; "лист."; "груд."|],
+    [|"пн"; "вт"; "ср"; "чт"; "пт"; "сб"; "нд"|]);
+  "vi", ("{day} {month}", "{day} {month}, {year}",
+    [|"thg 1"; "thg 2"; "thg 3"; "thg 4"; "thg 5"; "thg 6"; "thg 7"; "thg 8"; "thg 9"; "thg 10"; "thg 11"; "thg 12"|],
+    [|"Thứ 2"; "Thứ 3"; "Thứ 4"; "Thứ 5"; "Thứ 6"; "Thứ 7"; "CN"|]);
+  "zh-cn", ("{month}月{day}日", "{year}年{month}月{day}日",
+    [|"1"; "2"; "3"; "4"; "5"; "6"; "7"; "8"; "9"; "10"; "11"; "12"|],
+    [|"星期一"; "星期二"; "星期三"; "星期四"; "星期五"; "星期六"; "星期日"|]);
+  "zh-hant", ("{month}月{day}日", "{year}年{month}月{day}日",
+    [|"1"; "2"; "3"; "4"; "5"; "6"; "7"; "8"; "9"; "10"; "11"; "12"|],
+    [|"星期一"; "星期二"; "星期三"; "星期四"; "星期五"; "星期六"; "星期日"|]);
+]
+
+let journal_number locale number =
+  let text = string_of_int number in
+  match locale with
+  | "ar" | "fa" ->
+    let zero = if locale = "ar" then 0x0660 else 0x06f0 in
+    let localized = Buffer.create (2 * String.length text) in
+    String.iter (fun digit -> Buffer.add_utf_8_uchar localized
+      (Uchar.of_int (zero + Char.code digit - Char.code '0'))) text;
+    Buffer.contents localized
+  | _ -> text
+
+let journal_date ~language ~system_language ~current_year day =
+  let locale = String.lowercase_ascii (resolve language system_language) in
+  let pattern, year_pattern, months, weekdays = match List.assoc_opt locale journal_dates with
+    | Some data -> data
+    | None -> List.assoc "en" journal_dates in
+  let year = day / 10000 and month = day / 100 mod 100 and day = day mod 100 in
+  let pattern = if year = current_year then pattern else year_pattern in
+  let weekday = weekdays.(Journal.weekday_index (year, month, day)) in
+  let date = List.fold_left (fun result (match_, replacement) ->
+    String_kit.replace result ~match_ ~replacement) pattern
+    ["{year}", journal_number locale year; "{month}", months.(month - 1);
+     "{day}", journal_number locale day] in
+  date, weekday
+
+let journal_title_parsers =
+  let field = Re.compile (Re.alt (List.map Re.str ["{day}"; "{month}"; "{year}"])) in
+  List.map (fun (locale, (pattern, year_pattern, months, _)) ->
+    locale, lazy (
+      let months = Array.map Dev_query.Unicode.lowercase months in
+      let digits = List.init 10 (journal_number locale) in
+      let number = Re.rep1 (Re.alt (List.map Re.str digits)) in
+      let parse_number text =
+        let ascii = List.fold_left (fun text (value, digit) ->
+          String_kit.replace text ~match_:digit ~replacement:(string_of_int value))
+          text (List.mapi (fun index digit -> index, digit) digits) in
+        int_of_string_opt ascii in
+      let compile pattern =
+        let parts = Re.split_full field pattern |> List.map (function
+          | `Text text -> Re.str text
+          | `Delim group ->
+            let name = Re.Group.get group 0 in
+            let value = if name = "{month}" then Re.alt (Array.to_list (Array.map Re.str months)) else number in
+            Re.group ~name value) in
+        let re = Re.compile (Re.whole_string (Re.seq parts)) in
+        let fields = Re.group_names re in
+        fun current_year title ->
+          Option.bind (Re.exec_opt re title) (fun groups ->
+            let get name = Option.map (Re.Group.get groups) (List.assoc_opt name fields) in
+            let year = match get "{year}" with None -> Some current_year | Some year -> parse_number year in
+            let month = Array.find_index ((=) (Re.Group.get groups (List.assoc "{month}" fields))) months in
+            let day = Option.bind (get "{day}") parse_number in
+            match year, month, day with
+            | Some year, Some month, Some day when year >= 1 && year <= 9999 && day >= 1 && day <= 31 ->
+              let value = year * 10000 + (month + 1) * 100 + day in
+              if Journal.valid_day value then Some value else None
+            | _ -> None) in
+      [compile pattern; compile year_pattern])) journal_dates
+
+let journal_day_of_title ~language ~system_language ~current_year title =
+  let locale = String.lowercase_ascii (resolve language system_language) in
+  let parsers = Option.value ~default:(List.assoc "en" journal_title_parsers)
+    (List.assoc_opt locale journal_title_parsers) |> Lazy.force in
+  let title = Dev_query.Unicode.lowercase (Dev_query.Unicode.trim title) in
+  List.find_map (fun parse -> parse current_year title) parsers

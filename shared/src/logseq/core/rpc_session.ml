@@ -92,15 +92,86 @@ let query_db session =
   | Some load -> load ()
   | None -> Some (state session).model.db
 
-let current_summary session (summary : Model.entity_summary) =
-  Option.value ~default:summary (Option.bind (query_db session) (fun db ->
+let journal_title_format_json session =
+  match query_db session with
+  | Some db -> `String (Journal.format db)
+  | None -> `Null
+
+let active_graph_db session graph_id =
+  match (host session).Types.model_for_graph with
+  | Some _ when (state session).active_graph_id <> Some graph_id -> None
+  | _ -> query_db session
+
+let outliner_is_task session =
+  let db = lazy (query_db session) in
+  fun uuid -> match Lazy.force db with
+    | Some db ->
+      Option.exists (fun eid -> Graph_read.entity_is_instance_of db eid "logseq.class/Task")
+        (Datascript.entid db "block/uuid" (Datascript.Uuid uuid))
+    | None -> false
+
+let collaboration_identity session =
+  Option.bind (state session).config (fun config ->
+    Option.map (fun (actor : Created_by.identity) -> config.Api.graph_id, actor.uuid)
+      (Created_by.of_token config.Api.token))
+
+let tasks_visible session =
+  Option.exists (fun show -> show ()) (host session).Types.show_journal_tasks
+
+let journal_tasks_projection ?(force = false) session =
+  match (state session).config with
+  | Some {graph_id; _} when graph_id <> "" ->
+    Option.map (fun db ->
+      let actor = Option.map snd (collaboration_identity session) in
+      let lookback = Option.map (fun read -> read ()) (host session).Types.task_lookback in
+      let request = Option.fold ~none:Journal_task_dates.All_hidden ~some:(fun read -> read ())
+        (host session).Types.all_tasks_request in
+      let include_all = match request with Journal_task_dates.All_hidden -> false | All_visible _ -> true in
+      let projection = Journal_task_dates.read_projection ?actor ?lookback ~include_all
+        session.Types.journal_tasks ~graph:graph_id ~now:(now_ms ()) ~force db in
+      request, projection) (active_graph_db session graph_id)
+  | _ -> None
+
+let journal_tasks_json session =
+  match journal_tasks_projection session with
+  | Some (request, projection) -> Journal_task_dates.projection_payload request projection
+  | None -> `Null
+
+let current_summary db (summary : Model.entity_summary) =
+  Option.value ~default:summary (Option.bind db (fun db ->
     Option.bind (Datascript.entid db "block/uuid" (Datascript.Uuid summary.uuid))
       (Graph_read.entity_summary (fun value -> Ok value) db)))
 
-let summary_json session summary = Rpc.summary_json (current_summary session summary)
+let journal_day_json db uuid =
+  let day = Option.bind db (fun db ->
+    Option.bind (Datascript.entid db "block/uuid" (Datascript.Uuid uuid))
+      (fun eid -> Graph_read.int_value (Graph_read.value db eid "block/journal-day"))) in
+  Option.fold ~none:`Null ~some:(fun day -> `Int day) day
 
-let result_block_encoder db =
-  let presentation = Node_presentation.decorate db in
+let with_journal_day db uuid = function
+  | `Assoc fields as json ->
+    (match journal_day_json db uuid with
+     | `Null -> json
+     | day -> `Assoc (("journalDay", day) :: fields))
+  | json -> json
+
+let summary_with_journal_day db (summary : Model.entity_summary) =
+  with_journal_day db summary.uuid (Rpc.summary_json summary)
+
+let summary_json session summary =
+  let db = query_db session in
+  summary_with_journal_day db (current_summary db summary)
+
+let with_breadcrumb_journal_days db breadcrumbs fields =
+  let breadcrumbs = Rpc.json_list (List.map (summary_with_journal_day db) breadcrumbs) in
+  ("breadcrumbs", breadcrumbs) :: List.remove_assoc "breadcrumbs" fields
+
+let search_hit_json db (hit : Search_index.indexed_search_hit) =
+  let json = Rpc.search_hit_json ~summary_json:(summary_with_journal_day db) hit in
+  if hit.is_page then with_journal_day db hit.uuid json else json
+
+let result_block_encoder session db =
+  let presentation = Node_presentation.decorate ?actor:(Option.map snd (collaboration_identity session)) db in
   let children = Hashtbl.create 32 in
   let encoded = Hashtbl.create 32 in
   let encode_tree block =
@@ -130,10 +201,10 @@ let result_block_encoder db =
 
 let query_for session db uuid =
   let current_page = match active_node_route session with
-    | Some route -> Some (current_summary session route.Types.page).title
-    | None -> Option.map (fun (page : Model.entity_summary) -> (current_summary session page).title)
+    | Some route -> Some (current_summary (Some db) route.Types.page).title
+    | None -> Option.map (fun (page : Model.entity_summary) -> (current_summary (Some db) page).title)
         (state session).selected_sidebar_page in
-  let encode_tree = result_block_encoder db in
+  let encode_tree = result_block_encoder session db in
   Query_block.render ?current_page db uuid
   |> Option.map (fun result ->
       try
@@ -151,7 +222,7 @@ let object_views_for session owner is_tag is_property =
   | None -> `Null
   | Some db ->
     let feature = if is_tag then "class-objects" else "property-objects" in
-    match Result_view.render ~cache:session.result_view_cache ~include_values:false ~window:Result_view.initial_window db ~owner ~feature ~encode_block:(result_block_encoder db) with
+    match Result_view.render ~cache:session.result_view_cache ~include_values:false ~window:Result_view.initial_window db ~owner ~feature ~encode_block:(result_block_encoder session db) with
     | Ok value -> value
     | Error message -> `Assoc ["ownerUuid", `String owner; "featureType", `String feature;
         "views", `List [`Assoc ["uuid", `String (owner ^ ":default"); "name", `String "All";
@@ -163,19 +234,21 @@ let query_expansion_key session uuid =
 
 let query_projection session db uuid =
   if not (Query_block.is_query db uuid) then None
-  else if Outliner.Sset.mem (query_expansion_key session uuid) (state session).expanded_queries then
-    Option.map (function `Assoc fields -> `Assoc (("expanded", `Bool true) :: fields) | value -> value)
-      (query_for session db uuid)
-  else Some (`Assoc ["kind", `String "deferred"; "ownerUuid", `String uuid;
-    "featureType", `String "query-result"; "expanded", `Bool false;
-    "rows", `List []; "views", `List []; "error", `Null])
+  else
+    let definition = Result_view.query_definition_json db uuid in
+    if Outliner.Sset.mem (query_expansion_key session uuid) (state session).expanded_queries then
+      Option.map (function `Assoc fields -> `Assoc (["expanded", `Bool true; "definition", definition] @ fields)
+        | value -> value) (query_for session db uuid)
+    else Some (`Assoc ["kind", `String "deferred"; "ownerUuid", `String uuid;
+      "featureType", `String "query-result"; "expanded", `Bool false; "definition", definition;
+      "rows", `List []; "views", `List []; "error", `Null])
 
 let with_queries session result =
   match query_db session with
   | None -> result
   | Some db ->
     let cache = Hashtbl.create 8 in
-    let presentation = Node_presentation.decorate db in
+    let presentation = Node_presentation.decorate ?actor:(Option.map snd (collaboration_identity session)) db in
     let query uuid = match Hashtbl.find_opt cache uuid with
       | Some value -> value
       | None -> let value = query_projection session db uuid in
@@ -184,7 +257,7 @@ let with_queries session result =
       | `List values -> `List (List.map decorate values)
       | `Assoc fields ->
         let fields = List.map (fun (key, value) ->
-          key, if key = "query" then value else decorate value) fields in
+          key, if key = "query" || key = "journalTasks" then value else decorate value) fields in
         (match List.assoc_opt "uuid" fields, List.assoc_opt "pageId" fields,
            List.assoc_opt "isShell" fields with
          | Some (`String uuid), Some _, shell when shell <> Some (`Bool true) ->
@@ -201,6 +274,13 @@ let local_asset_path session uuid checksum =
     Option.map (host session).resolve_asset_path block.local_path
   | _ -> None
 
+let asset_cache_relative_path uuid asset_type =
+  Filename.concat "Assets"
+    (Api.url_encode uuid ^ "." ^ Api.url_encode (Api.normalize_asset_type asset_type))
+
+let asset_cache_path session uuid asset_type =
+  (host session).resolve_asset_path (asset_cache_relative_path uuid asset_type)
+
 let with_local_assets session result =
   let rec decorate = function
     | `List values -> `List (List.map decorate values)
@@ -211,7 +291,14 @@ let with_local_assets session result =
       (match List.assoc_opt "isAsset" fields, List.assoc_opt "uuid" fields,
          List.assoc_opt "localPath" fields with
        | Some (`Bool true), Some (`String uuid), None ->
-         (match local_asset_path session uuid checksum with
+         let imported = local_asset_path session uuid checksum in
+         let path = match imported, List.assoc_opt "assetType" fields with
+           | Some path, _ when Sys.file_exists path -> imported
+           | _, Some (`String kind) when Api.is_image_asset_type kind ->
+             let cached = (host session).locate_asset_path (asset_cache_relative_path uuid kind) in
+             if Sys.file_exists cached then Some cached else imported
+           | _ -> imported in
+         (match path with
           | Some path -> `Assoc (("localPath", `String path) :: fields)
           | None -> `Assoc fields)
        | _ -> `Assoc fields)
@@ -236,9 +323,45 @@ let with_pdf_update session result =
   | Some _, _ -> session.pdf_workspace := None; result
   | _ -> result
 
+let collaboration_json session =
+  match collaboration_identity session, query_db session with
+  | Some (graph_id, actor), Some db ->
+    let inbox =
+      if not (Option.fold ~none:true ~some:(fun visible -> visible ()) (host session).Types.show_notifications)
+      then begin
+        session.collaboration_inbox := None;
+        []
+      end else
+        let items = match !(session.Types.collaboration_inbox) with
+          | Some (previous, previous_actor, inbox) when previous == db && previous_actor = actor -> inbox
+          | _ ->
+            let since = Collaboration.inbox_cutoff Collaboration.inbox_max_months in
+            let inbox = Collaboration.inbox db ~actor ~since ~preview:(Node_presentation.preview db) in
+            session.collaboration_inbox := Some (db, actor, inbox);
+            inbox in
+        ["inbox", `List items] in
+    let discussion = match !(session.discussion) with
+      | Some (graph, target) when graph = graph_id ->
+        (match Collaboration.discussion db ~actor ~target ~preview:(Node_presentation.preview db) with
+         | Some (`Assoc fields) -> `Assoc (("target", `String target) :: fields)
+         | Some _ | None -> `Assoc ["target", `String target; "error", `String "This discussion is unavailable"])
+      | _ -> `Null in
+    `Assoc (["graphId", `String graph_id; "account", `String actor; "discussion", discussion] @ inbox)
+  | _ ->
+    session.Types.collaboration_inbox := None;
+    `Null
+
+let with_collaboration session = function
+  | `Assoc fields when List.mem_assoc "selectedGraphId" fields
+                    || List.mem_assoc "isCollaborationPatch" fields
+                    || List.assoc_opt "isPendingSyncProjection" fields = Some (`Bool true)
+                    || List.assoc_opt "isPendingSyncPatch" fields = Some (`Bool true) ->
+    `Assoc (("collaboration", collaboration_json session) :: fields)
+  | result -> result
+
 let success session result =
   Rpc.success (Rpc.with_node_icons (node_icon session)
-    (with_local_assets session (with_queries session (with_pdf_update session result))))
+    (with_local_assets session (with_collaboration session (with_queries session (with_pdf_update session result)))))
 
 let take count values =
   let rec loop count result = function
@@ -285,25 +408,26 @@ let route_breadcrumbs context (route : Types.node_route) =
 let node_properties_for session uuid =
   match query_db session with
   | None -> `Null
-  | Some db -> (match Node_property.render db ~owner:uuid ~encode_block:(result_block_encoder db) with
+  | Some db -> (match Node_property.render ~defer_values:true db ~owner:uuid ~encode_block:(result_block_encoder session db) with
       | Ok value -> value | Error _ -> `Null)
 
 let reference_blocks_json session current serialize blocks =
   let rows = So.reference_rows session current blocks in
+  let db = query_db session in
   let serialize = window_serializer session serialize
     (List.map (fun (row : Outliner.outliner_row) -> row.block) rows) in
   Rpc.json_list (List.map (fun (row : Outliner.outliner_row) ->
     match serialize row.block with
     | `Assoc fields ->
-      let fields = if List.assoc_opt "isShell" fields = Some (`Bool true) then
-          ("breadcrumbs", Rpc.json_list (List.map Rpc.summary_json row.block.breadcrumbs)) :: fields
-        else fields in
+      let fields = with_breadcrumb_journal_days db row.block.breadcrumbs fields in
       `Assoc (["depth", `Int row.depth;
         "hasChildren", `Bool row.has_children; "isCollapsed", `Bool row.is_collapsed] @ fields)
     | value -> value) rows)
 
 let node_routes_json session serialize serialize_plain =
   let active = active_node_route session in
+  let is_task = outliner_is_task session in
+  let db = lazy (query_db session) in
   Rpc.json_list
     (List.map
        (fun (route : Types.node_route) ->
@@ -323,6 +447,8 @@ let node_routes_json session serialize serialize_plain =
          Rpc.json_object
            [
              ("uuid", `String route.uuid)
+           ; ("journalDay", if route.uuid = route.page.uuid
+               then journal_day_json (Lazy.force db) route.uuid else `Null)
            ; ("breadcrumbs", Rpc.json_list (List.map (summary_json session) (route_breadcrumbs context route)))
            ; ("scrollTarget", match route.scroll_target with Some uuid -> `String uuid | None -> `Null)
            ; ("isTag", `Bool route.is_tag)
@@ -339,7 +465,7 @@ let node_routes_json session serialize serialize_plain =
                else reference_blocks_json session current serialize_plain related )
            ; ( "linkedReferenceBlocks"
              , reference_blocks_json session current serialize_plain linked )
-           ; ("outlinerState", Rpc.outliner_state_json current)
+           ; ("outlinerState", Rpc.outliner_state_json ~is_task current)
            ; ( "outlinerRows"
              , Rpc.outliner_rows_json serialize context current )
            ; ( "outlinerAutocompleteCandidates"
@@ -354,7 +480,7 @@ let empty_journals_json session =
     `Assoc ["uuid", `String page.uuid; "title", `String page.title;
       "journalDay", `Int day]) pages)
 
-let snapshot session context_blocks blocks =
+let snapshot_with_agenda ?(graph_snapshot_recovery = false) ?(include_agenda = true) session context_blocks blocks =
   let s = state session in
   let h = host session in
   let sidebar = sidebar_pages session in
@@ -421,7 +547,7 @@ let snapshot session context_blocks blocks =
          ; ("searchQuery", `String s.search_query)
          ; ("searchHasMore", `Bool s.search_has_more)
          ; ( "searchResults"
-           , Rpc.json_list (List.concat_map (List.map Rpc.search_hit_json) (List.rev s.search_result_pages))
+           , Rpc.json_list (List.concat_map (List.map (search_hit_json (query_db session))) (List.rev s.search_result_pages))
            )
          ; ( "flashcards"
            , Rpc.json_list (List.map Rpc.flashcard_json s.flashcards) )
@@ -439,8 +565,8 @@ let snapshot session context_blocks blocks =
                 | Some name -> `String name
                 | None -> `Null)
              | None -> `Null )
-         ; ("journalTitleFormat", `String (Option.fold ~none:Journal.default_format ~some:Journal.format (query_db session)))
-       ; ( "selectedGraphId"
+         ; ("journalTitleFormat", journal_title_format_json session)
+         ; ( "selectedGraphId"
            , match config with
              | Some config ->
                if config.Api.graph_id = "" then `Null
@@ -459,6 +585,9 @@ let snapshot session context_blocks blocks =
            , match s.selected_sidebar_page with
              | Some page -> summary_json session page
              | None -> `Null )
+         ; ("selectedPageJournalDay", match s.selected_sidebar_page with
+             | Some page -> journal_day_json (query_db session) page.uuid
+             | None -> `Null)
          ; ( "isGraphEncrypted"
            , `Bool (selected_graph_is_encrypted session) )
          ; ( "isGraphUnlocked"
@@ -468,6 +597,7 @@ let snapshot session context_blocks blocks =
              | Some value -> `Int value
              | None -> `Null )
          ; ("syncConnected", `Bool s.sync_connected)
+         ; ("isGraphSnapshotRecovery", `Bool graph_snapshot_recovery)
          ; ("syncTransport", Sync_driver.to_yojson s.sync_transport)
          ; ( "taskPriorities"
            , Rpc.json_list (List.map Rpc.status_response_json
@@ -484,7 +614,7 @@ let snapshot session context_blocks blocks =
                    | None -> Model.all_statuses s.model)) )
          ; ("pendingSyncError", match Pump.pending_sync_error session with Some message -> `String message | None -> `Null)
          ; ("pendingSyncRequest", pending_request_json session)
-         ; ("outlinerState", Rpc.outliner_state_json current)
+         ; ("outlinerState", Rpc.outliner_state_json ~is_task:(outliner_is_task session) current)
          ; ( "outlinerAutocompleteCandidates"
            , Rpc.outliner_candidates_json context current )
          ; ("outlinerRows", Rpc.outliner_rows_json base_serialize context current)
@@ -495,6 +625,9 @@ let snapshot session context_blocks blocks =
          ; ( "hasPendingSemanticOperations"
            , `Bool (has_pending_operations session) )
          ; ("emptyJournals", empty_journals_json session)
+         ; ("journalTasks", (if include_agenda &&
+              Option.fold ~none:true ~some:(fun show -> show ()) h.Types.show_journal_tasks
+            then journal_tasks_json session else `Null))
          ; ( "hasOlderJournals"
            , `Bool
                (match h.Types.has_older_journals with
@@ -509,51 +642,58 @@ let snapshot session context_blocks blocks =
        ^ string_of_int (String.length response));
   response
 
-let outliner_patch_result session context blocks deleted splices =
+let snapshot ?graph_snapshot_recovery session context_blocks blocks =
+  snapshot_with_agenda ?graph_snapshot_recovery session context_blocks blocks
+
+let outliner_patch_result ?(include_agenda = false) session context blocks deleted splices =
   let s = state session in
   let blocks =
     if blocks = [] && splices = [] then blocks
     else match query_db session with
       | None -> blocks
       | Some db ->
-        let dependent_rows = Hashtbl.create 8 and included = Hashtbl.create (List.length blocks) in
+        let dependent_rows = Hashtbl.create 8 in
         List.iter (fun uuid -> Hashtbl.replace dependent_rows uuid ()) (Query_block.owner_uuids db);
         Seq.iter (fun (datom : Datascript.datom) ->
           Option.iter (fun uuid -> Hashtbl.replace dependent_rows uuid ())
             (Graph_read.uuid_for_eid db datom.e))
           (Datascript.Db.datoms db Datascript.Aevt ~a:"block/link" ());
-        List.iter (fun (block : Model.block) -> Hashtbl.replace included block.uuid ()) blocks;
-        let refreshed = List.filter (fun (block : Model.block) ->
-          Hashtbl.mem dependent_rows block.uuid && not (Hashtbl.mem included block.uuid)) context.Outliner.blocks in
-        List.rev_append (List.rev blocks) refreshed in
-  let encoded = Rpc.outliner_patch_result s.model.revision context s.outliner_state
+        if Hashtbl.length dependent_rows = 0 then blocks
+        else begin
+          let included = Hashtbl.create (List.length blocks) in
+          List.iter (fun (block : Model.block) -> Hashtbl.replace included block.uuid ()) blocks;
+          let refreshed = List.filter (fun (block : Model.block) ->
+            Hashtbl.mem dependent_rows block.uuid && not (Hashtbl.mem included block.uuid)) context.Outliner.blocks in
+          List.rev_append (List.rev blocks) refreshed
+        end in
+  let result = Rpc.outliner_patch_fields s.model.revision context s.outliner_state
     ?sync_error:(Pump.pending_sync_error session)
+    ~is_task:(outliner_is_task session)
     s.outliner_revision s.outliner_commands
     (has_pending_operations session)
     blocks deleted splices in
-  match Json.from_string encoded with
-  | `Assoc fields -> (match List.assoc_opt "result" fields with
-      | Some (`Assoc result) -> success session (`Assoc (("emptyJournals", empty_journals_json session) :: result))
-      | Some result -> success session result | None -> encoded)
-  | _ -> encoded
+  let agenda = if include_agenda then ["journalTasks", journal_tasks_json session] else [] in
+  success session (`Assoc (("emptyJournals", empty_journals_json session) :: agenda @ result))
 
-let outliner_patch session context changed_ids =
+let outliner_patch ?include_agenda session context changed_ids =
   let changed =
-    List.filter
-      (fun block -> List.mem block.Model.uuid changed_ids)
-      context.Outliner.blocks
+    match changed_ids with
+    | [] -> []
+    | _ -> List.filter
+        (fun block -> List.mem block.Model.uuid changed_ids)
+        context.Outliner.blocks
   in
-  outliner_patch_result session context changed [] []
+  outliner_patch_result ?include_agenda session context changed [] []
 
-let structural_outliner_patch anchored session before_context before_state
+let structural_outliner_patch ?include_agenda anchored session before_context before_state
     after_context =
   let blocks, deleted, splices =
     Rpc.structural_outliner_delta anchored before_context before_state
       after_context (state session).outliner_state
   in
-  outliner_patch_result session after_context blocks deleted splices
+  outliner_patch_result ?include_agenda session after_context blocks deleted splices
 
-let snapshot_visible session =
+let visible_snapshot ~graph_snapshot_recovery ?(include_agenda = true) session =
   let s = state session in
   let h = host session in
   let context_blocks =
@@ -596,12 +736,14 @@ let snapshot_visible session =
     then context_blocks
     else Model.visible_from s.model context_blocks
   in
-  snapshot session context_blocks blocks
+  snapshot_with_agenda ~graph_snapshot_recovery ~include_agenda session context_blocks blocks
 
-let sidebar_snapshot session =
+let snapshot_visible session = visible_snapshot ~graph_snapshot_recovery:false session
+
+let sidebar_snapshot ?(graph_snapshot_recovery = false) session =
   session.Types.state :=
     { !(session.Types.state) with Types.sidebar_deferred = false };
-  snapshot_visible session
+  visible_snapshot ~graph_snapshot_recovery session
 
 let graph_catalog_snapshot session =
   let s = state session in
@@ -615,7 +757,7 @@ let graph_catalog_snapshot session =
               | Some name -> `String name
               | None -> `Null)
            | None -> `Null )
-       ; ("journalTitleFormat", `String (Option.fold ~none:Journal.default_format ~some:Journal.format (query_db session)))
+       ; ("journalTitleFormat", journal_title_format_json session)
        ; ( "selectedGraphId"
          , match s.config with
            | Some config ->
@@ -629,9 +771,7 @@ let graph_catalog_snapshot session =
        ; ("isGraphCatalogPatch", `Bool true)
        ])
 
-let pending_sync_patch session =
-  success session
-    (Rpc.json_object
+let pending_sync_fields session =
        [
          ("revision", `Int (state session).model.revision)
        ; ("blocks", Rpc.json_list [])
@@ -645,7 +785,9 @@ let pending_sync_patch session =
        ; ( "hasPendingSemanticOperations"
          , `Bool (has_pending_operations session) )
        ; ("isPendingSyncPatch", `Bool true)
-       ])
+       ]
+
+let pending_sync_patch session = success session (Rpc.json_object (pending_sync_fields session))
 
 let reconcile_authoritative_blocks session =
   match (Model.unsynced_blocks (state session).model,
@@ -697,7 +839,8 @@ let outliner_action_context session context message =
   let current = (state session).outliner_state in
   let targets = Outliner.interaction_targets current |> Outliner.Sset.elements in
   let targets = match message with
-    | Outliner.Tap_block uuid | Tap_block_at (uuid, _) | Long_press_block uuid | Toggle_collapsed uuid | Zoom_in uuid -> uuid :: targets
+    | Outliner.Tap_block uuid | Tap_block_at (uuid, _) | Long_press_block uuid
+    | Toggle_block_selection uuid | Block_toolbar (uuid, _) | Toggle_collapsed uuid | Zoom_in uuid -> uuid :: targets
     | Drop_blocks value -> value.target_uuid :: targets
     | Set_task_status value -> value.status_uuid :: targets
     | Set_task_priority value -> value.priority_uuid :: targets
@@ -724,6 +867,49 @@ let outliner_action_context session context message =
         List.rev_append loaded blocks
       | _ -> blocks) [] missing in
     So.with_extra_blocks context extra, metadata || extra <> []
+
+let search_result_page_size = 20
+
+let search_page session ?journal_day ~offset ~limit query =
+  let h = host session in
+  let journal_day =
+    let formatted_day = Option.bind (query_db session) (fun db ->
+      Dev_query.Date_time_util.journal_title_to_int ~formatters:[Journal.format db] (String.trim query)) in
+    match formatted_day with Some _ -> formatted_day | None -> journal_day in
+  match h.Types.graph_search_page with
+  | Some search -> search ?journal_day ~offset ~limit query
+  | None ->
+    let all = match h.Types.graph_search with Some search -> search query | None -> [] in
+    let journal = Option.bind journal_day (fun day ->
+      Option.bind (query_db session) (fun db -> Search_index.journal_search_hit db day)) in
+    let all = match journal with None -> all | Some journal ->
+      journal :: List.filter (fun (hit : Search_index.indexed_search_hit) -> hit.uuid <> journal.uuid) all in
+    let rec slice skip remaining acc = function
+      | [] -> List.rev acc, false
+      | _ when remaining = 0 && skip = 0 -> List.rev acc, true
+      | _ :: rest when skip > 0 -> slice (skip - 1) remaining acc rest
+      | hit :: rest -> slice 0 (remaining - 1) (hit :: acc) rest in
+    slice offset limit [] all
+
+let rec changes_title = function
+  | Ops.Save_title _ -> true
+  | Ops.Atomic intents -> List.exists changes_title intents
+  | _ -> false
+
+let refresh_retained_search session =
+  let current = state session in
+  if current.search_result_pages <> [] && not (String_kit.is_blank current.search_query) then (
+    let target_count = max search_result_page_size current.search_result_count in
+    let rec refresh pages offset =
+      let limit = min Search_index.max_page_size (target_count - offset) in
+      let found, has_more = search_page session ?journal_day:current.search_journal_day
+        ~offset ~limit current.search_query in
+      let count = offset + List.length found in
+      let pages = found :: pages in
+      if has_more && count > offset && count < target_count then refresh pages count
+      else pages, count, has_more in
+    let search_result_pages, search_result_count, search_has_more = refresh [] 0 in
+    session.Types.state := {current with search_result_pages; search_result_count; search_has_more})
 
 let dispatch_outliner_event session payload =
   match Rpc.outliner_message payload with
@@ -798,6 +984,8 @@ let dispatch_outliner_event session payload =
         (match enqueue_result with
          | Error error -> Rpc.failure "outliner_effect_failed" error
          | Ok () ->
+           if List.exists (fun (operation : Ops.pending_operation) -> changes_title operation.intent) operations then
+             refresh_retained_search session;
            let page_scoped =
              aggregate <> None
              || (operations <> []
@@ -867,22 +1055,70 @@ let dispatch_outliner_event session payload =
             | Some (uuid, collapsed), _ -> So.set_reference_collapsed session uuid collapsed
             | None, Outliner.Toggle_collapsed _ -> So.persist_collapsed_nodes session
             | _ -> ());
-           if reference_toggle <> None || external_results || (state session).node_routes <> [] then
-             snapshot_visible session
+           let tasks_visible = tasks_visible session in
+           let include_agenda = tasks_visible && operations <> [] in
+           let editor_snapshot () =
+             visible_snapshot ~graph_snapshot_recovery:false ~include_agenda session in
+           if reference_toggle <> None || (state session).node_routes <> [] then
+             editor_snapshot ()
            else
              (match if template_copies <> [] then So.Structural_diff
                     else event_patch_plan ?db:context.Outliner.db message operations with
+              | So.Patch_blocks _ when external_results && tasks_visible ->
+                (* Tasks renders its own rows from the agenda. The editor state
+                   can travel on its own while a draft is being composed. *)
+                outliner_patch ~include_agenda session projected []
+              | _ when external_results -> editor_snapshot ()
               | So.Patch_blocks changed ->
-                outliner_patch session projected changed
+                outliner_patch ~include_agenda session projected changed
               | So.Structural_diff ->
                 if aggregate <> None && not page_scoped then
-                  snapshot_visible session
+                  editor_snapshot ()
                 else
-                  structural_outliner_patch page_scoped session context
+                  structural_outliner_patch ~include_agenda page_scoped session context
                     previous projected))
     end
 
-let switch_graph_model session payload =
+let set_sidebar_page session (page : Model.entity_summary) ~zoom =
+  session.Types.state := { (state session) with selected_sidebar_page = Some page };
+  session.state := { (state session) with related_blocks =
+    (if selected_page_is_tag session then [] else So.references_for_node session page.uuid) };
+  reset_outliner session;
+  if zoom then begin
+    let outliner_state, _ = Outliner.update (base_outliner_context_live session)
+      (state session).outliner_state (Outliner.Zoom_in page.uuid) in
+    session.state := { (state session) with outliner_state }
+  end
+
+let describe_node_route session ~uuid ~page ~scroll_target ~zoom_to_block =
+  let h = host session in
+  let is_tag = Option.exists (fun check -> check uuid) h.Types.graph_node_is_tag in
+  let is_property = Option.exists (fun check -> check uuid) h.Types.graph_node_is_property in
+  let related_blocks =
+    if not is_tag then So.references_for_node session uuid
+    else if So.uses_paged_tag_objects session then []
+    else Option.value ~default:[] (Option.bind h.graph_tag_objects (fun load -> load uuid)) in
+  { Types.uuid; is_tag; is_property; page; scroll_target; zoom_to_block;
+    related_blocks; state = Outliner.empty }
+
+let restore_snapshot_navigation session (previous : Types.session_state) =
+  match (host session).Types.graph_node_destination with
+  | None -> ()
+  | Some resolve ->
+    Option.iter (fun (selected : Model.entity_summary) ->
+      Option.iter (fun (page, zoom) ->
+        set_sidebar_page session (if zoom then selected else page) ~zoom)
+        (resolve selected.uuid)) previous.selected_sidebar_page;
+    List.iter (fun (route : Types.node_route) ->
+      Option.iter (fun ((page : Model.entity_summary), zoom_to_block) ->
+        let scroll_target = Option.bind route.scroll_target (fun uuid ->
+          match resolve uuid with
+          | Some (target, true) when target.uuid = page.uuid -> Some uuid
+          | _ -> None) in
+        push_node_route session (describe_node_route session ~uuid:route.uuid ~page
+          ~scroll_target ~zoom_to_block)) (resolve route.uuid)) previous.node_routes
+
+let switch_graph_model ?(preserve_navigation = false) session payload =
   match (host session).Types.model_for_graph with
   | Some load ->
     (try
@@ -895,9 +1131,10 @@ let switch_graph_model session payload =
             if uuid = "" then
               Error "graph storage payload requires graphId"
             else begin
+              let previous = state session in
               session.Types.state :=
                 {
-                  !(session.state) with
+                  previous with
                   model = load uuid;
                   active_graph_id = Some uuid;
                   accepted_server_t = None;
@@ -908,8 +1145,10 @@ let switch_graph_model session payload =
                 };
               clear_node_navigation session;
               session.state :=
-                { !(session.state) with selected_sidebar_page = None };
+                { !(session.state) with selected_sidebar_page = None; related_blocks = [] };
               reset_outliner session;
+              if preserve_navigation && previous.active_graph_id = Some uuid then
+                restore_snapshot_navigation session previous;
               Ok ()
             end
           | _ -> Error "graph storage payload requires graphId")
@@ -933,27 +1172,7 @@ let with_object action payload missing handle =
             (action ^ " payload must be an object")))
   | None -> Rpc.failure "invalid_params" missing
 
-let search_page session ~offset ~limit query =
-  let h = host session in
-  match h.Types.graph_search_page with
-  | Some search -> search ~offset ~limit query
-  | None ->
-    let all = match h.Types.graph_search with Some search -> search query | None -> [] in
-    let rec slice skip remaining acc = function
-      | [] -> List.rev acc, false
-      | _ when remaining = 0 && skip = 0 -> List.rev acc, true
-      | _ :: rest when skip > 0 -> slice (skip - 1) remaining acc rest
-      | hit :: rest -> slice 0 (remaining - 1) (hit :: acc) rest in
-    slice offset limit [] all
-
-let refresh_retained_search session =
-  let current = state session in
-  if current.search_result_pages <> [] && not (String_kit.is_blank current.search_query) then (
-    let found, has_more = search_page session ~offset:0 ~limit:(max 20 current.search_result_count) current.search_query in
-    session.Types.state := {current with search_result_pages = [found];
-      search_result_count = List.length found; search_has_more = has_more})
-
-let stage_result session operation_id base_t intent =
+let stage_result_with ~after_stage session operation_id base_t intent =
   match
     enqueue_semantic session
       {
@@ -964,11 +1183,12 @@ let stage_result session operation_id base_t intent =
       }
   with
   | Ok () ->
-    let rec changes_title = function Ops.Save_title _ -> true
-      | Ops.Atomic intents -> List.exists changes_title intents | _ -> false in
     if changes_title intent then refresh_retained_search session;
+    after_stage ();
     snapshot_visible session
   | Error message -> Rpc.failure "stage_operation_failed" message
+
+let stage_result = stage_result_with ~after_stage:(fun () -> ())
 
 let editing_cursor session =
   match projection_server_t session with
@@ -1046,6 +1266,9 @@ let configure session _input fields =
     let authentication_changed = match (state session).config with
       | Some previous -> previous.Api.token <> config.token
       | None -> false in
+    if authentication_changed || Option.exists (fun (previous : Api.api_config) ->
+      previous.base_url <> config.base_url) (state session).config then
+      Journal_task_dates.clear_cache session.journal_tasks;
     if changed || authentication_changed then cancel_pending_sync session;
     if changed then
       session.state := { !(session.state) with semantic_queue = [] };
@@ -1145,16 +1368,16 @@ let hydrate_outliner_rows session payload =
       if Hashtbl.length found < Hashtbl.length wanted then collect (base_outliner_context session).Outliner.blocks;
       List.iter (fun route ->
         if Hashtbl.length found < Hashtbl.length wanted then collect (node_route_context session route).Outliner.blocks) (state session).node_routes;
+      let db = query_db session in
+      let hydrate (block : Model.block) = match Rpc.visible_block_json block with
+        | `Assoc fields when block.breadcrumbs <> [] ->
+          `Assoc (with_breadcrumb_journal_days db block.breadcrumbs fields)
+        | json -> json in
       success session (Rpc.json_object ["isOutlinerContentPatch", `Bool true;
         "selectedGraphId", (match (state session).config with Some config -> `String config.Api.graph_id | None -> `Null);
         "hydratedBlocks", Rpc.json_list (List.filter_map (fun id ->
-          Option.map Rpc.visible_block_json (Hashtbl.find_opt found id)) ids)])
+          Option.map hydrate (Hashtbl.find_opt found id)) ids)])
   with Yojson.Json_error message -> Rpc.failure "invalid_params" message
-
-let asset_cache_path session uuid asset_type =
-  (host session).resolve_asset_path
-    (Filename.concat "Assets"
-      (Api.url_encode uuid ^ "." ^ Api.url_encode (Api.normalize_asset_type asset_type)))
 
 let cached_image_gallery session uuid =
   let blocks = (outliner_context session).Outliner.blocks in
@@ -1291,32 +1514,27 @@ let select_page session payload =
      with
      | Some page ->
        clear_node_navigation session;
-       session.Types.state :=
-         { !(session.state) with selected_sidebar_page = Some page };
-       session.state :=
-         {
-           !(session.state) with
-           related_blocks =
-             (if selected_page_is_tag session then []
-              else
-                So.references_for_node session page.Model.uuid);
-         };
-       reset_outliner session;
        let _, zoom = So.sidebar_node_destination session page in
-       if zoom then begin
-         let outliner_state, _ = Outliner.update
-           (So.base_outliner_context_live session) (state session).outliner_state
-           (Outliner.Zoom_in page.uuid) in
-         session.state := { !(session.state) with outliner_state }
-       end;
+       set_sidebar_page session page ~zoom;
        snapshot_visible session
      | None ->
        Rpc.failure "unknown_page" "The selected page is not available")
   | _ -> Rpc.failure "invalid_params" "selectPage requires a page id"
 
-let open_node session fields =
+let after_finishing_outliner_edit session navigate =
+  match Outliner.editing_uuid (state session).outliner_state with
+  | None -> navigate ()
+  | Some _ ->
+    let response = dispatch_outliner_event session {|{"type":"cancelEditing"}|} in
+    if Json.Util.member "ok" (Json.from_string response) = `Bool true then navigate ()
+    else response
+
+let open_node_with_route ~replace session fields =
   match Rpc.required_string fields "uuid" with
   | Error message -> Rpc.failure "invalid_params" message
+  | Ok uuid when replace && (match (state session).node_routes with
+      | [route] -> route.uuid = uuid
+      | _ -> false) -> snapshot_visible session
   | Ok uuid ->
     (match
        (match (host session).Types.graph_node_destination with
@@ -1330,40 +1548,19 @@ let open_node session fields =
        let reveal = zoom && List.assoc_opt "reveal" fields = Some (`Bool true) in
        let scroll_target = if reveal then Some uuid else None in
        let uuid = if reveal then page.uuid else uuid in
-       let tag =
-         match (host session).graph_node_is_tag with
-         | Some check -> check uuid
-         | None -> false
-       in
-       let property =
-         match (host session).graph_node_is_property with
-         | Some check -> check uuid
-         | None -> false
-       in
-       let related =
-         if tag && So.uses_paged_tag_objects session then []
-         else if tag then
-           match (host session).graph_tag_objects with
-           | Some load -> Option.value ~default:[] (load uuid)
-           | None -> []
-         else So.references_for_node session uuid
-       in
-       let route =
-         {
-           Types.uuid;
-           is_tag = tag;
-           is_property = property;
-           page;
-           scroll_target;
-           zoom_to_block = zoom && not reveal;
-           related_blocks = related;
-           state = Outliner.empty;
-         }
-       in
-       push_node_route session route;
-       snapshot_visible session
+       let route = describe_node_route session ~uuid ~page ~scroll_target
+         ~zoom_to_block:(zoom && not reveal) in
+       let open_route () =
+         if replace then clear_node_navigation session;
+         push_node_route session route;
+         snapshot_visible session in
+       if replace then after_finishing_outliner_edit session open_route
+       else open_route ()
      | None ->
-       Rpc.failure "unknown_node" "The referenced node is not available")
+       if replace then Rpc.failure "invalid_deep_link" "The linked block is not available"
+       else Rpc.failure "unknown_node" "The referenced node is not available")
+
+let open_node session fields = open_node_with_route ~replace:false session fields
 
 let send_message session payload =
   match Rpc.send_payload payload with
@@ -1443,9 +1640,13 @@ let send_tagged session input fields =
     let* uuid = Rpc.required_string fields "uuid" in
     let* now = Rpc.optional_int fields "now" in
     let* status = Rpc.optional_status_payload input in
+    let* scheduled = Rpc.optional_int fields "scheduled" in
+    let* deadline = Rpc.optional_int fields "deadline" in
     let now = Option.value ~default:(now_ms ()) now in
     let text = String.trim text in
     if text = "" then Error "Enter text to capture" else
+    if status = None && (scheduled <> None || deadline <> None) then
+      Error "Choose a task status before setting task dates" else
     let* operations = capture_operations session uuid text now None in
     match operations with
     | [] -> Error "The capture is unavailable"
@@ -1464,6 +1665,11 @@ let send_tagged session input fields =
           Ok (Ops.Atomic [intent; Ops.Set_property {Ops.uuid; attr = "logseq.property/status";
             expected = Effects.stored_status_value db uuid;
             value = Some (Effects.status_reference status)}]) in
+      let date_changes = List.filter_map (fun (attr, value) ->
+        Option.map (fun value -> {Ops.attr; expected = None; value = Some (Ops.Int_value value)}) value)
+        ["logseq.property/scheduled", scheduled; "logseq.property/deadline", deadline] in
+      let intent = if date_changes = [] then intent
+        else Ops.Atomic [intent; Ops.Set_properties {Ops.uuid; updated_at = None; changes = date_changes}] in
       Ok {operation with Ops.intent = intent}
   in
   match prepared with
@@ -1479,6 +1685,14 @@ let composer_tags session =
   Rpc.success (`Assoc ["selectedGraphId", (match (state session).config with Some config -> `String config.graph_id | None -> `Null);
     "composerTagChoices", `List (List.map (fun (tag : Model.entity_summary) ->
       `Assoc ["uuid", `String tag.uuid; "title", `String tag.title]) tags)])
+
+let composer_references session fields =
+  match Rpc.required_string fields "query" with
+  | Error message -> Rpc.failure "invalid_params" message
+  | Ok query ->
+    Rpc.success (`Assoc ["selectedGraphId", (match (state session).config with Some config -> `String config.graph_id | None -> `Null);
+      "composerReferences", `Assoc ["query", `String query;
+        "candidates", Rpc.reference_candidates_json (outliner_context session) query]])
 
 let send_task session input fields =
   match
@@ -1538,14 +1752,10 @@ let update_block_status session input fields =
               | Some uuid -> Some (Ops.Ref_uuid uuid)
               | None -> None)
          in
-         stage_result session operation_id cursor
-           (Ops.Set_property
-              {
-                Ops.uuid;
-                attr = "logseq.property/status";
-                expected;
-                value = Some (Rpc.status_semantic_ref status);
-              }))
+         let value = Some (Rpc.status_semantic_ref status) in
+         let intent = Task_recurrence.status_edit ?db:(query_db session) ~now:(now_ms ()) ~uuid ~expected ~value
+           (Ops.Set_property {Ops.uuid; attr = "logseq.property/status"; expected; value}) in
+         stage_result session operation_id cursor intent)
   else
     match
       let ( let* ) = Result.bind in
@@ -1761,7 +1971,7 @@ let publish_flashcards session (decks : Flashcard_decks.state) cards error =
   session.Types.state := {(state session) with flashcards = cards;
     flashcard_decks = {decks with choices; error}}
 
-let reload_flashcards session now =
+let reload_flashcards ?(resume = false) session now =
   let decks = flashcard_deck_state session in
   match flashcards_in_scope ~all:true session now decks.selected with
   | Error message -> publish_flashcards session {decks with total_cards = 0} [] (Some message)
@@ -1774,7 +1984,20 @@ let reload_flashcards session now =
         List.iter (fun (card : Flashcards.due_card) -> Hashtbl.replace by_uuid card.block.uuid card) all;
         Ok (List.filter_map (Hashtbl.find_opt by_uuid) remaining) in
     (match cards with
-     | Ok cards -> publish_flashcards session decks cards None
+     | Ok cards ->
+       let uuid (card : Flashcards.due_card) = card.block.uuid in
+       let cards = if resume && decks.practice_remaining = None then begin
+           let by_uuid = Hashtbl.create (List.length cards) in
+           List.iter (fun card -> Hashtbl.replace by_uuid (uuid card) card) cards;
+           let retained = List.filter_map (fun old ->
+             let id = uuid old in
+             let card = Hashtbl.find_opt by_uuid id in
+             Hashtbl.remove by_uuid id;
+             card) (state session).flashcards in
+           retained @ List.filter (fun card -> Hashtbl.mem by_uuid (uuid card)) cards
+         end else cards in
+       let decks = {decks with practice_remaining = Option.map (fun _ -> List.map uuid cards) decks.practice_remaining} in
+       publish_flashcards session decks cards None
      | Error message -> publish_flashcards session decks [] (Some message))
 
 let flashcard_deck_action session fields =
@@ -1840,10 +2063,15 @@ let sync_transport_editing session =
   Outliner.editing_uuid s.outliner_state <> None
   || List.exists (fun (route : Types.node_route) -> Outliner.editing_uuid route.state <> None) s.node_routes
 
-let publish_sync_transport session transport =
-  session.Types.state := { (state session) with
-    sync_transport = transport; sync_connected = Sync_driver.connected transport };
-  snapshot_visible session
+let publish_sync_transport ?(projection_changed = true) session transport =
+  let current = state session in
+  let sync_connected = Sync_driver.connected transport in
+  session.Types.state := { current with sync_transport = transport; sync_connected };
+  if projection_changed || current.sync_connected <> sync_connected
+     || (host session).Types.show_notifications = None then snapshot_visible session
+  else
+    Rpc.success (Rpc.json_object (("syncTransport", Sync_driver.to_yojson transport)
+      :: pending_sync_fields session))
 
 let begin_sync_transport session _input _fields =
   match (state session).config with
@@ -1862,7 +2090,7 @@ let sync_transport_event session _input fields =
   if field "generation" <> `Int (Sync_driver.generation previous)
      || field "graphId" <> `String current_graph
      || current_graph <> Sync_driver.graph_id previous then
-    publish_sync_transport session (Sync_driver.without_commands previous)
+    publish_sync_transport ~projection_changed:false session (Sync_driver.without_commands previous)
   else
     let message = match field "message" with `String value -> value | _ -> "Transport failed" in
     let event = match field "type" with
@@ -1877,10 +2105,16 @@ let sync_transport_event session _input fields =
     match event with
     | None -> Rpc.failure "invalid_sync_transport_event" "Sync event requires a supported type and payload"
     | Some event ->
+      let previous_db = query_db session in
+      let previous_revision = (state session).model.revision in
       let apply_frame body = match (host session).Types.apply_sync_event with
         | None -> Error "Graph sync transport is unavailable"
         | Some apply ->
           (match apply body with
+           | Error "journal belongs to another graph" ->
+             (* A stale transport frame for a graph the session switched
+                away from; nothing to apply and not a user-facing failure. *)
+             Ok (projection_server_t session)
            | Error _ as error -> error
            | Ok () -> reconcile_authoritative_blocks session; Ok (projection_server_t session)) in
       let receive event = Sync_driver.receive ~cursor:(projection_server_t session)
@@ -1902,7 +2136,12 @@ let sync_transport_event session _input fields =
               receive (Sync_driver.Submission_response (active.id, body, server_t))
           else receive event
         | _ -> receive event in
-      publish_sync_transport session transport
+      let projection_changed = previous_revision <> (state session).model.revision ||
+        match previous_db, query_db session with
+        | Some before, Some after -> before != after
+        | None, None -> false
+        | _ -> true in
+      publish_sync_transport ~projection_changed session transport
 
 let child_context session parent_id =
   let current = outliner_context session in
@@ -1913,14 +2152,206 @@ let child_context session parent_id =
      | None -> current)
   | None -> current
 
-let deep_link_response session extra =
-  match Json.from_string (snapshot_visible session) with
+let append_deep_link_result response extra =
+  match Json.from_string response with
   | `Assoc envelope ->
-    let fields = match List.assoc_opt "result" envelope with Some (`Assoc fields) -> fields | _ -> [] in
-    Json.to_string (`Assoc (("result", `Assoc (extra @ fields)) :: List.remove_assoc "result" envelope))
+    (match List.assoc_opt "result" envelope with
+     | Some (`Assoc fields) ->
+       Json.to_string (`Assoc (("result", `Assoc (extra @ fields)) :: List.remove_assoc "result" envelope))
+     | _ -> response)
   | _ -> Rpc.failure "invalid_deep_link" "No application projection is available"
 
-let graph_deep_link session graph page block =
+let deep_link_response session extra =
+  append_deep_link_result (snapshot_visible session) extra
+
+let widget_decrypt text = Ok text
+
+let widget_block_is_visible db visible eid =
+  Graph_read.value db eid "block/page" <> None
+  && Graph_read.value db eid "block/name" = None
+  && Graph_read.value db eid "logseq.property/built-in?" <> Some (Datascript.Bool true)
+  && visible eid
+
+let widget_title ?(minimum = 1) db eid =
+  Option.bind (Graph_read.entity_summary widget_decrypt db eid) (fun (block : Model.entity_summary) ->
+    let title = String.trim block.title in
+    let rec preview offset length =
+      if offset = String.length title || length = 160 then
+        if length >= minimum then Some { block with title = String.sub title 0 offset } else None
+      else
+        let char = String.get_utf_8_uchar title offset in
+        preview (offset + Uchar.utf_decode_length char) (length + 1)
+    in
+    preview 0 0)
+
+let widget_block_fields (block : Model.entity_summary) =
+  ["uuid", `String block.uuid; "title", `String block.title]
+
+let widget_status = "logseq.property/status"
+let widget_task_limit = 10
+
+let widget_status_choices db eid =
+  match Datascript.entid db "db/ident" (Datascript.Keyword widget_status) with
+  | None -> []
+  | Some property ->
+    Graph_read.closed_value_eids db property
+    |> Graph_read.scope_closed_value_eids db ~owner:eid
+    |> List.filter_map (Graph_read.choice_metadata widget_decrypt db)
+
+let widget_status_appearance (status : Model.status) =
+  let style = Task_status_style.style ~ident:status.ident ~icon_id:status.icon_id ~title:status.title in
+  let light, dark = Task_status_style.colors style ~custom:status.icon_color in
+  `Assoc ["icon", `String (Task_status_style.icon style);
+          "light", `String light; "dark", `String dark]
+
+let widget_status_choice (status : Model.status) =
+  match Rpc.status_response_json status with
+  | `Assoc fields -> `Assoc (("appearance", widget_status_appearance status) :: fields)
+  | json -> json
+
+let widget_graph_locked session =
+  selected_graph_is_encrypted session && not (selected_graph_is_unlocked session)
+
+let active_widget_db session =
+  match (state session).config with
+  | Some config when config.Api.graph_id <> "" && not (widget_graph_locked session) ->
+    (* The mobile host opens an encrypted local graph only after loading its key.
+       The local projection can already be open while the catalog is loading. *)
+    Option.map (fun db -> config.graph_id, db) (active_graph_db session config.graph_id)
+  | _ -> None
+
+let shortcut_capture_db session graph_id =
+  match (state session).active_graph_id with
+  | Some active when active = graph_id -> active_graph_db session graph_id
+  | _ ->
+    Option.bind (active_widget_db session) (fun (active, db) ->
+      if active = graph_id then Some db else None)
+
+let widget_random_interval_ms = 60 * 60 * 1000
+
+let widget_random_sample db visible =
+  let module Ds = Datascript in
+  let attr = "block/page" in
+  let first_eid seq = match Seq.uncons seq with
+    | Some ((datom : Ds.datom), _) when datom.a = attr -> Some datom.e
+    | _ -> None in
+  let first_page_block = Ds.Db.seek_datoms db Ds.Aevt ~a:attr () in
+  let last_page_block = Ds.Db.rseek_datoms db Ds.Aevt ~a:attr () in
+  match first_eid first_page_block, first_eid last_page_block with
+  | Some first, Some last ->
+    let visited = Hashtbl.create 64 in
+    let bounded datoms =
+      datoms |> Seq.take 16 |> Seq.take_while (fun (datom : Ds.datom) -> datom.a = attr) in
+    let window eid = bounded (Ds.Db.seek_datoms db Ds.Aevt ~a:attr ~e:eid ()) in
+    (* Seek across the page membership index so built-in pages and properties
+       do not crowd out blocks in sparse graphs. Bound both fallback windows. *)
+    let starts = List.init 8 (fun _ -> Random.int_in_range ~min:first ~max:last) in
+    let candidates = Seq.append (List.to_seq starts |> Seq.flat_map window)
+      (Seq.append (bounded first_page_block) (bounded last_page_block)) in
+    candidates |> Seq.filter_map (fun (datom : Ds.datom) ->
+      if Hashtbl.mem visited datom.e then None else (
+        Hashtbl.add visited datom.e ();
+        if visible datom.e && not (Graph_read.entity_is_instance_of db datom.e "logseq.class/Asset") then
+          Option.map (fun _ -> datom.e) (widget_title ~minimum:5 db datom.e)
+        else None))
+    |> Seq.take 24 |> List.of_seq
+  | _ -> []
+
+let widget_random_blocks db visible eids =
+  eids |> List.filter_map (fun eid ->
+    if visible eid && not (Graph_read.entity_is_instance_of db eid "logseq.class/Asset") then
+      Option.map (fun block -> `Assoc (widget_block_fields block)) (widget_title ~minimum:5 db eid)
+    else None)
+
+let widget_snapshot ?(resample = false) session =
+  let module Ds = Datascript in
+  match active_widget_db session with
+  | Some (graph_id, db) ->
+    let now = now_ms () in
+    let still_fresh = match !(session.Types.widget_random_sample) with
+      | Some (id, sampled_at, _) ->
+        id = graph_id && now >= sampled_at && now - sampled_at < widget_random_interval_ms
+      | None -> false in
+    (match !(session.Types.widget_snapshot) with
+     | Some (id, previous, response) when id = graph_id && db == previous && still_fresh && not resample -> response
+     | _ ->
+       let visible = widget_block_is_visible db (Graph_read.related_candidate_is_visible db) in
+       let tasks = ref [] in
+       let add_task (datom : Ds.datom) =
+         let eid = datom.e in
+         if visible eid && not (List.exists (fun (_, _, id, _, _) -> id = eid) !tasks) then
+           match Graph_read.status_for_eid widget_decrypt db eid, widget_title db eid with
+           | Some status, Some block ->
+             let completed = List.mem status.ident
+               [Some "logseq.property/status.done"; Some "logseq.property/status.canceled"] in
+             let updated = Option.value ~default:0
+               (Graph_read.int_value (Graph_read.value db eid "block/updated-at")) in
+             tasks := take widget_task_limit (List.sort (fun (a, t, id, _, _) (b, u, other, _, _) ->
+               compare (a, -t, id) (b, -u, other)) ((completed, updated, eid, block, status) :: !tasks))
+           | _ -> () in
+       Ds.Db.datoms db Ds.Aevt ~a:widget_status () |> Seq.iter add_task;
+       Ds.entid db "db/ident" (Ds.Keyword "logseq.class/Task")
+       |> Option.iter (fun root -> Graph_read.class_descendants db root |> List.iter (fun tag ->
+         Datascript_value.datoms_by_ref db Ds.Aevt "block/tags" tag |> Seq.iter add_task));
+       let random_eids = match !(session.widget_random_sample) with
+         | Some (_, _, eids) when still_fresh && not resample -> eids
+         | _ ->
+           let eids = widget_random_sample db visible in
+           session.widget_random_sample := Some (graph_id, now, eids);
+           eids in
+       let random_blocks = widget_random_blocks db visible random_eids in
+       let tasks = List.map (fun (_, _, eid, block, (status : Model.status)) ->
+         let choices = widget_status_choices db eid |> List.map widget_status_choice in
+         `Assoc (["status", `String status.title; "statusUuid", `String status.uuid;
+           "statusAppearance", widget_status_appearance status; "statusChoices", `List choices] @ widget_block_fields block)) !tasks in
+       let date_patterns = List.map (fun pattern -> `String pattern) (Journal.widget_date_patterns (Journal.format db)) in
+       let response = Rpc.success (`Assoc ["graphId", `String graph_id; "tasks", `List tasks;
+         "journalTitlePatterns", `List date_patterns;
+         "randomBlocks", `List random_blocks; "randomBlocksVersion", `Int 2]) in
+       session.widget_snapshot := Some (graph_id, db, response);
+       response)
+  | None ->
+    session.widget_snapshot := None;
+    session.widget_random_sample := None;
+    Rpc.success (`Assoc ["tasks", `List []; "randomBlocks", `List [];
+      "graphLocked", `Bool (widget_graph_locked session)])
+
+let widget_task session graph_id uuid =
+  let open Datascript in
+  let ( let* ) = Option.bind in
+  let* active_graph_id, db = active_widget_db session in
+  if active_graph_id <> graph_id then None else
+  let* eid = entid db "block/uuid" (Uuid uuid) in
+  if not (widget_block_is_visible db (Graph_read.related_candidate_is_visible db) eid) then None else
+  let* status = Graph_read.status_for_eid widget_decrypt db eid in
+  Some (db, status, widget_status_choices db eid)
+
+let set_widget_task_status session fields =
+  let ( let* ) = Result.bind in
+  let update =
+    let* graph_id = Rpc.required_string fields "graphId" in
+    let* uuid = Rpc.required_string fields "uuid" in
+    let* expected_uuid = Rpc.required_string fields "expectedStatusUuid" in
+    let* status_uuid = Rpc.required_string fields "statusUuid" in
+    let* db, current, choices = match widget_task session graph_id uuid with
+      | Some task -> Ok task | None -> Error "The task is no longer available" in
+    if current.uuid = status_uuid then Ok None
+    else if current.uuid <> expected_uuid then Error "The task status has changed" else
+    let* status = match List.find_opt (fun (status : Model.status) -> status.uuid = status_uuid) choices with
+      | Some status -> Ok status | None -> Error "The task status is no longer available" in
+    let expected = Effects.stored_status_value db uuid in
+    let value = Some (Effects.status_reference status) in
+    Ok (Some (Task_recurrence.status_edit ~db ~now:(now_ms ()) ~uuid ~expected ~value
+      (Ops.Set_property { uuid; attr = widget_status; expected; value }))) in
+  match update with
+  | Error message -> Rpc.failure "invalid_widget_task" message
+  | Ok None -> snapshot_visible session
+  | Ok (Some intent) ->
+    (match editing_cursor session with
+     | Ok cursor -> stage_result session (fresh_squuid ()) cursor intent
+     | Error (code, message) -> Rpc.failure code message)
+
+let graph_deep_link ?(from_widget = false) session graph page block =
   let current = state session in
   let graph = if graph = "" then Option.fold ~none:"" ~some:(fun (c : Api.api_config) -> c.graph_id) current.config else graph in
   let matches (candidate : Api.api_graph) = candidate.id = graph || candidate.name = graph in
@@ -1938,7 +2369,9 @@ let graph_deep_link session graph page block =
   match target with
   | Error message -> Rpc.failure "invalid_deep_link" message
   | Ok target when Option.map (fun (config : Api.api_config) -> config.graph_id) current.config <> Some target ->
-    deep_link_response session ["deepLinkGraphId", `String target]
+    let switch_graph () = deep_link_response session ["deepLinkGraphId", `String target] in
+    if from_widget then after_finishing_outliner_edit session switch_graph
+    else switch_graph ()
   | Ok _ ->
     (match block, page with
      | None, None -> deep_link_response session ["deepLinkQuickAction", `String "journal"]
@@ -1953,6 +2386,12 @@ let graph_deep_link session graph page block =
                | None -> Datascript.entid db "block/uuid" (Datascript.Uuid target)) in
          Option.bind id (Graph_read.uuid_for_eid db)) in
        match uuid with
+       | Some uuid when from_widget ->
+         let response = open_node_with_route ~replace:true session ["uuid", `String uuid] in
+         let json = Json.from_string response in
+         if Yojson.Basic.Util.member "ok" json = `Bool true then
+           append_deep_link_result response ["widgetBlockUuid", `String uuid]
+         else response
        | Some uuid -> deep_link_response session ["deepLinkNodeUuid", `String uuid]
        | None -> Rpc.failure "invalid_deep_link" "The linked page or block is not available")
 
@@ -1965,6 +2404,12 @@ let rec dispatch session action payload =
       handle
   in
   match action with
+  | "widgetSnapshot" ->
+    (match payload with
+     | None -> widget_snapshot session
+     | Some _ -> object_action (fun _ fields ->
+       widget_snapshot ~resample:(List.assoc_opt "resampleRandomBlocks" fields = Some (`Bool true)) session))
+  | "setWidgetTaskStatus" -> object_action (fun _ -> set_widget_task_status session)
   | "completeAssetTranscription" -> object_action (fun _ fields ->
     match Rpc.required_string fields "parentId", Rpc.required_string fields "text" with
     | Ok parent_id, Ok text ->
@@ -1983,12 +2428,43 @@ let rec dispatch session action payload =
       if existing then snapshot_visible session else
         send_message session (Some (Json.to_string (`Assoc ["uuid", `String uuid; "text", `String text])))
     | _, Error message | Error message, _ -> Rpc.failure "invalid_shared_capture" message)
+  | "captureShortcutText" -> object_action (fun _ fields ->
+    match Option.bind (Result.to_option (Rpc.required_string fields "graphId"))
+      (shortcut_capture_db session) with
+    | Some db ->
+      if List.assoc_opt "task" fields = Some (`Bool true) then (
+        let ( let* ) = Result.bind in
+        let capture () =
+          let* uuid = Rpc.required_string fields "uuid" in
+          let* text = Shared_capture.text fields in
+          let* now = Rpc.optional_int fields "now" in
+          let* operations =
+            capture_operations session uuid text (Option.value ~default:(now_ms ()) now) None in
+          match operations with
+          | [] -> Error "The capture is unavailable"
+          | first :: _ ->
+            let intents = List.map (fun op -> op.Ops.intent) operations in
+            let* tx = Pending_projection.compile db (Ops.Atomic intents) in
+            let inserted = Datascript.db_with tx db in
+            let expected = Outliner_effects.stored_status_value inserted uuid in
+            let status = Ops.Set_property {
+              uuid; attr = "logseq.property/status"; expected;
+              value = Some (Ops.Ref_ident "logseq.property/status.todo");
+            } in
+            enqueue_semantic session {first with Ops.intent = Ops.Atomic (intents @ [status])}
+        in
+        match capture () with
+        | Ok () -> snapshot_visible session
+        | Error message -> Rpc.failure "capture_failed" message)
+      else dispatch session "captureShared" payload
+    | _ -> Rpc.failure "capture_failed" "The selected graph is unavailable")
   | "handleDeepLink" -> object_action (fun _ fields ->
     match Shared_capture.deep_link fields with
     | Error message -> Rpc.failure "invalid_deep_link" message
     | Ok (`Capture text) -> dispatch session "captureShared" (Some (Json.to_string
         (`Assoc (("text", `String text) :: List.filter (fun (key, _) -> key <> "text" && key <> "title" && key <> "url") fields))))
     | Ok (`Graph (graph, page, block)) -> graph_deep_link session graph page block
+    | Ok (`Widget_block (graph, uuid)) -> graph_deep_link ~from_widget:true session graph None (Some uuid)
     | Ok action ->
       let quick_action = match action with `Quick_action value -> `String value | _ -> `Null in
       let response = Json.from_string (snapshot_visible session) in
@@ -2220,7 +2696,7 @@ let rec dispatch session action payload =
              limit = min 64 (max 1 (integer "limit" 12))} in
            let search = match member "input" input with `String value -> value | _ -> "" in
            match Result_view.render ~cache:session.result_view_cache ~input:search ~include_values:false ~window db ~owner ~feature
-             ~encode_block:(result_block_encoder db) with
+             ~encode_block:(result_block_encoder session db) with
            | Error message -> Rpc.failure "invalid_view" message
            | Ok result -> (match member "views" result with
              | `List [view] -> Rpc.success (Rpc.with_node_icons (node_icon session) (with_local_assets session
@@ -2241,21 +2717,62 @@ let rec dispatch session action payload =
          if graph <> `Null && graph <> Option.fold ~none:`Null ~some:(fun c -> `String c.Api.graph_id) (state session).config
          then Rpc.failure "stale_graph" "The active graph changed. Reopen the editor"
          else
-           let column = if member "mode" input = `String "filter" then
+           let column = if member "mode" input = `String "taskDates" then
+             Journal_task_dates.values db (Journal_task_dates.targets db
+               (Json.Util.to_list (member "targets" input)))
+           else if member "mode" input = `String "filter" then
              Result_view.filter_values db ~owner ~feature:(required "featureType" input) ~attr
            else if attr = "block/title" || attr = "block/tags" || String.starts_with ~prefix:"user.property/" attr
              || String.starts_with ~prefix:"logseq.property/" attr then
-             Result_view.property_json db ~owner ~attr ~encode_block:(result_block_encoder db)
+             Result_view.property_json db ~owner ~attr ~encode_block:(result_block_encoder session db)
            else invalid_arg "This property is unavailable" in
            Rpc.success (`Assoc ["isQueryPatch", `Bool true; "propertyValues", `Assoc ["key", `String key; "column", column]])
        with error -> Rpc.failure "invalid_property" (Printexc.to_string error))
      | _ -> Rpc.failure "graph_unavailable" "No graph is open")
   | "nodeProperties" ->
     (match payload, query_db session with
-     | Some owner, Some db -> (match Node_property.render db ~owner ~encode_block:(result_block_encoder db) with
+     | Some owner, Some db -> (match Node_property.render db ~owner ~encode_block:(result_block_encoder session db) with
          | Ok value -> success session (`Assoc ["nodeProperties", value])
          | Error message -> Rpc.failure "invalid_property" message)
      | _ -> Rpc.failure "graph_unavailable" "No graph is open")
+  | "collaboration" ->
+    (match payload, collaboration_identity session, query_db session with
+     | Some payload, Some (graph, actor), Some db ->
+       (try
+          let open Yojson.Basic.Util in
+          let input = Json.from_string payload in
+          let str key = member key input |> to_string in
+          let reply () = success session (`Assoc ["isCollaborationPatch", `Bool true]) in
+          if str "graphId" <> graph then Rpc.failure "stale_graph" "The active graph changed"
+          else
+            let target = str "target" in
+            match str "action" with
+            | "open" ->
+              session.Types.discussion := Some (graph, target);
+              reply ()
+            | "close" ->
+              if !(session.Types.discussion) = Some (graph, target) then session.discussion := None;
+              reply ()
+            | ("comment" | "reaction") as action ->
+              (match editing_cursor session with
+               | Error (code, message) -> Rpc.failure code message
+               | Ok cursor ->
+                 let uuid = fresh_squuid () and created_at = now_ms () in
+                 let intent = if action = "comment" then
+                   let targets = match member "targets" input with
+                     | `Null -> [target] | value -> List.map to_string (to_list value) in
+                   let reply_to = member "replyTo" input |> to_string_option in
+                   Ops.Add_comment {targets; thread = fresh_squuid (); reply_to; uuid;
+                     text = String.trim (str "text"); created_at}
+                 else
+                   let emoji = str "emoji" in
+                   let active = Collaboration.own_reactions db ~target ~actor ~emoji = [] in
+                   Ops.Set_reaction {target; actor; uuid; emoji; active; created_at} in
+                 stage_result session (fresh_squuid ()) cursor intent)
+            | _ -> Rpc.failure "invalid_collaboration" "Unknown discussion action"
+        with Yojson.Json_error _ | Yojson.Basic.Util.Type_error _ ->
+          Rpc.failure "invalid_collaboration" "Invalid discussion request")
+     | _ -> Rpc.failure "graph_unavailable" "Open a signed-in graph to use discussions")
   | "pdfAnnotation" ->
     (match payload, query_db session, (state session).config with
      | Some payload, Some db, Some config ->
@@ -2311,6 +2828,50 @@ let rec dispatch session action payload =
            | Some (`String graph), Some config -> graph = config.Api.graph_id
            | _ -> false in
          if not same_graph then Rpc.failure "stale_graph" "The active graph changed. Reopen the editor"
+         else if Json.Util.member "action" input = `String "refreshJournalTasks" then (
+           let day = `Int (Model.journal_day_for_ms (now_ms ())) in
+           if Json.Util.member "day" input = day then
+             ignore (journal_tasks_projection ~force:true session);
+           snapshot_visible session)
+         else if Json.Util.member "action" input = `String "saveTaskDates" then (
+           match editing_cursor session with
+           | Error (code, message) -> Rpc.failure code message
+           | Ok cursor ->
+             let intent = Journal_task_dates.mutation db input in
+             let flush = match Json.Util.member "editingUuid" input, (state session).outliner_state.editing with
+               | `Null, _ -> Ok ()
+               | `String uuid, Some editing when editing.uuid = uuid ->
+                 let response = dispatch_outliner_event session {|{"type":"saveEditing"}|} in
+                 (match Json.Util.member "ok" (Json.from_string response) with
+                  | `Bool true -> Ok ()
+                  | _ -> Error response)
+               | _ -> Error (Rpc.failure "stale_editor" "The active block changed. Reopen Task dates") in
+             (match flush, intent with
+              | Error response, _ -> response
+              | Ok (), None -> snapshot_visible session
+              | Ok (), Some intent ->
+                let after_stage () =
+                  let current = state session in
+                  let disclosed = match Json.Util.member "agendaDisclosedGroups" input with
+                    | `Null -> Json.Util.member "agendaCollapsedSections" input
+                    | groups -> groups in
+                  match disclosed, Json.Util.member "editingUuid" input,
+                        current.outliner_state.editing, Json.Util.member "tasksView" input with
+                  | `List groups, `String uuid, Some editing, (`Assoc _ as view) when editing.uuid = uuid ->
+                    let boolean key = Json.Util.member key view = `Bool true in
+                    let visible =
+                      match Json.Util.member "section" view with
+                      | `String ("today" | "upcoming" | "all" as section) ->
+                        Option.exists (fun (_, projection) ->
+                          Journal_task_dates.projection_task_is_visible projection ~section
+                            ~disclosed_groups:(List.filter_map (function `String key -> Some key | _ -> None) groups)
+                            ~group_by_page:(boolean "groupByPage") ~show_completed:(boolean "showCompleted")
+                            ~show_past:(boolean "showPast") uuid) (journal_tasks_projection session)
+                      | _ -> false in
+                    if not visible then session.state := {current with
+                      outliner_state = {current.outliner_state with editing = None; autocomplete = None}}
+                  | _ -> () in
+                stage_result_with ~after_stage session (fresh_squuid ()) cursor intent))
          else match editing_cursor session with
          | Error (code, message) -> Rpc.failure code message
          | Ok cursor when Yojson.Basic.Util.member "action" input = `String "editText" ->
@@ -2323,7 +2884,9 @@ let rec dispatch session action payload =
          | Ok cursor -> (match Node_property.mutation db ~now:(now_ms ()) ~fresh_uuid:fresh_squuid input with
              | Ok intent -> stage_result session (fresh_squuid ()) cursor intent
              | Error message -> Rpc.failure "invalid_property" message)
-        with error -> Rpc.failure "invalid_property" (Printexc.to_string error))
+        with
+        | Invalid_argument message -> Rpc.failure "invalid_property" message
+        | error -> Rpc.failure "invalid_property" (Printexc.to_string error))
      | _ -> Rpc.failure "graph_unavailable" "No graph is open")
   | "resultViews" ->
     (match payload, query_db session with
@@ -2411,9 +2974,11 @@ let rec dispatch session action payload =
          | None -> now_ms ())
       | None -> now_ms ()
     in
-    session.Types.state := {(state session) with flashcard_decks =
-      {(flashcard_deck_state session) with practice_remaining = None; completed = false}};
-    reload_flashcards session now;
+    let resume = (state session).flashcards <> [] in
+    if not resume then
+      session.Types.state := {(state session) with flashcard_decks =
+        {(flashcard_deck_state session) with practice_remaining = None; completed = false}};
+    reload_flashcards ~resume session now;
     debug
       ("loadFlashcards count="
        ^ string_of_int (List.length (state session).flashcards)
@@ -2481,15 +3046,20 @@ let rec dispatch session action payload =
       Rpc.failure "graph_changed" "The graph operation changed during snapshot download"
     else if forced && sync_transport_editing session then
       Rpc.failure "snapshot_deferred" "Snapshot import waits for editing to finish"
-    else Rpc.import_snapshot payload h.Types.import_snapshot
-      (fun payload -> switch_graph_model session payload)
-      (fun () -> sidebar_snapshot session)
+    else
+      let graph_snapshot_recovery = forced && match s.active_graph_id with
+        | Some id -> graph_id = `String id
+        | None -> false in
+      Rpc.import_snapshot payload h.Types.import_snapshot
+        (fun payload -> switch_graph_model ~preserve_navigation:graph_snapshot_recovery session payload)
+        (fun () -> sidebar_snapshot ~graph_snapshot_recovery session)
   | "closeGraph" -> object_action (fun _ fields ->
     match Rpc.required_string fields "graphId", h.Types.close_graph with
     | Ok graph_id, Some close ->
       (match close graph_id with
        | Error message -> Rpc.failure "graph_close_failed" message
        | Ok () ->
+         Journal_task_dates.remove_cached_graph session.journal_tasks graph_id;
          if s.active_graph_id = Some graph_id
             || Option.exists (fun (config : Api.api_config) -> config.graph_id = graph_id) s.config
          then begin
@@ -2525,27 +3095,30 @@ let rec dispatch session action payload =
     session.Types.state := { !(session.state) with sync_connected = false };
     snapshot_visible session
   | "searchNodes" | "searchNodesPage" ->
-    let query, offset = if action = "searchNodes" then Option.value ~default:"" payload, 0
+    let query, offset, journal_day = if action = "searchNodes" then Option.value ~default:"" payload, 0, None
       else match payload with
-        | None -> "", -1
+        | None -> "", -1, None
         | Some payload -> (try
           let json = Yojson.Basic.from_string payload in
           let query = Yojson.Basic.Util.member "query" json |> Yojson.Basic.Util.to_string in
           let offset = Yojson.Basic.Util.member "offset" json |> Yojson.Basic.Util.to_int in
-          query, offset with _ -> "", -1) in
+          let journal_day = if offset = 0 then
+            (match Yojson.Basic.Util.member "journalDay" json with `Int day -> Some day | _ -> None)
+            else s.search_journal_day in
+          query, offset, journal_day with _ -> "", -1, None) in
     let valid = offset = 0 || (offset = s.search_result_count && query = s.search_query) in
     let found, has_more =
       if not valid || String_kit.is_blank query then [], false
-      else search_page session ~offset ~limit:20 query in
+      else search_page session ?journal_day ~offset ~limit:search_result_page_size query in
     if valid then session.Types.state :=
-      { !(session.state) with search_query = query; search_has_more = has_more;
+      { !(session.state) with search_query = query; search_journal_day = journal_day; search_has_more = has_more;
         search_result_pages = (if offset = 0 then [found] else found :: s.search_result_pages);
         search_result_count = offset + List.length found };
     if h.Types.outliner_projection_limit = None then snapshot_visible session
     else success session (Rpc.json_object ["isSearchPatch", `Bool true;
       "selectedGraphId", (match (state session).config with Some config -> `String config.Api.graph_id | None -> `Null);
       "searchQuery", `String query; "searchOffset", `Int offset; "searchHasMore", `Bool has_more;
-      "searchResults", Rpc.json_list (List.map Rpc.search_hit_json found)])
+      "searchResults", Rpc.json_list (List.map (search_hit_json (query_db session)) found)])
   | "maintainSearchIndex" -> object_action (fun _ fields ->
     match Rpc.required_string fields "graphId" with
     | Ok graph_id ->
@@ -2555,10 +3128,20 @@ let rec dispatch session action payload =
       success session (`Assoc ["searchIndexReady", `Bool ready])
     | Error message -> Rpc.failure "invalid_search_maintenance" message)
   | "composerTags" -> composer_tags session
+  | "composerReferences" -> object_action (fun _ fields -> composer_references session fields)
   | "sendTagged" -> object_action (send_tagged session)
   | "send" -> send_message session payload
   | "sendTask" -> object_action (send_task session)
   | "addAsset" ->
+    let asset_fields = lazy (match payload with
+      | Some raw -> (try match Json.from_string raw with `Assoc fields -> fields | _ -> [] with _ -> [])
+      | None -> []) in
+    let asset_field key = List.assoc_opt key (Lazy.force asset_fields) in
+    let graph_available = match asset_field "graphId" with
+      | None | Some `Null -> true
+      | Some (`String graph) -> Option.is_some (shortcut_capture_db session graph)
+      | _ -> false in
+    if not graph_available then Rpc.failure "capture_failed" "The selected graph is unavailable" else
     let prepare_view () =
       let before = outliner_context session in
       let previous = (state session).outliner_state in
@@ -2577,9 +3160,7 @@ let rec dispatch session action payload =
     let stage () =
       if (state session).config = None then None else
       Option.map (fun stage operation ->
-        let tags = Option.bind payload (fun raw -> try match Json.from_string raw with
-          | `Assoc fields -> List.assoc_opt "tags" fields | _ -> None with _ -> None) in
-        match tags with
+        match asset_field "tags" with
         | None -> stage operation
         | Some tags ->
           let ( let* ) = Result.bind in
@@ -2607,13 +3188,16 @@ let rec dispatch session action payload =
       (fun _config operation -> enqueue_semantic session operation)
       fresh_squuid (fun () -> snapshot_visible session)
   | "beginPendingSync" ->
+    let revision = s.model.revision in
     (match s.config with
-     | Some config ->
+     | Some config when not (Option.exists ((<>) config.Api.graph_id) s.active_graph_id) ->
        (match resolve_graph config with
         | Ok config -> begin_pending_sync session config
         | Error _ -> ())
-     | None -> ());
-    pending_sync_patch session
+     | _ -> ());
+    (* Request preparation can mark blocks failed. Publish those changes if it did. *)
+    if (state session).model.revision = revision then pending_sync_patch session
+    else snapshot_visible session
   | "completePendingSync" ->
     (match payload with
      | Some payload ->

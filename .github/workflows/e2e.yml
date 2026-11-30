@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       ios_module:
-        description: "iOS e2e module (scripts/test-ios-e2e-suite.sh --list)"
+        description: "iOS module: smoke (offline), live-smoke, or a module from scripts/test-ios-e2e-suite.sh --list"
         required: false
         default: "smoke"
       android_module:
@@ -23,135 +23,151 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  IOS_MODULE: ${{ inputs.ios_module || (github.event_name == 'schedule' && 'all' || 'smoke') }}
+  IOS_MODULE: ${{ (inputs.ios_module == 'live-smoke' && 'smoke' || inputs.ios_module) || (github.event_name == 'schedule' && 'all' || 'smoke') }}
   ANDROID_MODULE: ${{ inputs.android_module || (github.event_name == 'schedule' && 'all' || 'smoke') }}
 
 jobs:
-  # opam-monorepo.0.3.6 (needed for `monorepo pull`) vendors an old base whose
-  # -mpopcnt C flag fails to compile on macOS arm64. duniverse/ is pure source
-  # — platform-independent — so vendor it once on Linux and share via cache.
+  # The lockfile's source archive is shared across Linux and macOS.
   duniverse:
     name: Vendor duniverse
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
-      - name: System dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev libffi-dev pkg-config libsdl2-dev libsdl2-ttf-dev libsdl3-dev libpango1.0-dev
-
-      - name: Restore opam root
-        id: opam-root
-        uses: actions/cache/restore@v4
+      - uses: ./.github/actions/ocaml-vendor
         with:
-          path: ~/.opam
-          key: opam-root-${{ runner.os }}-ocaml-5.5
-
-      - name: Restore opam switch
-        id: opam-switch
-        uses: actions/cache/restore@v4
-        with:
-          path: _opam
-          key: opam-switch-${{ runner.os }}-ocaml-5.5-${{ hashFiles('logseq.opam.locked', 'logseq.opam') }}
-
-      - name: Install opam binary
-        if: steps.opam-root.outputs.cache-hit == 'true' && steps.opam-switch.outputs.cache-hit == 'true'
-        run: |
-          mkdir -p ~/.local/bin
-          curl -fsSL https://github.com/ocaml/opam/releases/download/2.6.0/opam-2.6.0-x86_64-linux -o ~/.local/bin/opam
-          chmod +x ~/.local/bin/opam
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          eval $(opam env)
-          opam --version && ocaml -version
-
-      - uses: ocaml/setup-ocaml@v3
-        if: steps.opam-root.outputs.cache-hit != 'true' || steps.opam-switch.outputs.cache-hit != 'true'
-        with:
-          ocaml-compiler: "5.5"
-          opam-pin: false
-
-      - name: Save opam root
-        if: steps.opam-root.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.opam
-          key: opam-root-${{ runner.os }}-ocaml-5.5
-
-      - name: Install opam dependencies
-        if: steps.opam-switch.outputs.cache-hit != 'true'
-        run: |
-          eval $(opam env)
-          export GIT_TERMINAL_PROMPT=0
-          export GIT_CONFIG_COUNT=3
-          export GIT_CONFIG_KEY_0="url.https://github.com/.insteadOf" GIT_CONFIG_VALUE_0="git@github.com:"
-          export GIT_CONFIG_KEY_1="url.https://github.com/.insteadOf" GIT_CONFIG_VALUE_1="ssh://git@github.com/"
-          export GIT_CONFIG_KEY_2="url.https://github.com/.insteadOf" GIT_CONFIG_VALUE_2="git+ssh://git@github.com/"
-          opam pin add -n -y melange-edn-core git+https://github.com/logseq/melange-edn.git#main
-          opam pin add -n -y melange-edn-native git+https://github.com/logseq/melange-edn.git#main
-          opam pin add -n -y melange-transit-core git+https://github.com/logseq/melange-transit.git#main
-          opam pin add -n -y melange-transit-native git+https://github.com/logseq/melange-transit.git#main
-          opam install -y melange.7.0.1-55
-          opam install . --deps-only --yes --with-test --assume-depexts
-          # 0.3.x matches the lockfile's x-opam-monorepo-version.
-          opam install -y opam-monorepo.0.3.6
-
-      - name: Save opam switch
-        if: steps.opam-switch.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: _opam
-          key: opam-switch-${{ runner.os }}-ocaml-5.5-${{ hashFiles('logseq.opam.locked', 'logseq.opam') }}
-
-      - name: Restore duniverse
-        id: duniverse
-        uses: actions/cache/restore@v4
-        with:
-          path: duniverse
-          key: duniverse-${{ hashFiles('logseq.opam.locked', 'logseq.opam', '.github/workflows/ci.yml', '.github/workflows/e2e.yml') }}
-          enableCrossOsArchive: true
-
-      - name: Pull vendored dependencies
-        if: steps.duniverse.outputs.cache-hit != 'true'
-        run: |
-          set -e
-          eval $(opam env)
-          # All pins are public; ssh URLs just need rewriting to https.
-          git config --global url."https://github.com/".insteadOf "git@github.com:"
-          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
-          git config --global url."https://github.com/".insteadOf "git+ssh://git@github.com/"
-          # Call the binary directly: the `opam monorepo` plugin shim rejects
-          # plugins built under a different opam version (restored caches).
-          # Retry: release-tarball downloads occasionally fail with HTTP 5xx.
-          for attempt in 1 2 3; do
-            opam exec -- opam-monorepo pull && break
-            [ "$attempt" -lt 3 ] || exit 1
-            echo "opam-monorepo pull failed (attempt $attempt); retrying" >&2
-            sleep 10
-          done
-          for pin in $(grep -oE 'logseq/[A-Za-z0-9_-]+\.git#[A-Za-z0-9._/-]+' logseq.opam | sort -u); do
-            url="${pin%%#*}"; sha="${pin##*#}"; name="$(basename "$url" .git)"
-            if [ -d "duniverse/$name" ]; then
-              continue
-            fi
-            git clone --quiet "https://github.com/$url" "duniverse/$name"
-            if ! git -C "duniverse/$name" checkout --quiet "$sha"; then
-              git -C "duniverse/$name" fetch --quiet "https://github.com/$url" "$sha"
-              git -C "duniverse/$name" checkout --quiet FETCH_HEAD
-            fi
-          done
-
-      - name: Save duniverse
-        if: steps.duniverse.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: duniverse
-          key: duniverse-${{ hashFiles('logseq.opam.locked', 'logseq.opam', '.github/workflows/ci.yml', '.github/workflows/e2e.yml') }}
-          enableCrossOsArchive: true
+          mode: prepare
 
   ios-e2e:
     name: iOS e2e
+    if: github.event_name != 'schedule' && (inputs.ios_module == '' || inputs.ios_module == 'smoke')
+    needs: duniverse
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      LOGSEQ_OPAM_SWITCH: ${{ github.workspace }}
+      LOGSEQ_IOS_RUNTIME_CHECK_BUILD: "1"
+      LOGSEQ_IOS_ENABLE_TESTING: "1"
+      LOGSEQ_RUNTIME_CHECK_TIMEOUT: "120"
+      DUNE_CACHE: enabled
+      DUNE_CACHE_STORAGE_MODE: copy
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      GIT_CONFIG_COUNT: 1
+      GIT_CONFIG_KEY_0: url.https://github.com/.insteadOf
+      GIT_CONFIG_VALUE_0: ssh://git@github.com/
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select --switch /Applications/Xcode_26.3.app
+
+      - name: Restore OCaml tools
+        id: ios-ocaml-tools
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.opam
+            _opam
+          key: ocaml-tools-v1-${{ runner.os }}-${{ runner.arch }}-macos-15-${{ hashFiles('.github/actions/ocaml-tools/action.yml') }}
+
+      - name: Install the opam release binary
+        if: steps.ios-ocaml-tools.outputs.cache-hit == 'true'
+        run: |
+          bin="$RUNNER_TEMP/ios-e2e-bin"
+          mkdir -p "$bin"
+          curl -fsSL --retry 2 --max-time 25 --retry-max-time 50 \
+            https://github.com/ocaml/opam/releases/download/2.6.0/opam-2.6.0-arm64-macos \
+            -o "$bin/opam"
+          echo "b57ed6cc082e560063989a285c59786b7c670087da2d317a87e4ba4c7973e71f  $bin/opam" | shasum -a 256 -c
+          chmod +x "$bin/opam"
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - uses: ./.github/actions/ocaml-tools
+        if: steps.ios-ocaml-tools.outputs.cache-hit != 'true'
+        with:
+          image: macos-15
+
+      - uses: ./.github/actions/ocaml-vendor
+
+      - name: Restore the iOS OCaml toolchain
+        id: ios-toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            _build/apple-toolchains/ios/host-5.5.0
+            _build/apple-toolchains/ios/arm64-apple-ios17.0-simulator-5.5.0
+            _build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator
+          key: apple-toolchain-${{ runner.os }}-xcode26.3-ios-simulator-5.5.0-${{ hashFiles('scripts/bootstrap-ios-ocaml.sh', 'scripts/build-mobile-libffi.sh') }}
+
+      - name: Select build cache week
+        id: cache-week
+        run: date -u '+value=%G-W%V' >> "$GITHUB_OUTPUT"
+
+      - name: Restore iOS Simulator Dune outputs
+        id: ios-dune
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dune
+          key: ios-smoke-dune-v1-${{ runner.arch }}-xcode26.3-${{ steps.cache-week.outputs.value }}
+          restore-keys: |
+            ios-smoke-dune-v1-${{ runner.arch }}-xcode26.3-
+            ios-simulator-dune-v2-${{ runner.arch }}-xcode26.3-
+
+      - name: Cache Swift package downloads
+        uses: actions/cache@v4
+        with:
+          path: apple/.build/repositories
+          key: ios-simulator-swift-downloads-v2-${{ runner.arch }}-xcode26.3-${{ hashFiles('apple/Package.resolved') }}
+
+      - name: Build iOS simulator smoke test
+        run: opam exec -- ./scripts/build-mobile-ios-simulator.sh
+
+      - name: Save iOS OCaml toolchain
+        # Keep a completed toolchain even if a later compilation failed.
+        if: >-
+          !cancelled() && steps.ios-toolchain.outputs.cache-primary-key != '' &&
+          steps.ios-toolchain.outputs.cache-hit != 'true' &&
+          hashFiles('_build/apple-toolchains/ios/host-5.5.0/.logseq-toolchain-complete') != '' &&
+          hashFiles('_build/apple-toolchains/ios/arm64-apple-ios17.0-simulator-5.5.0/.logseq-toolchain-complete') != '' &&
+          hashFiles('_build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator/.libffi-*-complete') != '' &&
+          hashFiles('_build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator/lib/libffi.a') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            _build/apple-toolchains/ios/host-5.5.0
+            _build/apple-toolchains/ios/arm64-apple-ios17.0-simulator-5.5.0
+            _build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator
+          key: ${{ steps.ios-toolchain.outputs.cache-primary-key }}
+
+      - name: Bound the iOS Simulator Dune cache
+        if: github.ref == 'refs/heads/main' && steps.ios-dune.outputs.cache-hit != 'true'
+        run: opam exec -- dune cache trim --size=512MiB
+
+      - name: Select an iOS simulator
+        run: |
+          runtime_id=$(xcrun simctl list -j runtimes | python3 -c 'import json,sys; rs=[r for r in json.load(sys.stdin)["runtimes"] if r.get("isAvailable") and ".iOS-" in r["identifier"]]; print(max(rs, key=lambda r: tuple(map(int, r["version"].split("."))))["identifier"])')
+          udid=$(xcrun simctl list -j devices | python3 -c 'import json,sys; devices=json.load(sys.stdin)["devices"].get(sys.argv[1], []); print(next((d["udid"] for d in devices if d.get("isAvailable") and d["name"] == "iPhone 16"), ""))' "$runtime_id")
+          if [[ -z $udid ]]; then
+            udid=$(xcrun simctl create "CI iPhone" com.apple.CoreSimulator.SimDeviceType.iPhone-16 "$runtime_id")
+          fi
+          echo "LOGSEQ_IOS_SIMULATOR=$udid" >> "$GITHUB_ENV"
+
+      - name: Run iOS simulator smoke test
+        env:
+          LOGSEQ_RUNTIME_CHECK_BOOT_SIMULATOR: "1"
+          LOGSEQ_RUNTIME_CHECK_KEEP_INSTALLED: "1"
+        run: python3 apple/Tests/UI/run-simulator-runtime-check.py apple/Tests/UI/offline-smoke.swift OfflineSmokeCheck
+
+      - name: Save iOS Simulator Dune outputs
+        if: github.ref == 'refs/heads/main' && steps.ios-dune.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dune
+          key: ${{ steps.ios-dune.outputs.cache-primary-key }}
+
+  ios-live-e2e:
+    name: iOS live e2e
+    if: github.event_name == 'schedule' || (inputs.ios_module != '' && inputs.ios_module != 'smoke')
     needs: duniverse
     runs-on: macos-15
     timeout-minutes: 90
@@ -171,97 +187,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: System dependencies
-        run: brew install sdl2 sdl2_ttf
-
-      - name: Install Maestro
+      - name: Fingerprint iOS E2E build inputs
+        id: ios-build-inputs
+        shell: bash
+        # Git already records the tracked paths, file modes and content hashes.
+        # Reading the index avoids walking and rehashing the checkout on the runner.
         run: |
-          curl -fsSL "https://get.maestro.mobile.dev" | bash
-          echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
-
-      - name: Restore opam root
-        id: opam-root
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.opam
-          key: opam-root-${{ runner.os }}-ocaml-5.5
-
-      - name: Restore opam switch
-        id: opam-switch
-        uses: actions/cache/restore@v4
-        with:
-          path: _opam
-          key: opam-switch-${{ runner.os }}-ocaml-5.5-${{ hashFiles('logseq.opam.locked', 'logseq.opam') }}
-
-      # See ci.yml: on a dual cache hit only the opam binary is needed.
-      - name: Install opam binary
-        if: steps.opam-root.outputs.cache-hit == 'true' && steps.opam-switch.outputs.cache-hit == 'true'
-        run: |
-          brew install opam
-          eval $(opam env)
-          opam --version && ocaml -version
-
-      - uses: ocaml/setup-ocaml@v3
-        if: steps.opam-root.outputs.cache-hit != 'true' || steps.opam-switch.outputs.cache-hit != 'true'
-        with:
-          ocaml-compiler: "5.5"
-          opam-pin: false
-
-      - name: Save opam root
-        if: steps.opam-root.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.opam
-          key: opam-root-${{ runner.os }}-ocaml-5.5
-
-      - name: Install opam dependencies
-        if: steps.opam-switch.outputs.cache-hit != 'true'
-        run: |
-          eval $(opam env)
-          export GIT_TERMINAL_PROMPT=0
-          export GIT_CONFIG_COUNT=3
-          export GIT_CONFIG_KEY_0="url.https://github.com/.insteadOf" GIT_CONFIG_VALUE_0="git@github.com:"
-          export GIT_CONFIG_KEY_1="url.https://github.com/.insteadOf" GIT_CONFIG_VALUE_1="ssh://git@github.com/"
-          export GIT_CONFIG_KEY_2="url.https://github.com/.insteadOf" GIT_CONFIG_VALUE_2="git+ssh://git@github.com/"
-          opam pin add -n -y melange-edn-core git+https://github.com/logseq/melange-edn.git#main
-          opam pin add -n -y melange-edn-native git+https://github.com/logseq/melange-edn.git#main
-          opam pin add -n -y melange-transit-core git+https://github.com/logseq/melange-transit.git#main
-          opam pin add -n -y melange-transit-native git+https://github.com/logseq/melange-transit.git#main
-          opam install -y melange.7.0.1-55
-          opam install . --deps-only --yes --with-test --assume-depexts
-
-      - name: Save opam switch
-        if: steps.opam-switch.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: _opam
-          key: opam-switch-${{ runner.os }}-ocaml-5.5-${{ hashFiles('logseq.opam.locked', 'logseq.opam') }}
-
-      # Produced by the linux `duniverse` job — opam-monorepo doesn't build on
-      # macOS arm64, and a plain restore keeps this job off that toolchain.
-      - name: Restore duniverse
-        id: duniverse
-        uses: actions/cache/restore@v4
-        with:
-          path: duniverse
-          key: duniverse-${{ hashFiles('logseq.opam.locked', 'logseq.opam', '.github/workflows/ci.yml', '.github/workflows/e2e.yml') }}
-          enableCrossOsArchive: true
-
-      - name: Require vendored dependencies
-        if: steps.duniverse.outputs.cache-hit != 'true'
-        run: echo "duniverse cache miss; the duniverse job should have populated it" >&2 && exit 1
+          fingerprint=$(git ls-files --stage -z -- \
+            ':(top,glob)apple/Package*' apple/Sources apple/App shared scripts \
+            ':(top,exclude,glob)scripts/test-*' \
+            ':(top,glob)dune*' ':(top,glob)logseq.opam*' version.xcconfig \
+            .github/actions/ocaml-tools/action.yml .github/actions/ocaml-vendor/action.yml \
+            | git hash-object --stdin)
+          echo "value=$fingerprint" >> "$GITHUB_OUTPUT"
 
       - name: Select Xcode 26
         # lui declares swift-tools-version 6.2; the image default (16.4) ships
         # Swift 6.1, so select the Xcode 26 toolchain (Swift 6.2).
         run: sudo xcode-select --switch /Applications/Xcode_26.3.app
 
-      - name: Restore iOS OCaml toolchain
-        id: ios-toolchain
-        uses: actions/cache/restore@v4
+      - name: Start db-sync server (background)
+        id: ios-db-sync
+        # Build it while the simulator boots and the app builds.
+        uses: ./.github/actions/db-sync-server
         with:
-          path: _build/apple-toolchains
-          key: apple-toolchain-${{ runner.os }}-xcode26.3-ios-simulator-5.5.0-${{ hashFiles('scripts/bootstrap-ios-ocaml.sh', 'scripts/build-mobile-libffi.sh') }}
+          background: "true"
 
       - name: Boot an iOS simulator
         # simctl boot returns as soon as the boot is initiated; the device
@@ -273,12 +223,6 @@ jobs:
           xcrun simctl boot "$udid"
           echo "LOGSEQ_IOS_SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
 
-      - name: Start db-sync server (background)
-        # Builds while the iOS app build runs; "Wait for db-sync" polls it.
-        uses: ./.github/actions/db-sync-server
-        with:
-          background: "true"
-
       - name: Restore iOS E2E binaries
         # Runner-only edits do not change the app or seed executable.
         id: ios-e2e-binaries
@@ -287,53 +231,100 @@ jobs:
           path: |
             apple/.build/Logseq.app
             _build/default/shared/native/logseq_e2e_seed.exe
-          key: ios-e2e-binaries-v1-${{ runner.os }}-${{ runner.arch }}-xcode26.3-debug-ios17-${{ env.IOS_MODULE }}-${{ hashFiles('apple/Package*', 'apple/Sources/**', 'apple/App/**', 'shared/**', 'scripts/**', '!scripts/test-*', 'dune*', 'logseq.opam*', 'version.xcconfig', '.github/workflows/e2e.yml') }}
+          key: ios-e2e-binaries-v2-${{ runner.os }}-${{ runner.arch }}-xcode26.3-debug-ios17-${{ env.IOS_MODULE }}-${{ steps.ios-build-inputs.outputs.value }}
 
-      - name: Restore iOS build artifacts
-        # Restore Dune dependency records and installed-library links together.
-        id: ios-build-artifacts
+      - name: System dependencies
+        if: steps.ios-e2e-binaries.outputs.cache-hit != 'true'
+        run: brew install sdl2 sdl2_ttf
+
+      - uses: ./.github/actions/ocaml-tools
+        if: steps.ios-e2e-binaries.outputs.cache-hit != 'true'
+        with:
+          image: macos-15
+
+      - uses: ./.github/actions/ocaml-vendor
+        if: steps.ios-e2e-binaries.outputs.cache-hit != 'true'
+
+      - name: Restore iOS OCaml toolchain
+        id: ios-toolchain
         if: steps.ios-e2e-binaries.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: |
-            apple/.build
-            _build/.db
-            _build/.digest-db
-            _build/.actions
-            _build/install
-            _build/default
-            _build/mobile_host
-            _build/ios_simulator
-            _build/ios-core
-            ~/.cache/dune
-          key: ios-build-v4-${{ runner.os }}-xcode26.3-${{ hashFiles('logseq.opam', 'logseq.opam.locked', 'apple/Package.swift', 'apple/Package.resolved') }}-${{ github.sha }}
-          restore-keys: |
-            ios-build-v4-${{ runner.os }}-xcode26.3-${{ hashFiles('logseq.opam', 'logseq.opam.locked', 'apple/Package.swift', 'apple/Package.resolved') }}-
-            ios-build-v4-${{ runner.os }}-xcode26.3-
+            _build/apple-toolchains/ios/host-5.5.0
+            _build/apple-toolchains/ios/arm64-apple-ios17.0-simulator-5.5.0
+            _build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator
+          key: apple-toolchain-${{ runner.os }}-xcode26.3-ios-simulator-5.5.0-${{ hashFiles('scripts/bootstrap-ios-ocaml.sh', 'scripts/build-mobile-libffi.sh') }}
 
-      - name: Restore legacy SwiftPM artifacts on a cold build cache
-        if: steps.ios-e2e-binaries.outputs.cache-hit != 'true' && steps.ios-build-artifacts.outputs.cache-matched-key == ''
+      - name: Restore legacy iOS OCaml toolchain cache
+        id: ios-toolchain-legacy
+        if: steps.ios-toolchain.outputs.cache-primary-key != '' && steps.ios-toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
-          # Cache versions include the path list; the expanded Dune cache
-          # cannot restore the original SwiftPM-only cache directly.
-          path: apple/.build
-          key: ios-build-artifacts-${{ runner.os }}-xcode26.3-${{ hashFiles('apple/Package.swift', 'apple/Package.resolved') }}
-          restore-keys: ios-build-artifacts-${{ runner.os }}-xcode26.3-
+          path: _build/apple-toolchains
+          key: ${{ steps.ios-toolchain.outputs.cache-primary-key }}
+
+      - name: Select build cache week
+        id: cache-week
+        if: steps.ios-e2e-binaries.outputs.cache-hit != 'true'
+        run: date -u '+value=%G-W%V' >> "$GITHUB_OUTPUT"
+
+      - name: Restore iOS Simulator Dune cache
+        id: ios-dune
+        if: steps.ios-e2e-binaries.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dune
+          key: ios-simulator-dune-v2-${{ runner.arch }}-xcode26.3-${{ steps.cache-week.outputs.value }}
+          restore-keys: |
+            ios-simulator-dune-v2-${{ runner.arch }}-xcode26.3-
+            ios-simulator-dune-v1-${{ runner.arch }}-xcode26.3-
+
+      - name: Restore Swift package downloads
+        id: swift-downloads
+        if: steps.ios-e2e-binaries.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: apple/.build/repositories
+          key: ios-simulator-swift-downloads-v2-${{ runner.arch }}-xcode26.3-${{ hashFiles('apple/Package.resolved') }}
+
+      - name: Restore simulator extensions
+        id: ios-extensions
+        if: steps.ios-e2e-binaries.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            _build/ios-core/simulator/extensions/Debug/LogseqShareExtension.appex
+            _build/ios-core/simulator/extensions/Debug/LogseqWidgets.appex
+            _build/ios-core/simulator/extensions/Debug/LogseqDiscussionNotificationService.appex
+          key: ios-simulator-extensions-v1-${{ runner.arch }}-xcode26.3-debug-ios17-${{ hashFiles('apple/App/Logseq.xcodeproj/project.pbxproj', 'apple/App/Logseq.xcconfig', 'apple/App/Assets.xcassets/**', 'apple/App/ShareExtension/**', 'apple/App/Widgets/**', 'apple/App/DiscussionNotificationService/**', 'apple/Sources/Logseq/LGProfileAvatarCache.swift', 'apple/App/Sources/QuickActions.swift', 'apple/Sources/Logseq/RecordingActivity.swift', 'apple/Sources/Logseq/LGImageCompression.swift', 'version.xcconfig', 'scripts/build-mobile-ios-simulator.sh') }}
 
       - name: Build iOS app for the simulator
         if: steps.ios-e2e-binaries.outputs.cache-hit != 'true'
-        run: |
-          eval $(opam env)
-          export LOGSEQ_OPAM_SWITCH="$(opam switch show)"
-          export DUNE="$(command -v dune)"
-          ./scripts/build-mobile-ios-simulator.sh
+        env:
+          LOGSEQ_IOS_REUSE_EXTENSIONS: ${{ steps.ios-extensions.outputs.cache-hit == 'true' && '1' || '0' }}
+        run: opam exec -- ./scripts/build-mobile-ios-simulator.sh
+
+      - name: Save simulator extensions
+        if: github.ref == 'refs/heads/main' && steps.ios-extensions.outputs.cache-primary-key != '' && steps.ios-extensions.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            _build/ios-core/simulator/extensions/Debug/LogseqShareExtension.appex
+            _build/ios-core/simulator/extensions/Debug/LogseqWidgets.appex
+            _build/ios-core/simulator/extensions/Debug/LogseqDiscussionNotificationService.appex
+          key: ${{ steps.ios-extensions.outputs.cache-primary-key }}
+
+      - name: Save Swift package downloads
+        if: github.ref == 'refs/heads/main' && steps.swift-downloads.outputs.cache-primary-key != '' && steps.swift-downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: apple/.build/repositories
+          key: ${{ steps.swift-downloads.outputs.cache-primary-key }}
 
       - name: Build iOS E2E fixture seed tool
         if: steps.ios-e2e-binaries.outputs.cache-hit != 'true' && env.IOS_MODULE != 'smoke' && env.IOS_MODULE != 'composer'
-        run: |
-          eval $(opam env)
-          dune build shared/native/logseq_e2e_seed.exe
+        run: opam exec -- dune build shared/native/logseq_e2e_seed.exe
 
       - name: Save iOS E2E binaries
         if: success() && steps.ios-e2e-binaries.outputs.cache-hit != 'true'
@@ -344,37 +335,43 @@ jobs:
             _build/default/shared/native/logseq_e2e_seed.exe
           key: ${{ steps.ios-e2e-binaries.outputs.cache-primary-key }}
 
-      - name: Save iOS build artifacts
-        if: success() && steps.ios-build-artifacts.outputs.cache-primary-key != '' && steps.ios-build-artifacts.outputs.cache-hit != 'true'
+      - name: Bound the iOS Simulator Dune cache
+        if: github.ref == 'refs/heads/main' && steps.ios-dune.outputs.cache-hit != 'true' && steps.ios-dune.outputs.cache-primary-key != ''
+        run: opam exec -- dune cache trim --size=512MiB
+
+      - name: Save iOS Simulator Dune cache
+        if: github.ref == 'refs/heads/main' && steps.ios-dune.outputs.cache-hit != 'true' && steps.ios-dune.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dune
+          key: ${{ steps.ios-dune.outputs.cache-primary-key }}
+
+      - name: Save iOS OCaml toolchain
+        # Keep a completed toolchain even if a later compilation failed.
+        if: >-
+          always() && steps.ios-toolchain.outputs.cache-primary-key != '' &&
+          steps.ios-toolchain.outputs.cache-hit != 'true' &&
+          hashFiles('_build/apple-toolchains/ios/host-5.5.0/.logseq-toolchain-complete') != '' &&
+          hashFiles('_build/apple-toolchains/ios/arm64-apple-ios17.0-simulator-5.5.0/.logseq-toolchain-complete') != '' &&
+          hashFiles('_build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator/.libffi-*-complete') != '' &&
+          hashFiles('_build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator/lib/libffi.a') != ''
         uses: actions/cache/save@v4
         with:
           path: |
-            apple/.build
-            _build/.db
-            _build/.digest-db
-            _build/.actions
-            _build/install
-            _build/default
-            _build/mobile_host
-            _build/ios_simulator
-            _build/ios-core
-            ~/.cache/dune
-          key: ${{ steps.ios-build-artifacts.outputs.cache-primary-key }}
+            _build/apple-toolchains/ios/host-5.5.0
+            _build/apple-toolchains/ios/arm64-apple-ios17.0-simulator-5.5.0
+            _build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator
+          key: ${{ steps.ios-toolchain.outputs.cache-primary-key }}
 
-      - name: Save iOS OCaml toolchain
-        # always(): even when e2e fails, preserve the expensive toolchain
-        # build — bootstrap stamp files keep partial builds safe to cache.
-        if: always() && steps.ios-toolchain.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: _build/apple-toolchains
-          key: apple-toolchain-${{ runner.os }}-xcode26.3-ios-simulator-5.5.0-${{ hashFiles('scripts/bootstrap-ios-ocaml.sh', 'scripts/build-mobile-libffi.sh') }}
+      - uses: ./.github/actions/maestro
 
       - name: Wait for db-sync and the simulator
         run: |
           for attempt in $(seq 1 180); do
             if curl -s -o /dev/null "http://127.0.0.1:8787/"; then
               echo "db-sync is listening on :8787"
+              grep -E '^(Using cached db-sync runtime|Building db-sync runtime|db-sync runtime prepared in )' \
+                logseq-server/deps/db-sync/build.log || true
               break
             fi
             if [[ $attempt == 180 ]]; then
@@ -387,14 +384,19 @@ jobs:
           done
           xcrun simctl bootstatus "$LOGSEQ_IOS_SIMULATOR_UDID" -b
 
+      - name: Save iOS db-sync runtime
+        if: steps.ios-db-sync.outputs.cache-key != '' && steps.ios-db-sync.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/db-sync-runtime
+          key: ${{ steps.ios-db-sync.outputs.cache-key }}
+
       - name: Run iOS e2e module
         timeout-minutes: ${{ env.IOS_MODULE == 'smoke' && 20 || 60 }}
-        run: |
-          eval $(opam env)
-          export LOGSEQ_OPAM_SWITCH="$(opam switch show)"
-          export DUNE="$(command -v dune)"
-          export LOGSEQ_E2E_SEED_BIN="$GITHUB_WORKSPACE/_build/default/shared/native/logseq_e2e_seed.exe"
-          LOGSEQ_IOS_SKIP_BUILD=1 ./scripts/test-ios-e2e-suite.sh "$IOS_MODULE"
+        env:
+          LOGSEQ_E2E_SEED_BIN: ${{ github.workspace }}/_build/default/shared/native/logseq_e2e_seed.exe
+          LOGSEQ_IOS_SKIP_BUILD: "1"
+        run: ./scripts/test-ios-e2e-suite.sh "$IOS_MODULE"
 
       - name: Upload Maestro debug artifacts
         if: failure()
@@ -429,78 +431,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libsqlite3-dev libffi-dev pkg-config libsdl2-dev libsdl2-ttf-dev libsdl3-dev libpango1.0-dev
 
-      - name: Restore opam root
-        id: opam-root
-        uses: actions/cache/restore@v4
+      - uses: ./.github/actions/ocaml-tools
         with:
-          path: ~/.opam
-          key: opam-root-${{ runner.os }}-ocaml-5.5
+          image: ubuntu-26.04
 
-      - name: Restore opam switch
-        id: opam-switch
-        uses: actions/cache/restore@v4
-        with:
-          path: _opam
-          key: opam-switch-${{ runner.os }}-ocaml-5.5-${{ hashFiles('logseq.opam.locked', 'logseq.opam') }}
-
-      - name: Install opam binary
-        if: steps.opam-root.outputs.cache-hit == 'true' && steps.opam-switch.outputs.cache-hit == 'true'
-        run: |
-          mkdir -p ~/.local/bin
-          curl -fsSL https://github.com/ocaml/opam/releases/download/2.6.0/opam-2.6.0-x86_64-linux -o ~/.local/bin/opam
-          chmod +x ~/.local/bin/opam
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          eval $(opam env)
-          opam --version && ocaml -version
-
-      - uses: ocaml/setup-ocaml@v3
-        if: steps.opam-root.outputs.cache-hit != 'true' || steps.opam-switch.outputs.cache-hit != 'true'
-        with:
-          ocaml-compiler: "5.5"
-          opam-pin: false
-
-      - name: Save opam root
-        if: steps.opam-root.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.opam
-          key: opam-root-${{ runner.os }}-ocaml-5.5
-
-      - name: Install opam dependencies
-        if: steps.opam-switch.outputs.cache-hit != 'true'
-        run: |
-          eval $(opam env)
-          export GIT_TERMINAL_PROMPT=0
-          export GIT_CONFIG_COUNT=3
-          export GIT_CONFIG_KEY_0="url.https://github.com/.insteadOf" GIT_CONFIG_VALUE_0="git@github.com:"
-          export GIT_CONFIG_KEY_1="url.https://github.com/.insteadOf" GIT_CONFIG_VALUE_1="ssh://git@github.com/"
-          export GIT_CONFIG_KEY_2="url.https://github.com/.insteadOf" GIT_CONFIG_VALUE_2="git+ssh://git@github.com/"
-          opam pin add -n -y melange-edn-core git+https://github.com/logseq/melange-edn.git#main
-          opam pin add -n -y melange-edn-native git+https://github.com/logseq/melange-edn.git#main
-          opam pin add -n -y melange-transit-core git+https://github.com/logseq/melange-transit.git#main
-          opam pin add -n -y melange-transit-native git+https://github.com/logseq/melange-transit.git#main
-          opam install -y melange.7.0.1-55
-          opam install . --deps-only --yes --with-test --assume-depexts
-
-      - name: Save opam switch
-        if: steps.opam-switch.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: _opam
-          key: opam-switch-${{ runner.os }}-ocaml-5.5-${{ hashFiles('logseq.opam.locked', 'logseq.opam') }}
-
-      # Produced by the `duniverse` job — shared via cross-OS cache.
-      - name: Restore duniverse
-        id: duniverse
-        uses: actions/cache/restore@v4
-        with:
-          path: duniverse
-          key: duniverse-${{ hashFiles('logseq.opam.locked', 'logseq.opam', '.github/workflows/ci.yml', '.github/workflows/e2e.yml') }}
-          enableCrossOsArchive: true
-
-      - name: Require vendored dependencies
-        if: steps.duniverse.outputs.cache-hit != 'true'
-        run: echo "duniverse cache miss; the duniverse job should have populated it" >&2 && exit 1
+      - uses: ./.github/actions/ocaml-vendor
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -514,10 +449,7 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
 
-      - name: Install Maestro
-        run: |
-          curl -fsSL "https://get.maestro.mobile.dev" | bash
-          echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/maestro
 
       - name: Verify Android native ABI configuration
         run: python3 scripts/test-android-native-packaging.py
@@ -528,9 +460,8 @@ jobs:
         with:
           path: |
             _build/android-toolchain
-            _build/android-dependency-sources
             _build/android-sqlite-host
-          key: android-toolchain-${{ runner.os }}-x86_64-5.5.0-${{ hashFiles('scripts/bootstrap-android-ocaml.sh', 'scripts/build-mobile-libffi.sh') }}
+          key: android-toolchain-${{ runner.os }}-x86_64-5.5.0-${{ hashFiles('scripts/bootstrap-android-ocaml.sh', 'scripts/build-mobile-libffi.sh', 'scripts/build-android-sqlite.sh') }}
 
       - name: Enable KVM
         run: |
@@ -539,6 +470,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: Start db-sync server (background)
+        id: android-db-sync
         # Builds while the emulator boots and the APK compiles; the next
         # step polls the port before the flows run.
         uses: ./.github/actions/db-sync-server
@@ -569,6 +501,7 @@ jobs:
             eval $(opam env)
             export LOGSEQ_OPAM_SWITCH="$(opam switch show)"
             export DUNE="$(command -v dune)"
+            ./android/gradlew -p android :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.logseq.logseq.AndroidTaskDateSheetTest || { adb logcat -d -s TestRunner AndroidRuntime; find android/app/build/outputs/androidTest-results -name '*.xml' -exec cat {} +; exit 1; }
             ./scripts/test-android-e2e.sh "$ANDROID_MODULE"
 
       - name: Upload Maestro debug artifacts
@@ -580,12 +513,18 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Save Android db-sync runtime
+        if: steps.android-db-sync.outputs.cache-key != '' && steps.android-db-sync.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/db-sync-runtime
+          key: ${{ steps.android-db-sync.outputs.cache-key }}
+
       - name: Save Android OCaml toolchain
         if: always() && steps.android-toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
             _build/android-toolchain
-            _build/android-dependency-sources
             _build/android-sqlite-host
-          key: android-toolchain-${{ runner.os }}-x86_64-5.5.0-${{ hashFiles('scripts/bootstrap-android-ocaml.sh', 'scripts/build-mobile-libffi.sh') }}
+          key: android-toolchain-${{ runner.os }}-x86_64-5.5.0-${{ hashFiles('scripts/bootstrap-android-ocaml.sh', 'scripts/build-mobile-libffi.sh', 'scripts/build-android-sqlite.sh') }}

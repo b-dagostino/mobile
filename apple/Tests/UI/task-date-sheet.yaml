@@ -1,0 +1,25 @@
+appId: com.logseq.logseq.PageBenchmark
+---
+- tapOn:
+    id: tab.bottom.tasks
+- tapOn:
+    id: journal-task.deadline.task
+- assertVisible:
+    id: task-dates.input
+- tapOn:
+    id: task-dates.clear
+- assertVisible: Deadline cleared
+- assertNotVisible:
+    id: task-dates.input
+- assertNotVisible:
+    id: journal-task.deadline.task
+- assertVisible:
+    id: journal-task.metadata.task
+- tapOn:
+    id: outliner.block-action.task
+- tapOn:
+    id: button.outliner.editor.deadline
+- assertVisible:
+    id: task-dates.calendar
+- assertNotVisible:
+    id: task-dates.clear

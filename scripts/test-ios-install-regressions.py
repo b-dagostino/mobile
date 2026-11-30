@@ -29,13 +29,19 @@ class DeviceInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             app = pathlib.Path(directory)
             widget = app / "PlugIns/LogseqWidgets.appex"
-            actions = {name: {"openAppWhenRun": True} for name in
-                       ("QuickAddIntent", "RecordAudioIntent", "OpenJournalIntent", "CaptureToJournalIntent")}
+            foreground = ("QuickAddIntent", "RecordAudioIntent", "OpenJournalIntent", "TakePictureIntent")
+            background = ("CaptureToJournalIntent", "CaptureTaskToJournalIntent")
+            shortcut_names = foreground + background
+            actions = {name: {"openAppWhenRun": True} for name in foreground}
+            actions.update({name: {"openAppWhenRun": False} for name in (
+                *background, "CapturePhotoToJournalIntent",
+                "SetWidgetTaskStatusIntent", "ShowWidgetTaskStatusesIntent", "RefreshRandomBlocksWidgetIntent",
+            )})
             for bundle in (app, widget):
                 (bundle / "Metadata.appintents").mkdir(parents=True)
                 (bundle / "Metadata.appintents/extract.actionsdata").write_text(json.dumps({
                     "actions": actions,
-                    "autoShortcuts": [{"actionIdentifier": name} for name in actions],
+                    "autoShortcuts": [{"actionIdentifier": name} for name in shortcut_names],
                 }))
             host = {"CFBundleIdentifier": "com.logseq.logseq", "CFBundleSupportedPlatforms": ["iPhoneOS"],
                     "UIApplicationShortcutItems": [

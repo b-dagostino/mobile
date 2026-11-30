@@ -36,10 +36,32 @@ let app () =
   | Some value -> value
   | None -> invalid_arg "Logseq native runtime is not started"
 
+let show_journal_tasks () =
+  Option.exists (fun app ->
+    let current = App.model app in
+    View_base.tasks_destination_ current && View_base.node_navigation_inactive_ current) !current_app
+
+let all_tasks_request () =
+  if show_journal_tasks () then
+    let current = App.model (app ()) in
+    if current.Model.tasks_view.tab = Model.TasksAll then
+      Journal_task_dates.All_visible (Journal_task_dates.projection_revision current.journal_tasks)
+    else Journal_task_dates.All_hidden
+  else Journal_task_dates.All_hidden
+
+let show_notifications () =
+  Option.exists (fun app ->
+    let current = App.model app in
+    current.Model.destination = Model.NotificationsDestination && View_base.node_navigation_inactive_ current) !current_app
+
+let task_lookback () =
+  Option.fold ~none:Journal_task_dates.OneWeek
+    ~some:(fun app -> (App.model app).Model.tasks_view.lookback) !current_app
+
 let effect_deadlines = Hashtbl.create 8
 
 let debounced_query = function
-  | Model.SearchNodesEffect _ | Model.ChangeOutlinerTextEffect _
+  | Model.SearchNodesEffect _ | Model.ChangeOutlinerTextEffect _ | Model.ComposeOutlinerTextEffect _
   | Model.MoveOutlinerCaretEffect _ -> true
   | _ -> false
 
@@ -74,8 +96,8 @@ let flush_action action =
   note_effect_deadlines ();
   take_patch ()
 
-let apply_response encoded =
-  let action = try
+let core_response_action encoded =
+  try
     let json = Yojson.Basic.from_string encoded in
     let member name = function
       | `Assoc fields -> Option.value ~default:`Null (List.assoc_opt name fields)
@@ -100,8 +122,20 @@ let apply_response encoded =
     | _ -> (match Response_snapshot.decode_json_response json with
       | Ok projection -> Model.ApplyCoreSnapshot projection
       | Error message -> Model.SyncFailed message)
-    with Yojson.Json_error message -> Model.SyncFailed ("Invalid core response: " ^ message) in
-  flush_action action
+  with Yojson.Json_error message -> Model.SyncFailed ("Invalid core response: " ^ message)
+
+let apply_response encoded = flush_action (core_response_action encoded)
+
+let complete_effect_with_response id encoded =
+  patch_batches := [];
+  let app = app () in
+  let action = core_response_action encoded in
+  (* The editor must see the new focus and the acknowledgement in one patch. *)
+  ignore (Lui_app.send app action);
+  ignore (Lui_app.send app (Model.ResolveEffect (id, true, encoded)));
+  ignore (Lui_app.flush app);
+  note_effect_deadlines ();
+  take_patch ()
 
 let session_asset (asset : Host_update.host_composer_asset) :
     Model.composer_asset =
@@ -109,6 +143,27 @@ let session_asset (asset : Host_update.host_composer_asset) :
     title = asset.title;
     local_path = asset.local_path;
     payload = asset.payload }
+
+let decode_tasks_view options =
+  let member key = Yojson.Safe.Util.member key options in
+  let bool key default = match member key with `Bool value -> value | _ -> default in
+  let defaults = Model.default_tasks_view in
+  { defaults with
+    group_by_page = bool "groupByPage" defaults.group_by_page;
+    sort_tasks = (match member "taskSort" with
+      | `String "deadline" -> Model.DeadlineDate
+      | `String "page-order" -> Model.PageOrder
+      | _ -> defaults.sort_tasks);
+    sort_pages = (match member "pageSort" with
+      | `String "name" -> Model.PageName
+      | `String "created" -> Model.PageCreated
+      | _ -> defaults.sort_pages);
+    compact = bool "compact" defaults.compact;
+    show_completed = bool "showCompleted" defaults.show_completed;
+    show_past = bool "showPast" defaults.show_past;
+    lookback = (match member "lookback" with
+      | `String value -> Journal_task_dates.lookback_of_string value
+      | _ -> defaults.lookback) }
 
 let host_action (update : Host_update.host_update) =
   match update with
@@ -137,11 +192,14 @@ let host_action (update : Host_update.host_update) =
       { Model.graph_id = session.graph_id;
         destination =
           (match session.destination with
+           | "notifications" -> Model.NotificationsDestination
+           | "tasks" -> Model.TasksDestination
            | "flashcards" -> Model.FlashcardsDestination
            | "graphs" -> Model.GraphsDestination
            | _ -> Model.JournalsDestination);
         assets = List.map session_asset session.assets;
-        composer_tags = List.map (fun (uuid, title) -> ({Model.uuid; title} : Model.sidebar_page)) session.composer_tags;
+        composer_tags = List.map (fun (uuid, title) ->
+          {Model.uuid; title; page_journal_day = None}) session.composer_tags;
         composer_expanded = session.composer_expanded;
         search_open = session.search_open;
         query = session.query;
@@ -151,7 +209,11 @@ let host_action (update : Host_update.host_update) =
           List.map (fun uuid -> Model.NodeRoute uuid) session.search_path;
         selected_page_id = session.selected_page_id;
         settings_open = session.settings_open;
-        recent_graph_ids = session.recent_graph_ids }
+        recent_graph_ids = session.recent_graph_ids;
+        tasks_view = Option.map decode_tasks_view session.tasks_view;
+        notifications_recent_only = session.notifications_recent_only;
+        read_notifications = session.read_notifications;
+        recent_reactions = session.recent_reactions }
   | Composer_draft draft -> Model.ApplyComposerDraft draft
   | Graph_loading loading -> Model.ApplyGraphLoading loading
   | Authentication authentication ->
@@ -160,6 +222,10 @@ let host_action (update : Host_update.host_update) =
   | Open_quick_action kind -> Model.OpenQuickAction kind
   | Confirm_outliner_delete -> Model.ConfirmOutlinerDelete
   | Open_capture -> Model.ExpandComposer
+  | Resume_settings -> Model.ResumeSettings
+  | Open_pushed_discussion (graph, id) -> Model.OpenPushedDiscussion (graph, id)
+  | Push_preference (enabled, comments, reactions) ->
+    Model.ApplyPushPreference {enabled; comments; reactions}
   | Open_node uuid -> Model.RequestAppNode uuid
   | Open_pdf (uuid, title, path) -> Model.OpenPdf (uuid, title, path)
   | Asset_preview_resolved (title, path) ->
@@ -189,14 +255,35 @@ let encode_session_routes routes =
   encode_string_vector
     (List.map (fun (Model.NodeRoute uuid) -> uuid) routes)
 
+let encode_tasks_view (options : Model.tasks_view) =
+  let task_sort = match options.sort_tasks with
+    | ScheduledDate -> "scheduled"
+    | DeadlineDate -> "deadline"
+    | PageOrder -> "page-order" in
+  let page_sort = match options.sort_pages with
+    | PageName -> "name"
+    | PageUpdated -> "updated"
+    | PageCreated -> "created" in
+  `Assoc ["groupByPage", `Bool options.group_by_page; "taskSort", `String task_sort;
+    "pageSort", `String page_sort; "compact", `Bool options.compact;
+    "showCompleted", `Bool options.show_completed; "showPast", `Bool options.show_past;
+    "lookback", `String (Journal_task_dates.lookback_to_string options.lookback)]
+
 let encode_ui_session (session : Model.ui_session) =
   "{\"graphId\":" ^ encode_option_string session.graph_id
   ^ ",\"destination\":"
   ^ Lui_wire.quoted
       (match session.destination with
+       | Model.NotificationsDestination -> "notifications"
+       | Model.TasksDestination -> "tasks"
        | Model.FlashcardsDestination -> "flashcards"
        | Model.GraphsDestination -> "graphs"
        | Model.JournalsDestination -> "journals")
+  ^ ",\"notificationsRecentOnly\":" ^ string_of_bool session.notifications_recent_only
+  ^ ",\"readNotifications\":" ^ Yojson.Basic.to_string (`Assoc (List.map (fun (scope, ids) ->
+    scope, `List (List.map (fun id -> `String id) ids)) session.read_notifications))
+  ^ ",\"recentReactions\":" ^ Yojson.Basic.to_string (`Assoc (List.map (fun (account, ids) ->
+    account, `List (List.map (fun id -> `String id) ids)) session.recent_reactions))
   ^ ",\"assets\":["
   ^ String.concat "," (List.map encode_session_asset session.assets)
   ^ "]" ^ ",\"composerTags\":"
@@ -212,7 +299,10 @@ let encode_ui_session (session : Model.ui_session) =
   ^ ",\"selectedPageId\":"
   ^ encode_option_string session.selected_page_id
   ^ ",\"settingsOpen\":" ^ string_of_bool session.settings_open
-  ^ ",\"recentGraphIds\":" ^ encode_string_vector session.recent_graph_ids ^ "}"
+  ^ ",\"recentGraphIds\":" ^ encode_string_vector session.recent_graph_ids
+  ^ ",\"tasksView\":"
+  ^ Yojson.Basic.to_string (Option.fold ~none:`Null ~some:encode_tasks_view session.tasks_view)
+  ^ "}"
 
 let encode_task_status (status : Model.task_status) =
   "{\"uuid\":" ^ Lui_wire.quoted status.uuid ^ ",\"ident\":"
@@ -247,7 +337,7 @@ let encode_runtime_log_records records =
   "[" ^ String.concat "," (List.map encode_runtime_log_record records)
   ^ "]"
 
-let encode_effect (eff : Model.logseq_effect) =
+let encode_effect ?(model : Model.logseq_model option) (eff : Model.logseq_effect) =
   match eff with
   | SendAssetEffect (id, asset, _, _) ->
     "{\"id\":" ^ string_of_int id
@@ -255,11 +345,15 @@ let encode_effect (eff : Model.logseq_effect) =
     ^ Lui_wire.quoted asset.payload ^ "}"
   | LoadComposerTagsEffect (id, _) ->
     "{\"id\":" ^ string_of_int id ^ ",\"kind\":\"load-composer-tags\",\"text\":\"\"}"
+  | LoadComposerReferencesEffect (id, query) ->
+    "{\"id\":" ^ string_of_int id ^ ",\"kind\":\"load-composer-references\",\"text\":"
+    ^ Lui_wire.quoted query ^ "}"
   | SendTaggedCaptureEffect (id, capture) ->
     let status = match capture.capture_status with None -> `Null
       | Some status -> Yojson.Basic.from_string (encode_task_status status) in
-    let payload = Yojson.Basic.to_string (`Assoc ["text", `String capture.capture_text;
-      "tags", Model.composer_tag_selection capture.capture_tags; "status", status]) in
+    let dates = List.map (fun (field, value) -> field, `Int value) capture.capture_dates in
+    let payload = Yojson.Basic.to_string (`Assoc (["text", `String capture.capture_text;
+      "tags", Model.composer_tag_selection capture.capture_tags; "status", status] @ dates)) in
     "{\"id\":" ^ string_of_int id ^ ",\"kind\":\"send-tagged\",\"text\":" ^ Lui_wire.quoted payload ^ "}"
   | SendCaptureEffect (id, text) ->
     "{\"id\":" ^ string_of_int id
@@ -276,6 +370,8 @@ let encode_effect (eff : Model.logseq_effect) =
     "{\"id\":" ^ string_of_int id
     ^ ",\"kind\":\"persist-composer-draft\",\"text\":"
     ^ Lui_wire.quoted draft ^ "}"
+  | PresentAccountProfileEffect id ->
+    "{\"id\":" ^ string_of_int id ^ ",\"kind\":\"present-account-profile\",\"text\":\"\"}"
   | PresentJournalCalendarEffect id ->
     "{\"id\":" ^ string_of_int id ^ ",\"kind\":\"present-journal-calendar\",\"text\":\"\"}"
   | PresentAttachmentEffect (id, kind) ->
@@ -304,6 +400,13 @@ let encode_effect (eff : Model.logseq_effect) =
   | DeleteBlockEffect (id, uuid, cursor) ->
     Yojson.Basic.to_string (`Assoc ["id", `Int id; "kind", `String "delete-block";
       "text", `String uuid; "value", `Int cursor])
+  | PushPreferenceEffect (id, preferences) ->
+    let payload = Yojson.Basic.to_string (`Assoc ["enabled", `Bool preferences.enabled;
+      "comments", `Bool preferences.comments; "reactions", `Bool preferences.reactions]) in
+    Yojson.Basic.to_string (`Assoc ["id", `Int id; "kind", `String "push-preference";
+      "text", `String payload])
+  | CollaborationEffect (id, payload) ->
+    Yojson.Basic.to_string (`Assoc ["id", `Int id; "kind", `String "collaboration"; "text", `String payload])
   | PdfAnnotationEffect (id, payload) ->
     Yojson.Basic.to_string (`Assoc ["id", `Int id; "kind", `String "pdf-annotation"; "text", `String payload])
   | ResultViewEffect (id, _, payload) ->
@@ -344,8 +447,12 @@ let encode_effect (eff : Model.logseq_effect) =
     "{\"id\":" ^ string_of_int id ^ ",\"kind\":\"maintain-search-index\",\"text\":"
     ^ Lui_wire.quoted graph_id ^ "}"
   | SearchNodesEffect (id, query) ->
-    "{\"id\":" ^ string_of_int id
-    ^ ",\"kind\":\"search-nodes\",\"text\":" ^ Lui_wire.quoted query ^ "}"
+    let day = Option.bind model (fun current ->
+      if current.journal_title_format <> Journal.default_format then None else
+      let current_year = Cache_model.journal_day_for_ms (Session_types.now_ms ()) / 10000 in
+      Localization.journal_day_of_title ~language:current.language ~system_language:current.system_language ~current_year query) in
+    Yojson.Basic.to_string (`Assoc (["id", `Int id; "kind", `String "search-nodes"; "text", `String query]
+      @ Option.fold ~none:[] ~some:(fun day -> ["value", `Int day]) day))
   | TapOutlinerBlockEffect (id, uuid) ->
     "{\"id\":" ^ string_of_int id
     ^ ",\"kind\":\"tap-outliner-block\",\"text\":" ^ Lui_wire.quoted uuid
@@ -355,9 +462,13 @@ let encode_effect (eff : Model.logseq_effect) =
   | PasteOutlinerTextEffect (id, uuid, title, caret) ->
     Yojson.Basic.to_string (`Assoc ["id", `Int id; "kind", `String "paste-outliner-text";
       "text", `String title; "uuid", `String uuid; "value", `Int caret])
-  | ChangeOutlinerTextEffect (id, uuid, title, caret) ->
+  | (ChangeOutlinerTextEffect (id, uuid, title, caret)
+    | ComposeOutlinerTextEffect (id, uuid, title, caret)) as input ->
+    let kind = match input with
+      | ComposeOutlinerTextEffect _ -> "compose-outliner-text"
+      | _ -> "change-outliner-text" in
     "{\"id\":" ^ string_of_int id
-    ^ ",\"kind\":\"change-outliner-text\",\"text\":"
+    ^ ",\"kind\":" ^ Lui_wire.quoted kind ^ ",\"text\":"
     ^ Lui_wire.quoted title ^ ",\"uuid\":" ^ Lui_wire.quoted uuid
     ^ ",\"value\":" ^ string_of_int caret ^ "}"
   | ReturnOutlinerEditorEffect (id, uuid, title, caret) ->
@@ -479,8 +590,8 @@ let encode_effect (eff : Model.logseq_effect) =
   | SignOutEffect id ->
     "{\"id\":" ^ string_of_int id ^ ",\"kind\":\"sign-out\",\"text\":\"\"}"
 
-let encode_effect_dispatch eff patch =
-  "{\"effect\":" ^ encode_effect eff ^ ",\"patch\":"
+let encode_effect_dispatch ?model eff patch =
+  "{\"effect\":" ^ encode_effect ?model eff ^ ",\"patch\":"
   ^ Lui_wire.quoted patch ^ "}"
 
 let search_index_source = ref (fun () -> None)
@@ -507,13 +618,21 @@ let take_effect () =
     if waits then max 0. (Option.value ~default:now
       (Hashtbl.find_opt effect_deadlines (Model.effect_id eff)) -. now)
     else 0. in
+  let background = function
+    | Model.SyncPendingEffect _ -> true
+    | _ -> false in
+  let ready eff = remaining eff <= 0. in
   match effects with
   | [] -> ""
   | _ ->
-    match List.find_opt (fun eff -> remaining eff <= 0.) effects with
+    let picked =
+      match List.find_opt (fun eff -> not (background eff) && ready eff) effects with
+      | Some _ as found -> found
+      | None -> List.find_opt ready effects in
+    match picked with
     | Some eff ->
       let patch = flush_action (Model.DequeueEffect (Model.effect_id eff)) in
-      encode_effect_dispatch eff patch
+      encode_effect_dispatch ~model:current eff patch
     | None ->
       let delay = List.fold_left (fun delay eff -> min delay (remaining eff)) 0.2 effects in
       Printf.sprintf "{\"waitMs\":%d}" (max 1 (int_of_float (ceil (delay *. 1000.))))
@@ -590,16 +709,20 @@ let extension_event node identifier name text value =
   let open Lui_protocol in
   let values =
     match identifier, name with
+    | "bottom-tab-strip", "select" -> ["index", IntValue value]
     | "native-pdf-workspace", "event" -> ["payload", StringValue text]
     | "outliner-block-row", "set-priority" -> ["priority", StringValue text]
-    | "outliner-block-row", "set-status" -> ["uuid", StringValue text; "count", IntValue value]
+    | ("outliner-block-row" | "outliner-block-content"), "set-status" -> ["uuid", StringValue text; "count", IntValue value]
     | "outliner-block-row", "drop" -> ["uuid", StringValue text; "placement", StringValue
         (match value with 0 -> "before" | 1 -> "inside" | _ -> "after")]
     | "outliner-block-row", "edit" when value >= 0 ->
       ["uuid", StringValue text; "caret-utf16-offset", IntValue value]
+    | ("outliner-block-row" | "outliner-block-content"), "menu-action" -> ["payload", StringValue text]
+    | "native-outliner-selection-toolbar", ("perform-action" | "select-status") -> ["value", StringValue text]
     | "outliner-block-row", _ -> ["uuid", StringValue text]
     | "outliner-block-content", "open-node"
     | "outliner-block-content", "drag-start"
+    | ("outliner-block-content" | "outliner-row-swipe"), "toggle-selection"
     | "outliner-block-content", "edit" ->
       [ "uuid", StringValue text ]
     | "outliner-block-content", "drop" ->
@@ -613,7 +736,7 @@ let extension_event node identifier name text value =
              | _ -> "after") );
       ]
     | _, "paste-content" -> ["value", StringValue text]
-    | _, ("text-change" | "paste" | "return") ->
+    | _, ("text-change" | "composing-text-change" | "paste" | "return") ->
       [
         "title", StringValue text;
         "caret-utf16-offset", IntValue value;
@@ -621,11 +744,11 @@ let extension_event node identifier name text value =
     | _, "backspace" ->
       [ "title", StringValue text; "selection-length", IntValue value ]
     | _, "caret-change" -> [ "caret-utf16-offset", IntValue value ]
-    | "native-property-date", "change" -> ["value", StringValue text]
+    | "native-property-date", "change" | "native-task-date-sheet", ("choose" | "submit") -> ["value", StringValue text]
     | _, "query-changed" -> [ "query", StringValue text ]
     | "native-table-viewport", "viewport-changed" ->
       ["offset", IntValue (Option.value ~default:0 (int_of_string_opt text)); "width", IntValue value]
-    | ("native-navigation-stack" | "native-sidebar"), "viewport-changed" -> [ "width", IntValue value ]
+    | "native-navigation-stack", "viewport-changed" -> [ "width", IntValue value ]
     | _, "back" -> [ "count", IntValue value ]
     | _ -> []
   in
@@ -669,4 +792,5 @@ let () =
   Callback.register "logseq_lui_take_effect" take_effect;
   Callback.register "logseq_lui_resolve_effect" resolve_effect;
   Callback.register "logseq_lui_apply_snapshot" apply_response;
+  Callback.register "logseq_lui_complete_effect_with_response" complete_effect_with_response;
   Callback.register "logseq_lui_apply_host_update" apply_host_update

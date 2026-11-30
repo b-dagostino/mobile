@@ -31,6 +31,7 @@ triple="arm64-apple-ios${deployment_target}-simulator"
 target_prefix=${LOGSEQ_IOS_TOOLCHAIN_PREFIX:-$toolchain_root/ios/$triple-$ocaml_version}
 swift_scratch_dir=${LOGSEQ_IOS_SWIFT_SCRATCH_PATH:-$repo_root/apple/.build}
 swift_build_dir="$swift_scratch_dir/arm64-apple-ios-simulator/$configuration"
+app_intents_values_path="$swift_build_dir/LogseqShell.build/LogseqShell.swiftconstvalues"
 core_build_dir="$repo_root/_build/ios-core/simulator"
 https_object="$core_build_dir/logseq_https_darwin.o"
 crypto_object="$core_build_dir/logseq_crypto_darwin.o"
@@ -45,6 +46,10 @@ if [[ ${LOGSEQ_IOS_PRINT_BUILD_SETTINGS:-0} == 1 ]]; then
   exit 0
 fi
 
+mkdir -p "$core_build_dir"
+exec 9>>"$core_build_dir/../.build-lock"
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+
 if [[ ! -x $target_prefix/bin/ocamlopt.opt ]]; then
   "$repo_root/scripts/bootstrap-ios-ocaml.sh" simulator >/dev/null
 fi
@@ -52,7 +57,6 @@ fi
 ocaml_lib="$target_prefix/lib/ocaml"
 clang=$(xcrun --sdk iphonesimulator --find clang)
 clangxx=$(xcrun --sdk iphonesimulator --find clang++)
-mkdir -p "$core_build_dir"
 
 # Apple marks libffi unavailable in the iOS SDK headers; ctypes-foreign's stub
 # build needs real libffi headers and the final link needs a real libffi.a.
@@ -88,15 +92,9 @@ for source in logseq_https_darwin.m logseq_crypto_darwin.m; do
     -o "$core_build_dir/${source%.m}.o"
 done
 
-native_link_fingerprint=$(shasum -a 256 \
-  "$core_object" "$https_object" "$crypto_object" "$ocaml_lib/libthreadsnat.a" \
-  | shasum -a 256 | cut -d ' ' -f 1)
-native_link_dir="$core_build_dir/native-link-inputs/$native_link_fingerprint"
-fingerprinted_core_object="$native_link_dir/logseq_runtime.o"
-mkdir -p "$native_link_dir"
-[[ -s $fingerprinted_core_object ]] || cp "$core_object" "$fingerprinted_core_object"
-native_link_inputs="$fingerprinted_core_object:$https_object:$crypto_object:$ocaml_lib/libthreadsnat.a:-L$ffi_prefix/lib"
-printf '%s' "$native_link_inputs" > "$core_build_dir/native-link-inputs.txt"
+native_link_inputs=$(python3 "$repo_root/scripts/publish-ios-native-link-inputs.py" \
+  "$core_build_dir" "$core_object" "$https_object" "$crypto_object" \
+  "$ocaml_lib/libthreadsnat.a" "$ffi_prefix/lib")
 
 swift_build_args=(
   # The bundle assembler and runtime checks use the native SwiftPM layout.
@@ -115,27 +113,45 @@ if [[ ${LOGSEQ_IOS_ENABLE_TESTING:-0} == 1 ]]; then
   swift_build_args+=(-Xswiftc -enable-testing)
 fi
 
+if [[ ${LOGSEQ_IOS_RUNTIME_CHECK_BUILD:-0} == 1 ]]; then
+  swift_build_args+=(--disable-index-store -Xswiftc -gnone)
+  unset LOGSEQ_APP_INTENTS_VALUES_PATH
+else
+  export LOGSEQ_APP_INTENTS_VALUES_PATH="$app_intents_values_path"
+  prune_stale_swift_resource_bundles
+fi
+
 build_phase_started=$SECONDS
-prune_stale_swift_resource_bundles
 LOGSEQ_NATIVE_LINK_INPUTS="$native_link_inputs" \
 LOGSEQ_SIMULATOR_ENTITLEMENTS="$simulator_entitlements" \
 swift build "${swift_build_args[@]}"
 echo "[ios-build] Swift app: $((SECONDS - build_phase_started))s" >&2
+if [[ ${LOGSEQ_IOS_RUNTIME_CHECK_BUILD:-0} == 1 ]]; then
+  exit 0
+fi
 
 build_phase_started=$SECONDS
-xcodebuild \
-  -project "$repo_root/apple/App/Logseq.xcodeproj" \
-  -target LogseqShareExtension \
-  -target LogseqWidgets \
-  -configuration "$configuration_name" \
-  -sdk iphonesimulator \
-  -arch arm64 \
-  ONLY_ACTIVE_ARCH=YES \
-  CONFIGURATION_BUILD_DIR="$extension_build_dir" \
-  CODE_SIGNING_ALLOWED=NO \
-  -quiet \
-  build
-echo "[ios-build] Xcode extensions: $((SECONDS - build_phase_started))s" >&2
+if [[ ${LOGSEQ_IOS_REUSE_EXTENSIONS:-0} == 1 \
+      && -s $extension_build_dir/LogseqShareExtension.appex/LogseqShareExtension \
+      && -s $extension_build_dir/LogseqWidgets.appex/LogseqWidgets \
+      && -s $extension_build_dir/LogseqDiscussionNotificationService.appex/LogseqDiscussionNotificationService ]]; then
+  echo "[ios-build] Reusing cached Xcode extensions" >&2
+else
+  xcodebuild \
+    -project "$repo_root/apple/App/Logseq.xcodeproj" \
+    -target LogseqShareExtension \
+    -target LogseqWidgets \
+    -target LogseqDiscussionNotificationService \
+    -configuration "$configuration_name" \
+    -sdk iphonesimulator \
+    -arch arm64 \
+    ONLY_ACTIVE_ARCH=YES \
+    CONFIGURATION_BUILD_DIR="$extension_build_dir" \
+    CODE_SIGNING_ALLOWED=NO \
+    -quiet \
+    build
+  echo "[ios-build] Xcode extensions: $((SECONDS - build_phase_started))s" >&2
+fi
 build_phase_started=$SECONDS
 
 if [[ -d $app_dir ]]; then
@@ -150,6 +166,9 @@ else
   "$repo_root/scripts/configure-ios-info-plist.sh" "$app_dir/Info.plist" "com.logseq.logseq" "$deployment_target" "iPhoneSimulator"
 fi
 cp "$swift_build_dir/LogseqShell" "$app_dir/Logseq"
+# APNs resolves localization keys against the app bundle, outside SwiftPM bundles.
+xcrun xcstringstool compile "$repo_root/apple/Sources/Logseq/Resources/Localizable.xcstrings" \
+  --output-directory "$app_dir" --language en --language zh-Hans
 "$repo_root/scripts/compile-ios-app-assets.sh" "$app_dir" iphonesimulator "$deployment_target"
 
 for bundle in "$swift_build_dir"/*.bundle; do
@@ -159,7 +178,7 @@ done
 
 plugins_dir="$app_dir/PlugIns"
 mkdir -p "$plugins_dir"
-for extension in LogseqShareExtension LogseqWidgets; do
+for extension in LogseqShareExtension LogseqWidgets LogseqDiscussionNotificationService; do
   extension_product="$extension_build_dir/$extension.appex"
   [[ -d $extension_product ]] || die "missing simulator extension: $extension_product"
   cp -R "$extension_product" "$plugins_dir/"
@@ -170,8 +189,11 @@ for extension in LogseqShareExtension LogseqWidgets; do
 done
 codesign --force --sign - --entitlements "$repo_root/apple/App/ShareExtension/ShareExtension.entitlements" \
   --timestamp=none --generate-entitlement-der "$plugins_dir/LogseqShareExtension.appex"
-codesign --force --sign - --timestamp=none --generate-entitlement-der \
+codesign --force --sign - --entitlements "$repo_root/apple/App/Widgets/Widgets.entitlements" \
+  --timestamp=none --generate-entitlement-der \
   "$plugins_dir/LogseqWidgets.appex"
+codesign --force --sign - --timestamp=none --generate-entitlement-der \
+  "$plugins_dir/LogseqDiscussionNotificationService.appex"
 
 python3 "$repo_root/scripts/configure-ios-resource-bundles.py" "$app_dir"
 
@@ -180,7 +202,8 @@ if [[ -d $logseq_resource_bundle ]]; then
   "$repo_root/scripts/compile-ios-app-assets.sh" "$logseq_resource_bundle" iphonesimulator "$deployment_target" resources
 fi
 
-"$repo_root/scripts/extract-app-intents.sh" LogseqShell "$sdk_path" "$triple" \
+LOGSEQ_APP_INTENTS_VALUES_PATH="$app_intents_values_path" \
+  "$repo_root/scripts/extract-app-intents.sh" LogseqShell "$sdk_path" "$triple" \
   "$deployment_target" "$app_dir" "$swift_build_dir" "$swift_scratch_dir" \
   "$repo_root/apple/App/Sources/Main.swift" "$repo_root/apple/App/Sources/QuickActions.swift"
 

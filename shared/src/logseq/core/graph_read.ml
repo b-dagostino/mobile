@@ -59,6 +59,16 @@ let ref_eids db eid attr =
   List.of_seq (Ds.Db.datoms db Ds.Eavt ~e:eid ~a:attr ())
   |> List.filter_map (fun (datom : Ds.datom) -> Ds_value.ref_eid db attr datom.v)
 
+let has_tag db eid ident =
+  Option.exists (has_ref db eid "block/tags")
+    (Ds.entid db "db/ident" (Ds.Keyword ident))
+
+let is_comments_area db eid = has_tag db eid "logseq.class/Comments"
+
+let is_comment db eid =
+  has_tag db eid "logseq.class/Comment"
+  || List.exists (is_comments_area db) (ref_eids db eid "block/parent")
+
 let block_classes_provide_property db eid attr =
   match Ds.entid db "db/ident" (Ds.Keyword attr) with
   | None -> false
@@ -511,8 +521,8 @@ let sidebar_pages decrypt_title db =
     List.fold_left (fun set (page : Model.entity_summary) -> page.uuid :: set) [] favorites
   in
   (* Set-scans instead of per-entity queries: collect the named eids
-     once, then pull ident / built-in / updated-at / journal-day for
-     just those eids while scanning each attr index. *)
+     once, then collect the sparse page metadata. Read updated-at directly
+     for named entities because ordinary blocks also carry that attribute. *)
   let named =
     List.of_seq (Ds.Db.datoms db Ds.Aevt ~a:"block/name" ())
     |> List.filter_map (fun (datom : Ds.datom) ->
@@ -550,7 +560,6 @@ let sidebar_pages decrypt_title db =
       | Some value -> Hashtbl.replace table datom.e value
       | None -> ())
   in
-  let updated_map = ints "block/updated-at" in
   let day_map = ints "block/journal-day" in
   let candidates =
     List.filter_map
@@ -558,7 +567,7 @@ let sidebar_pages decrypt_title db =
         if Hashtbl.mem class_eids eid || Hashtbl.mem builtin_eids eid then None
         else
           Some
-            ( Option.value ~default:0 (Hashtbl.find_opt updated_map eid)
+            ( Option.value ~default:0 (int_value (value db eid "block/updated-at"))
             , Option.value ~default:0 (Hashtbl.find_opt day_map eid)
             , eid ))
       named
@@ -804,6 +813,9 @@ let compare_journal_blocks left right =
 
 let outline_metadata_chain db =
   let cached = Hashtbl.create 64 in
+  let discussion_classes =
+    List.filter_map (fun ident -> Ds.entid db "db/ident" (Ds.Keyword ident))
+      ["logseq.class/Comments"; "logseq.class/Comment"] in
   fun root ->
     let seen = Hashtbl.create 8 in
     let finish trail result =
@@ -817,7 +829,8 @@ let outline_metadata_chain db =
         Hashtbl.add seen eid ();
         let trail = eid :: trail in
         if value db eid "logseq.property/created-from-property" <> None
-           || value db eid "block/closed-value-property" <> None then finish trail true
+           || value db eid "block/closed-value-property" <> None
+           || List.exists (has_ref db eid "block/tags") discussion_classes then finish trail true
         else match Ds_value.optional_ref_eid db "block/parent" (value db eid "block/parent") with
           | Some parent -> loop trail parent
           | None -> finish trail false in
@@ -891,6 +904,7 @@ let page_entity_visible tree eid =
     let visible =
       Ds_value.optional_ref_eid db "block/page" (value db eid "block/page") = tree.page_eid
       && value db eid "block/name" = None
+      && not (is_comments_area db eid || is_comment db eid)
       && value db eid "logseq.property/hide?" <> Some (Ds.Bool true)
       && value db eid "logseq.property/deleted-at" = None
       && value db eid "logseq.property/view-for" = None

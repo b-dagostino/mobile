@@ -4,6 +4,14 @@ let tr (current : Model.logseq_model) value =
 let tr_named current source name =
   String_kit.replace (tr current source) ~match_:"{1}" ~replacement:name
 
+let journal_display_title (current : Model.logseq_model) day title =
+  match day with
+  | Some day when Journal.valid_day day ->
+    Journal.int_to_journal_title day current.journal_title_format
+  | _ -> title
+
+let journal_heading_label current title = tr_named current "Open {1}" title
+
 let property_title current ~attr ~title =
   if attr = "block/title" || (attr = "block/tags" && title = "Set tags") then tr current title
   else title
@@ -92,6 +100,35 @@ let extension_string values name =
   | Some (StringValue value) -> value
   | _ -> ""
 
+let filter_search_field ~model_source ?grow ?padding_horizontal ?container_relative_frame
+    ?(autofocus = false) ?disabled_signal ~text_signal ~placeholder ~label:field_label
+    ~accessibility_identifier ~on_input:change () : Lui_elements.t =
+  let open Lui_elements in
+  custom (fun context parent ->
+    match Lui_ui.profile context with
+    | { profile_os = AndroidOS; profile_host = KotlinHost } ->
+      let field = custom (fun context parent ->
+        let node = Lui_ui.extension context "filter-search-field" in
+        attach context parent node;
+        Lui_ui.extension_property context node "autofocus" (BoolValue autofocus);
+        (match disabled_signal with
+         | Some source -> Lui_ui.extension_property_signal context node "disabled"
+             (Signal.map (fun value -> BoolValue value) source)
+         | None -> Lui_ui.extension_property context node "disabled" (BoolValue false));
+        List.iter (fun (name, value) -> Lui_ui.extension_property context node name (StringValue value))
+          ["clear-title", tr (sample model_source) "Clear"; "identifier", accessibility_identifier;
+           "label", field_label; "placeholder", placeholder];
+        Lui_ui.extension_property_signal context node "query" (Signal.map (fun value -> StringValue value) text_signal);
+        Lui_ui.on_event context node (function
+          | ExtensionEvent (_, _, "query-changed", values) -> change (extension_string values "query")
+          | _ -> ());
+        node) in
+      mount context ?parent (box ?grow ?padding_horizontal ?container_relative_frame [field])
+    | _ ->
+      mount context ?parent (search_field ?grow ?padding_horizontal ?container_relative_frame
+        ~autofocus ?disabled_signal ~text_signal ~placeholder ~label:field_label
+        ~accessibility_identifier ~on_input:change []))
+
 let extension_int values name =
   match String_map.find_opt name values with
   | Some (IntValue value) -> value
@@ -130,12 +167,11 @@ let handle_outliner_editor_event input_event block_id_source send =
       send (Model.PasteOutlinerContent (uuid, extension_string values "value"))
     else if name = "paste" then
       send (Model.PasteOutlinerText (uuid, extension_string values "title", extension_int values "caret-utf16-offset"))
-    else if name = "text-change" then
-      send
-        (Model.ChangeOutlinerText
-           ( uuid
-           , extension_string values "title"
-           , extension_int values "caret-utf16-offset" ))
+    else if name = "text-change" || name = "composing-text-change" then
+      let title = extension_string values "title" in
+      let caret = extension_int values "caret-utf16-offset" in
+      send (if name = "composing-text-change" then Model.ComposeOutlinerText (uuid, title, caret)
+            else Model.ChangeOutlinerText (uuid, title, caret))
     else if name = "return" then
       send
         (Model.ReturnOutlinerEditor
@@ -152,6 +188,8 @@ let handle_outliner_editor_event input_event block_id_source send =
       send
         (Model.MoveOutlinerCaret
            (uuid, extension_int values "caret-utf16-offset"))
+    else if name = "ime-dismissed" then
+      send (Model.PerformOutlinerToolbarAction "hideKeyboard")
     else true
   | _ -> true
 
@@ -186,6 +224,8 @@ let handle_outliner_block_content_event input_event model_source send =
     end
     else if name = "drag-start" then
       send (Model.BeginOutlinerDrag (extension_string values "uuid"))
+    else if name = "toggle-selection" then
+      send (Model.ToggleOutlinerSelection (extension_string values "uuid"))
     else if name = "drop" then
       send
         (Model.DropOutlinerBlocks
@@ -202,72 +242,85 @@ let handle_outliner_block_content_event input_event model_source send =
 let graph_label (current : Model.logseq_model) =
   match current.selected_graph with
   | Some graph_name -> graph_name
-  | None -> "No graph selected"
+  | None -> tr current "No graph selected"
+
+let displayed_sync_state (current : Model.logseq_model) : Model.sync_state =
+  match current.pending_sync_error, current.sync_state with
+  | Some detail, _ | None, FailedState detail ->
+    if Model.sync_error_is_offline detail then OfflineState else FailedState detail
+  | None, state -> state
+
+let sync_work_pending (current : Model.logseq_model) =
+  let is_capture = function
+    | Model.SendCaptureEffect _ | SendTaggedCaptureEffect _ | SendTaskEffect _ | SendAssetEffect _ -> true
+    | _ -> false in
+  current.has_pending_semantic_operations || current.has_pending_sync_request
+  || List.exists is_capture current.pending_effects
+  || List.exists is_capture current.in_flight_effects
 
 let sync_label (current : Model.logseq_model) =
-  if current.pending_sync_error <> None then "Sync failed" else
-  match current.sync_state with
-  | OfflineState -> "Offline"
-  | FailedState _ -> "Sync failed"
-  | _ ->
-    if
-      current.has_pending_semantic_operations
-      || current.has_pending_sync_request
-    then "Syncing"
-    else
-      (match current.sync_state with
-       | SyncedState -> "Up to date"
-       | _ -> "Syncing")
+  let source =
+    match displayed_sync_state current with
+    | OfflineState -> "Offline"
+    | FailedState _ -> "Sync failed"
+    | _ ->
+      if sync_work_pending current then "Syncing"
+      else
+        (match current.sync_state with
+         | SyncedState -> "Up to date"
+         | _ -> "Syncing")
+  in
+  tr current source
 
 let sync_indicator_label (current : Model.logseq_model) =
-  if current.pending_sync_error <> None then "Sync failed" else
-  match current.sync_state with
-  | OfflineState -> "Not connected"
-  | FailedState _ -> "Sync failed"
-  | _ ->
-    if
-      current.has_pending_semantic_operations
-      || current.has_pending_sync_request
-    then "Syncing"
-    else
-      (match current.sync_state with
-       | SyncedState -> "Synced"
-       | SyncingState -> "Syncing"
-       | _ -> "Not connected")
+  let source =
+    match displayed_sync_state current with
+    | OfflineState -> "Not connected"
+    | FailedState _ -> "Sync failed"
+    | _ ->
+      if sync_work_pending current then "Syncing"
+      else
+        (match current.sync_state with
+         | SyncedState -> "Synced"
+         | SyncingState -> "Syncing"
+         | _ -> "Not connected")
+  in
+  tr current source
 
 let sync_accessibility_identifier (current : Model.logseq_model) =
-  if current.pending_sync_error <> None then "sync.failed" else
-  match current.sync_state with
+  match displayed_sync_state current with
   | FailedState _ -> "sync.failed"
   | OfflineState -> "sync.disconnected"
   | _ -> "sync.connected"
 
+let sync_indicator_synced (current : Model.logseq_model) =
+  current.authentication_state = "signedIn"
+  && current.sync_state = SyncedState
+  && not (sync_work_pending current)
+  && current.pending_sync_error = None
+
 let sync_indicator_foreground (current : Model.logseq_model) =
-  if current.authentication_state <> "signedIn" then "muted-foreground" else
-  match current.sync_state with
-  | SyncedState
-    when not current.has_pending_semantic_operations
-         && not current.has_pending_sync_request
-         && current.pending_sync_error = None -> "success-foreground"
-  | _ -> "warning-foreground"
+  if current.authentication_state <> "signedIn" then "muted-foreground"
+  else if sync_indicator_synced current then "success-foreground"
+  else "warning-foreground"
 
 let sync_connection_label (current : Model.logseq_model) =
-  match current.sync_state with
-  | OfflineState | FailedState _ -> "Disconnected"
-  | _ -> "Connected"
+  tr current
+    (match displayed_sync_state current with
+     | OfflineState | FailedState _ -> "Disconnected"
+     | _ -> "Connected")
 
 let sync_pending_label (current : Model.logseq_model) =
-  if current.pending_sync_error <> None then "Not saved" else
-  if
-    current.has_pending_semantic_operations
-    || current.has_pending_sync_request
-  then "Waiting to save"
-  else "Saved"
+  tr current
+    (match displayed_sync_state current with
+     | FailedState _ when current.pending_sync_error <> None -> "Not saved"
+     | _ when sync_work_pending current -> "Waiting to save"
+     | _ -> "Saved")
 
 let sync_cursor_label (current : Model.logseq_model) =
   match current.applied_server_t with
   | Some cursor -> string_of_int cursor
-  | None -> "Unavailable"
+  | None -> tr current "Unavailable"
 
 let active_page_actions_visible_ (current : Model.logseq_model) =
   match Model.active_page current with
@@ -293,7 +346,8 @@ let sign_out_pending_ (current : Model.logseq_model) =
 let sidebar_page_identifier (page : Model.sidebar_page) =
   "link.sidebar.page." ^ page.uuid
 
-let sidebar_page_title (page : Model.sidebar_page) = page.title
+let sidebar_page_title current (page : Model.sidebar_page) =
+  journal_display_title current page.page_journal_day page.title
 let sidebar_graph_identifier (graph : Model.graph) = "menu.graph." ^ graph.id
 let graph_title (graph : Model.graph) = graph.name
 
@@ -391,15 +445,6 @@ let sidebar_page_selected_ (current : Model.logseq_model)
       | Some selected -> selected.uuid = page.uuid
       | None -> false)
 
-let sidebar_tab_visible_ (current : Model.logseq_model) tab =
-  Model.string_vector_contains_ current.sidebar_tabs tab
-
-let flashcards_tab_visible_ (current : Model.logseq_model) =
-  sidebar_tab_visible_ current "flashcards"
-
-let graphs_tab_visible_ (current : Model.logseq_model) =
-  sidebar_tab_visible_ current "graphs"
-
 let composer_collapsed_ (current : Model.logseq_model) =
   not current.composer_expanded
 
@@ -413,43 +458,9 @@ let task_status_identifier (status : Model.task_status) =
 let task_status_title (status : Model.task_status) = status.title
 
 let task_status_style (status : Model.task_status) =
-  let value =
-    String.lowercase_ascii
-      (match status.ident with
-       | Some ident -> ident
-       | None ->
-         (match status.icon_id with
-          | Some icon_id -> icon_id
-          | None -> status.title))
-  in
-  if String_kit.includes value ~sub:"backlog" then "backlog"
-  else if
-    String_kit.includes value ~sub:"in-review"
-    || String_kit.includes value ~sub:"inreview"
-  then "in-review"
-  else if
-    String_kit.includes value ~sub:"doing"
-    || String_kit.includes value ~sub:"inprogress"
-    || String_kit.includes value ~sub:"progress"
-  then "doing"
-  else if
-    String_kit.includes value ~sub:"done"
-    || String_kit.includes value ~sub:"circle-check"
-  then "done"
-  else if
-    String_kit.includes value ~sub:"cancel"
-    || String_kit.includes value ~sub:"circle-x"
-  then "canceled"
-  else "todo"
+  Task_status_style.style ~ident:status.ident ~icon_id:status.icon_id ~title:status.title
 
-let task_status_icon_name status =
-  match task_status_style status with
-  | "backlog" -> "app:task-backlog"
-  | "doing" -> "app:task-doing"
-  | "in-review" -> "app:task-review"
-  | "done" -> "app:task-done"
-  | "canceled" -> "app:task-canceled"
-  | _ -> "app:task-todo"
+let task_status_icon_name status = Task_status_style.icon (task_status_style status)
 
 let task_priority_icon_name (priority : Model.task_status) =
   let level = match priority.ident, priority.icon_id with
@@ -470,8 +481,13 @@ let task_status_selected_ (current : Model.logseq_model) =
 let search_result_identifier (hit : Model.search_hit) =
   "search.result." ^ hit.hit_uuid
 
-let search_result_title (hit : Model.search_hit) = hit.hit_title
-let search_result_breadcrumb (hit : Model.search_hit) = hit.breadcrumb
+let search_result_title current (hit : Model.search_hit) =
+  journal_display_title current hit.hit_journal_day hit.hit_title
+
+let search_result_breadcrumb current (hit : Model.search_hit) =
+  match hit.breadcrumbs with
+  | [] -> hit.breadcrumb
+  | pages -> String.concat " › " (List.map (sidebar_page_title current) pages)
 
 let loaded_search_results (current : Model.logseq_model) =
   List.concat_map Fun.id (List.rev current.search_result_pages)
@@ -498,6 +514,7 @@ let search_results_present_ (current : Model.logseq_model) =
 
 let search_result_status (current : Model.logseq_model) =
   if current.search_loading then "Searching…"
+  else if current.effect_error <> None && current.search_result_count = 0 then ""
   else if not (Model.search_query_ready current.search_query) then ""
   else begin
     let total = current.search_result_count in
@@ -530,9 +547,11 @@ let outliner_row_title (row : Model.outline_row) = row.row_title
 let outliner_row_indent (row : Model.outline_row) = row.depth * 22
 let outliner_row_has_children (row : Model.outline_row) = row.has_children
 
-let outliner_row_zoom_label (row : Model.outline_row) =
-  "Zoom into "
-  ^ (if row.row_title = "" then "Untitled block" else row.row_title)
+let outliner_row_label_title (current : Model.logseq_model) (row : Model.outline_row) =
+  if row.row_title = "" then tr current "Untitled block" else row.row_title
+
+let outliner_row_zoom_label (current : Model.logseq_model) (row : Model.outline_row) =
+  tr_named current "Zoom into {1}" (outliner_row_label_title current row)
 
 let outliner_row_zoom_identifier (row : Model.outline_row) =
   "button.outliner.zoom." ^ row.row_uuid ^ "."
@@ -540,13 +559,16 @@ let outliner_row_zoom_identifier (row : Model.outline_row) =
 
 let outliner_row_action_label (current : Model.logseq_model)
     (row : Model.outline_row) =
-  (if current.outliner_selected_block_ids = [] then "Edit block "
-   else "Select block ")
-  ^ (if row.row_title = "" then "Untitled block" else row.row_title)
+  let template =
+    if current.outliner_selected_block_ids = [] then "Edit block {1}"
+    else "Select block {1}"
+  in
+  tr_named current template (outliner_row_label_title current row)
 
-let outliner_row_collapse_label (row : Model.outline_row) =
-  (if row.is_collapsed then "Expand " else "Collapse ")
-  ^ (if row.row_title = "" then "Untitled block" else row.row_title)
+let outliner_row_collapse_label (current : Model.logseq_model)
+    (row : Model.outline_row) =
+  let template = if row.is_collapsed then "Expand {1}" else "Collapse {1}" in
+  tr_named current template (outliner_row_label_title current row)
 
 let outliner_row_collapse_glyph (row : Model.outline_row) =
   if row.is_collapsed then "›" else "⌄"
@@ -572,9 +594,10 @@ let row_selected_ (current : Model.logseq_model) (row : Model.outline_row) =
 
 let outliner_selection_active_ (current : Model.logseq_model) =
   current.outliner_selected_block_ids <> []
+  || (current.destination = TasksDestination && current.tasks_selection_mode)
 
 let outliner_selection_inactive_ (current : Model.logseq_model) =
-  current.outliner_selected_block_ids = []
+  not (outliner_selection_active_ current)
 
 let outliner_editor_active_ (current : Model.logseq_model) =
   outliner_selection_inactive_ current && current.outliner_editing <> None
@@ -602,6 +625,9 @@ let node_navigation_inactive_ (current : Model.logseq_model) =
 
 let journals_destination_ (current : Model.logseq_model) =
   current.destination = JournalsDestination
+
+let tasks_destination_ (current : Model.logseq_model) =
+  current.destination = TasksDestination
 
 let flashcards_destination_ (current : Model.logseq_model) =
   current.destination = FlashcardsDestination
@@ -691,7 +717,7 @@ let outliner_journal_divider_visible_ (current : Model.logseq_model) row =
 
 let outliner_journal_title (current : Model.logseq_model) row =
   match outliner_journal_marker current row with
-  | Some marker -> marker.section_title
+  | Some marker -> journal_display_title current row.Model.journal_day marker.section_title
   | None -> ""
 
 let outliner_journal_page_id (current : Model.logseq_model) row =
@@ -702,11 +728,8 @@ let outliner_journal_page_id (current : Model.logseq_model) row =
 let outliner_journal_button_identifier current row =
   "button.journal." ^ outliner_journal_page_id current row
 
-let outliner_journal_accessibility_label current row =
-  "Open " ^ outliner_journal_title current row
-
 let node_screen_visible_ (current : Model.logseq_model) =
-  journals_destination_ current && node_navigation_active_ current
+  node_navigation_active_ current
 
 let authentication_required_ (current : Model.logseq_model) =
   current.authentication_state = "signedOut"
@@ -723,12 +746,15 @@ let primary_sidebar_button_visible_ (current : Model.logseq_model) =
   && (not current.search_open)
   && not (authentication_screen_visible_ current)
 
-let sidebar_drag_disabled_ (current : Model.logseq_model) =
+let sidebar_button_disabled_ ~allow_during_editing (current : Model.logseq_model) =
   (not current.sidebar_open)
   && ((not (primary_sidebar_button_visible_ current))
       || current.app_navigation_path <> []
-      || outliner_editor_active_ current
+      || (not allow_during_editing && outliner_editor_active_ current)
       || outliner_selection_active_ current)
+
+let sidebar_drag_disabled_ current =
+  sidebar_button_disabled_ ~allow_during_editing:false current
 
 let connection_control_visible_ (current : Model.logseq_model) =
   (not current.search_open || current.search_navigation_path <> [])
@@ -738,12 +764,13 @@ let connection_control_visible_ (current : Model.logseq_model) =
 let search_query_present_ (current : Model.logseq_model) =
   current.search_query <> ""
 
-let bottom_chrome_presentation (current : Model.logseq_model) =
-  if current.search_open && current.search_navigation_path = [] then "hidden"
+let bottom_chrome_presentation ?(primary_tabs = false) (current : Model.logseq_model) =
+  if current.discussion_composition <> None then "comment-composer"
+  else if current.search_open && current.search_navigation_path = [] then "hidden"
   else if outliner_selection_active_ current then "outliner-selection"
   else if outliner_editor_active_ current then "outliner-editor"
   else if
-    journals_destination_ current
+    (journals_destination_ current || (primary_tabs && graph_selected_ current))
     && (not current.search_open)
     && (not (graph_loading_visible_ current))
     && not (graph_picker_visible_ current)
@@ -762,11 +789,14 @@ let search_editor_active_ (current : Model.logseq_model) =
 let bottom_chrome_editor_ (current : Model.logseq_model) =
   bottom_chrome_presentation current = "outliner-editor"
 
-let bottom_chrome_expanded_composer_ (current : Model.logseq_model) =
-  bottom_chrome_presentation current = "expanded-composer"
+let composer_reference_active_ (current : Model.logseq_model) =
+  current.composer_reference_query <> None
 
-let bottom_chrome_capture_and_search_ (current : Model.logseq_model) =
-  bottom_chrome_presentation current = "capture-and-search"
+let bottom_chrome_expanded_composer_ ?primary_tabs (current : Model.logseq_model) =
+  bottom_chrome_presentation ?primary_tabs current = "expanded-composer"
+
+let bottom_chrome_capture_and_search_ ?primary_tabs (current : Model.logseq_model) =
+  bottom_chrome_presentation ?primary_tabs current = "capture-and-search"
 
 let bottom_chrome_occupies_layout_space_ (current : Model.logseq_model) =
   bottom_chrome_editor_ current
@@ -795,8 +825,26 @@ let active_node_has_breadcrumbs_ (current : Model.logseq_model) =
 
 let active_node_title (current : Model.logseq_model) =
   match active_node_projection current with
-  | Some route -> route.node_title
-  | None -> "Untitled"
+  | Some route -> journal_display_title current route.node_journal_day route.node_title
+  | None -> tr current "Untitled"
+
+let selected_page_journal_day (current : Model.logseq_model) =
+  match current.selected_page with
+  | Some page ->
+    (match current.selected_page_journal_day, page.page_journal_day with
+      | (Some _ as day), _ | None, (Some _ as day) -> day
+      | None, None ->
+        match List.find_map (fun (row : Model.outline_row) ->
+          if row.page_id = page.uuid then row.journal_day else None) current.outliner_rows with
+        | Some _ as day -> day
+        | None -> List.find_map (fun ((journal : Model.sidebar_page), day) ->
+            if journal.uuid = page.uuid then Some day else None) current.empty_journals)
+  | None -> None
+
+let selected_page_title (current : Model.logseq_model) =
+  match current.selected_page with
+  | Some page -> journal_display_title current (selected_page_journal_day current) page.title
+  | None -> ""
 
 let outliner_scroll_identity (current : Model.logseq_model) =
   let graph = Option.value ~default:"local" current.selected_graph_id in
@@ -807,11 +855,13 @@ let outliner_scroll_identity (current : Model.logseq_model) =
   graph ^ ":" ^ destination
 
 let main_title (current : Model.logseq_model) =
-  if current.destination = FlashcardsDestination then tr current "Flashcards"
+  if tasks_destination_ current then tr current "Tasks"
+  else if current.destination = NotificationsDestination && current.app_navigation_path = [] then tr current "Notifications"
+  else if current.destination = FlashcardsDestination then tr current "Flashcards"
   else if current.destination = GraphsDestination then tr current "Graphs"
-  else
-    match Model.active_page current with
-    | Some page -> page.title
+  else match Model.active_page current with
+    | Some page when current.selected_page = Some page -> selected_page_title current
+    | Some page -> sidebar_page_title current page
     | None -> ""
 
 let current_content_active_ (current : Model.logseq_model) =
@@ -918,8 +968,6 @@ let outliner_row_fallback_breadcrumb_ (row : Model.outline_row) =
 let breadcrumb_identifier (breadcrumb : Model.sidebar_page) =
   "button.breadcrumb." ^ breadcrumb.uuid
 
-let breadcrumb_title (breadcrumb : Model.sidebar_page) = breadcrumb.title
-
 let editing_title (current : Model.logseq_model) =
   match current.outliner_editing with
   | Some editing -> editing.editing_title
@@ -967,19 +1015,17 @@ let outliner_task_status_canceled_ row =
   outliner_task_status_style_is_ row "canceled"
 
 let outliner_editor_task_label (current : Model.logseq_model) =
-  match current.outliner_editing with
-  | Some editing ->
-    (match
-       Model.row_index current.outliner_rows editing.editing_uuid
-     with
-     | Some index ->
-       "Task: "
-       ^
-       (match (List.nth current.outliner_rows index).row_status with
-        | Some status -> status.title
-        | None -> "None")
-     | None -> "Task: None")
-  | None -> "Task: None"
+  let status =
+    match current.outliner_editing with
+    | Some editing ->
+      (match Model.row_index current.outliner_rows editing.editing_uuid with
+       | Some index -> (List.nth current.outliner_rows index).row_status
+       | None -> None)
+    | None -> None
+  in
+  match status with
+  | Some status -> tr_named current "Task: {1}" status.title
+  | None -> tr current "Task: None"
 
 let outliner_row_has_tags_ (row : Model.outline_row) = row.tags <> []
 
@@ -987,7 +1033,11 @@ let outliner_row_sync_failed_ (row : Model.outline_row) =
   row.sync_status = Some "failed"
 
 let outliner_row_list_item_press_enabled_ host (row : Model.outline_row) =
-  host <> KotlinHost || row.is_asset || row.opens_as_page
+  let uses_inline_pdf_button =
+    row.is_asset
+    && (List.mem (String.lowercase_ascii (outliner_row_asset_type row)) ["pdf"; "application/pdf"]
+        || String.ends_with ~suffix:".pdf" (String.lowercase_ascii (outliner_row_local_path row))) in
+  host <> KotlinHost || (not uses_inline_pdf_button && (row.is_asset || row.opens_as_page))
 
 let outliner_tag_identifier (tag : Model.sidebar_page) =
   "button.block-tag." ^ tag.uuid
@@ -1138,16 +1188,59 @@ let graph_shared_ (graph : Model.graph) =
 
 let local_graphs (current : Model.logseq_model) =
   List.filter (fun (graph : Model.graph) ->
-    not (graph_shared_ graph) && Model.graph_local_ current graph.id)
+    (* Signed-out views hide the shared section, so downloaded shared
+       graphs must surface under Local to stay openable/removable. *)
+    (current.authentication_state = "signedOut" || not (graph_shared_ graph))
+    && Model.graph_local_ current graph.id)
     (model_graphs current)
 
 let remote_graphs (current : Model.logseq_model) =
-  List.filter (fun (graph : Model.graph) ->
-    not (graph_shared_ graph) && not (Model.graph_local_ current graph.id))
-    (model_graphs current)
+  (* Remote and shared entries are unreachable while signed out; listing
+     them only leads to unauthenticated open attempts. *)
+  if current.authentication_state = "signedOut" then []
+  else
+    List.filter (fun (graph : Model.graph) ->
+      not (graph_shared_ graph) && not (Model.graph_local_ current graph.id))
+      (model_graphs current)
 
 let shared_graphs (current : Model.logseq_model) =
-  List.filter graph_shared_ (model_graphs current)
+  if current.authentication_state = "signedOut" then []
+  else List.filter graph_shared_ (model_graphs current)
+
+let utf8_length (value : string) =
+  let rec loop index count =
+    if index >= String.length value then count
+    else
+      loop (index + String_kit.utf8_sequence_length (Char.code value.[index]))
+        (count + 1)
+  in
+  loop 0 0
+
+let utf8_byte_index (value : string) chars =
+  let rec loop index count =
+    if count >= chars || index >= String.length value then index
+    else
+      loop (index + String_kit.utf8_sequence_length (Char.code value.[index]))
+        (count + 1)
+  in
+  loop 0 0
+
+(* Long titles must keep their differentiating suffix visible; tail
+   truncation hides it. Middle-elide down to a fixed character budget. *)
+let ellipsize_middle (title : string) (max_chars : int) =
+  let length = utf8_length title in
+  if length <= max_chars || max_chars < 10 then title
+  else
+    let head = utf8_byte_index title (max_chars - 9) in
+    let tail = utf8_byte_index title (length - 8) in
+    String.sub title 0 head ^ "…"
+    ^ String.sub title tail (String.length title - tail)
+
+let picker_graphs (current : Model.logseq_model) =
+  List.filter (fun (graph : Model.graph) ->
+    current.authentication_state <> "signedOut"
+    || Model.graph_local_ current graph.id)
+    (model_graphs current)
 
 let shared_graphs_present_ current = shared_graphs current <> []
 
@@ -1204,8 +1297,8 @@ let graph_unlock_error_present_ (current : Model.logseq_model) =
 
 let graph_unlock_error_message (current : Model.logseq_model) =
   match effect_error_message current with
-  | "authenticationFailure" -> "Incorrect password."
-  | message -> message
+  | "authenticationFailure" -> tr current "Incorrect password."
+  | _ -> tr current "Could not unlock the graph."
 
 let global_effect_error_present_ (current : Model.logseq_model) =
   effect_error_present_ current
@@ -1263,7 +1356,7 @@ let graph_picker_error_message (current : Model.logseq_model) =
   | None -> ""
 
 let settings_main_visible_ (current : Model.logseq_model) =
-  (not current.settings_tabs_open) && not current.runtime_log_open
+  not current.runtime_log_open
 
 let settings_spell_check (current : Model.logseq_model) = current.spell_check
 
@@ -1289,15 +1382,17 @@ let settings_language_title (current : Model.logseq_model) =
   | Some choice -> tr current choice.title
   | None -> tr current "System"
 
-let settings_language_choice_title (choice : Model.settings_language_choice) =
-  choice.title
+let settings_language_choice_title (current : Model.logseq_model)
+    (choice : Model.settings_language_choice) =
+  tr current choice.title
 
 let settings_language_choice_identifier
     (choice : Model.settings_language_choice) =
   "button.settings.language." ^ choice.id
 
-let settings_community_link_title (link : Model.settings_community_link) =
-  link.title
+let settings_community_link_title (current : Model.logseq_model)
+    (link : Model.settings_community_link) =
+  tr current link.title
 
 let settings_community_link_identifier
     (link : Model.settings_community_link) =
@@ -1309,72 +1404,8 @@ let settings_community_link_needs_separator_ (current : Model.logseq_model)
   | Some final_link -> link.id <> final_link.id
   | None -> false
 
-let settings_tabs_visible_ (current : Model.logseq_model) =
-  current.settings_tabs_open
-
-let settings_tab_title tab =
-  match tab with
-  | "journals" -> "Journals"
-  | "flashcards" -> "Flashcards"
-  | _ -> "Graphs"
-
-let settings_tabs_summary (current : Model.logseq_model) =
-  String.concat " · " (List.map settings_tab_title current.sidebar_tabs)
-
 let runtime_log_visible_ (current : Model.logseq_model) =
   current.runtime_log_open
-
-let tab_enabled_ (current : Model.logseq_model) tab =
-  Model.string_vector_contains_ current.sidebar_tabs tab
-
-let tab_toggle_label (current : Model.logseq_model) tab =
-  let title = settings_tab_title tab in
-  title ^ (if tab_enabled_ current tab then ", on" else ", off")
-
-let tab_selection_glyph (current : Model.logseq_model) tab =
-  if tab_enabled_ current tab then "✓" else "○"
-
-let tab_selection_icon_name (current : Model.logseq_model) tab =
-  if tab_enabled_ current tab then "app:selected" else "app:unselected"
-
-let tab_selection_foreground (current : Model.logseq_model) tab =
-  if tab_enabled_ current tab then "accent" else "secondary"
-
-let tab_disabled_ (current : Model.logseq_model) tab =
-  not (tab_enabled_ current tab)
-
-let tab_index (current : Model.logseq_model) tab =
-  let rec loop index tabs =
-    match tabs with
-    | [] -> -1
-    | value :: rest -> if value = tab then index else loop (index + 1) rest
-  in
-  loop 0 current.sidebar_tabs
-
-let tab_movement_visible_ (current : Model.logseq_model) tab =
-  tab <> "journals" && tab_enabled_ current tab
-
-let settings_flashcards_before_graphs_ (current : Model.logseq_model) =
-  tab_enabled_ current "flashcards"
-  && tab_index current "flashcards" < tab_index current "graphs"
-
-let settings_flashcards_after_graphs_ (current : Model.logseq_model) =
-  tab_enabled_ current "flashcards"
-  && tab_index current "flashcards" > tab_index current "graphs"
-
-let settings_available_tabs_present_ (current : Model.logseq_model) =
-  not (tab_enabled_ current "flashcards")
-
-let tab_move_up_disabled_ (current : Model.logseq_model) tab =
-  tab_index current tab <= 1
-
-let tab_move_down_disabled_ (current : Model.logseq_model) tab =
-  let index = tab_index current tab in
-  index < 0 || index >= List.length current.sidebar_tabs - 1
-
-let tab_toggle_identifier tab = "toggle.settings.tab." ^ tab
-let tab_up_identifier tab = "button.settings.tab." ^ tab ^ ".up"
-let tab_down_identifier tab = "button.settings.tab." ^ tab ^ ".down"
 
 let runtime_log_level (record : Model.runtime_log_record) = record.level
 
@@ -1398,10 +1429,11 @@ let runtime_log_errors_label (current : Model.logseq_model) =
   if current.runtime_log_errors_only then "All" else "Errors only"
 
 let runtime_log_order_label (current : Model.logseq_model) =
-  if current.runtime_log_newest_first then "Oldest first" else "Newest first"
+  tr current
+    (if current.runtime_log_newest_first then "Oldest first" else "Newest first")
 
 let runtime_log_source_label (current : Model.logseq_model) =
-  if current.runtime_log_source = "ui" then "Core log" else "UI log"
+  tr current (if current.runtime_log_source = "ui" then "Core log" else "UI log")
 
 let sync_error_present_ (current : Model.logseq_model) =
   if current.pending_sync_error <> None then true else
@@ -1414,21 +1446,17 @@ let sync_error_message (current : Model.logseq_model) =
     match current.sync_state with
     | FailedState reason -> reason
     | _ -> "" in
-  if message = "network_unavailable" then tr current "Offline" else message
+  if Model.sync_error_is_offline message then tr current "Offline" else message
 
 let selected_page_content_title_visible_ (current : Model.logseq_model) =
   selected_page_present_ current
   && (not current.selected_page_is_tag)
   && page_content_ready_ current
 
-let selected_page_title (current : Model.logseq_model) =
-  match current.selected_page with
-  | Some page -> page.title
-  | None -> ""
-
 let without_outliner_interaction (current : Model.logseq_model) =
   { current with
     outliner_selected_block_ids = [];
+    outliner_selected_task_block_ids = [];
     outliner_editing = None;
     outliner_autocomplete = None;
     outliner_autocomplete_candidates = [];
@@ -1437,7 +1465,9 @@ let without_outliner_interaction (current : Model.logseq_model) =
 let navigation_root_model (current : Model.logseq_model) =
   (* Decide ownership before projecting away the active navigation path. *)
   let current =
-    if journal_root_visible_ current then current
+    if journal_root_visible_ current
+       || (tasks_destination_ current && node_navigation_inactive_ current && not current.search_open)
+    then current
     else without_outliner_interaction current
   in
   { current with
@@ -1448,6 +1478,18 @@ let navigation_root_model (current : Model.logseq_model) =
     search_navigation_path = [];
   }
 
+let cached_journal_section_markers =
+  let last_rows = ref [] in
+  let last_markers = ref [] in
+  fun rows ->
+    if rows == !last_rows then !last_markers
+    else begin
+      let markers = Model.journal_section_markers rows in
+      last_rows := rows;
+      last_markers := markers;
+      markers
+    end
+
 let journal_navigation_model (current : Model.logseq_model) =
   let rows = current.journal_outliner_rows in
   let root =
@@ -1455,6 +1497,7 @@ let journal_navigation_model (current : Model.logseq_model) =
       current with
       destination = JournalsDestination;
       selected_page = None;
+      selected_page_journal_day = None;
       selected_page_is_tag = false;
       selected_page_is_property = false;
       result_views_json = "";
@@ -1466,7 +1509,7 @@ let journal_navigation_model (current : Model.logseq_model) =
       search_open = false;
       search_navigation_path = [];
       outliner_rows = rows;
-      outliner_section_markers = Model.journal_section_markers rows;
+      outliner_section_markers = cached_journal_section_markers rows;
     }
   in
   if journal_home_visible_ current then root
@@ -1481,6 +1524,7 @@ let node_route_model ~active (current : Model.logseq_model)
     outliner_rows = route.node_outliner_rows;
     outliner_section_markers = [];
     outliner_selected_block_ids = route.node_outliner_selected_block_ids;
+    outliner_selected_task_block_ids = route.node_outliner_selected_task_block_ids;
     outliner_editing = route.node_outliner_editing;
     outliner_autocomplete = route.node_outliner_autocomplete;
     outliner_autocomplete_candidates =
@@ -1502,14 +1546,11 @@ let app_navigation_depth (current : Model.logseq_model) =
    extra for editing, selection, or a non-journal pane so shell-edge back
    reaches BackAppNavigation instead of leaving the app. *)
 let app_back_depth (current : Model.logseq_model) =
-  app_navigation_depth current
-  +
-  if
-    current.destination = JournalsDestination
-    && current.outliner_selected_block_ids = []
-    && current.outliner_editing = None
-  then 0
-  else 1
+  let depth = app_navigation_depth current in
+  if (depth = 0 && current.destination <> JournalsDestination)
+     || current.outliner_selected_block_ids <> []
+     || current.outliner_editing <> None
+  then depth + 1 else depth
 
 let search_navigation_depth (current : Model.logseq_model) =
   navigation_path_depth current.search_navigation_path
@@ -1640,6 +1681,28 @@ let with_liquid_glass shape (elem : Lui_elements.t) : Lui_elements.t =
      Lui_elements.attach context parent tweak;
      tweak
    | _ -> Lui_elements.mount context ?parent elem)
+
+let rich_block_content ?(show_code_language = true) ?interaction ?row_actions row_source ~on_event : Lui_elements.t =
+  Lui_elements.custom (fun context parent ->
+    let node = Lui_ui.extension context "outliner-block-content" in
+    Lui_elements.attach context parent node;
+    let string name get = Lui_ui.extension_property_signal context node name
+      (Signal.map (fun row -> StringValue (get row)) row_source) in
+    let flag name get = Lui_ui.extension_property_signal context node name
+      (Signal.map (fun row -> BoolValue (get row)) row_source) in
+    string "block-id" outliner_row_uuid;
+    string "title" outliner_row_title;
+    string "markup-json" (fun (row : Model.outline_row) -> row.markup_json);
+    string "youtube-target-url" outliner_row_youtube_target;
+    string "asset-type" outliner_row_asset_type;
+    string "local-path" outliner_row_local_path;
+    flag "is-asset" (fun (row : Model.outline_row) -> row.is_asset);
+    flag "is-completed" outliner_row_completed_;
+    Lui_ui.extension_property context node "show-code-language" (BoolValue show_code_language);
+    Option.iter (fun value -> Lui_ui.extension_property context node "interaction" (StringValue value)) interaction;
+    Option.iter (Lui_ui.extension_property_signal context node "row-actions") row_actions;
+    Lui_ui.on_event context node on_event;
+    node)
 
 let with_reading_insets (elem : Lui_elements.t) : Lui_elements.t =
  Lui_elements.custom (fun context parent ->

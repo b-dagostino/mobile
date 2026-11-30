@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-DRIVER = Path(__file__).resolve().parents[1] / "docs/agent-guide/android-ios-release-qa/2026-10-21/measure-android.py"
+DRIVER = Path(__file__).resolve().with_name("measure-android.py")
 
 
 class AndroidMeasurementTest(unittest.TestCase):

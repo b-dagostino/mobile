@@ -8,6 +8,7 @@ type outliner_platform_command =
   | Focus_block of string
   | Confirm_delete of string list
   | Set_clipboard_blocks of string
+  | Set_clipboard_images of string * (string * string) list
   | Set_clipboard_text of string
   | Set_clipboard_references of string list
   | Set_clipboard_urls of string list
@@ -94,6 +95,10 @@ let next_status_value (block : Model.block) =
     Some (Ops.Ref_ident "logseq.property/status.done")
   | Some { Model.ident = Some "logseq.property/status.done"; _ } -> None
   | _ -> Some (Ops.Ref_ident "logseq.property/status.todo")
+
+let task_status_edit (context : State.outliner_context) ~now ~uuid ~expected ~value =
+  Task_recurrence.status_edit ?db:context.db ~now ~uuid ~expected ~value
+    (Ops.task_status_edit ~now ~uuid ~expected ~value)
 
 let append_result left right =
   result (left.operations @ right.operations) (left.platform @ right.platform)
@@ -194,13 +199,8 @@ let command base_t now fresh_uuid context cmd =
          (result
             [
               operation base_t fresh_uuid
-                (Ops.Set_property
-                   {
-                     uuid;
-                     attr = "logseq.property/status";
-                     expected = expected_status context block;
-                     value = next_status_value block;
-                   });
+                (task_status_edit context ~now:(now ()) ~uuid
+                   ~expected:(expected_status context block) ~value:(next_status_value block));
             ]
             [])
      | None -> Error "task block no longer exists")
@@ -211,13 +211,8 @@ let command base_t now fresh_uuid context cmd =
          (result
             [
               operation base_t fresh_uuid
-                (Ops.Set_property
-                   {
-                     uuid = value.status_uuid;
-                     attr = "logseq.property/status";
-                     expected = expected_status context block;
-                     value = Some value.status;
-                   });
+                (task_status_edit context ~now:(now ()) ~uuid:value.status_uuid
+                   ~expected:(expected_status context block) ~value:(Some value.status));
             ]
             [])
      | None -> Error "task block no longer exists")
@@ -334,6 +329,18 @@ let command base_t now fresh_uuid context cmd =
      | Some db, Some graph -> let* payload = Block_clipboard.copy db ~graph uuids in
        Ok (result [] [Set_clipboard_blocks payload])
      | _ -> Error "Select a graph before copying blocks")
+  | State.Copy_images images ->
+    (match context.State.db, context.State.graph_id with
+     | Some db, Some graph ->
+       let uuids = List.map fst images in
+       let has_children uuid =
+         Option.exists (fun eid -> Pending_projection.children db eid <> [])
+           (Datascript.entid db "block/uuid" (Datascript.Uuid uuid)) in
+       if List.exists has_children uuids then
+         let* payload = Block_clipboard.copy db ~graph uuids in
+         Ok (result [] [Set_clipboard_blocks payload])
+       else Ok (result [] [Set_clipboard_images (graph, images)])
+     | _ -> Error "Select a graph before copying images")
   | State.Paste_blocks content ->
     (match context.State.db, context.graph_id with
      | Some db, Some graph ->
@@ -357,15 +364,18 @@ let command base_t now fresh_uuid context cmd =
      | None -> Ok (result [] [Set_clipboard_urls uuids]))
 
 let interpret base_t now fresh_uuid context commands =
-  let rec loop index operations platform =
-    if index = List.length commands then Ok (result operations platform)
-    else
-      match
-        command base_t now fresh_uuid context (List.nth commands index)
-      with
-      | Ok next ->
-        loop (index + 1) (operations @ next.operations)
-          (platform @ next.platform)
-      | Error _ as error -> error
+  let ( let* ) = Result.bind in
+  let rec loop operations platform = function
+    | [] -> Ok (result (List.rev operations) (List.rev platform))
+    | cmd :: rest ->
+      let* command_context = match cmd, context.State.db, operations with
+        | State.Copy_blocks _, Some db, _ :: _ ->
+          let intents = List.rev_map (fun (operation : Ops.pending_operation) -> operation.intent) operations in
+          let* tx = Pending_projection.compile db (Ops.Atomic intents) in
+          Ok {context with State.db = Some (Datascript.db_with tx db)}
+        | _ -> Ok context in
+      let* next = command base_t now fresh_uuid command_context cmd in
+      loop (List.rev_append next.operations operations)
+        (List.rev_append next.platform platform) rest
   in
-  loop 0 [] []
+  loop [] [] commands

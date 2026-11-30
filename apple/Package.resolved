@@ -1,21 +1,12 @@
 {
-  "originHash" : "65417fb38e1653a91215d7a08bf459cecb8e6f10410d96661c9366e83b301c8c",
+  "originHash" : "0db40ca9b29f6cb09634fca70021213c6b379af62c485f6147bdbc7f9ca78187",
   "pins" : [
     {
       "identity" : "lui",
       "kind" : "remoteSourceControl",
       "location" : "ssh://git@github.com/logseq/lui.git",
       "state" : {
-        "revision" : "87fcf6af90728bca313b9de991e5bf30564bbc05"
-      }
-    },
-    {
-      "identity" : "sentry-cocoa",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/getsentry/sentry-cocoa.git",
-      "state" : {
-        "revision" : "aaf96c4a417d30208b3c25d90910d6156ddc973d",
-        "version" : "9.27.0"
+        "revision" : "c44bfe549470d68c578814e603f10ca34fa7384e"
       }
     },
     {

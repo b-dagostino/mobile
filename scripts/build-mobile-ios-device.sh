@@ -5,6 +5,7 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ios_device_config=${LOGSEQ_IOS_CONFIG:-$repo_root/.logseq-ios-device.env}
 [[ -f $ios_device_config ]] && source "$ios_device_config"
+export LOGSEQ_ENABLE_SENTRY="${LOGSEQ_ENABLE_SENTRY:-0}"
 
 toolchain_root=${LOGSEQ_APPLE_TOOLCHAIN_ROOT:-$repo_root/_build/apple-toolchains}
 ocaml_version=${LOGSEQ_IOS_OCAML_VERSION:-5.5.0}
@@ -18,7 +19,7 @@ signing_keychain_password=${LOGSEQ_IOS_KEYCHAIN_PASSWORD-}
 sdk_path=$(xcrun --sdk iphoneos --show-sdk-path)
 triple="arm64-apple-ios${deployment_target}"
 target_prefix=${LOGSEQ_IOS_TOOLCHAIN_PREFIX:-$toolchain_root/ios/$triple-$ocaml_version}
-swift_scratch_dir=${LOGSEQ_IOS_SWIFT_SCRATCH_PATH:-$repo_root/apple/.build/ios-device}
+swift_scratch_dir=${LOGSEQ_IOS_SWIFT_SCRATCH_PATH:-$repo_root/apple/.build}
 swift_build_dir="$swift_scratch_dir/arm64-apple-ios/$build_configuration"
 core_build_dir="$repo_root/_build/ios-core/device"
 https_object="$core_build_dir/logseq_https_darwin.o"
@@ -69,6 +70,10 @@ if [[ ${LOGSEQ_IOS_PRINT_BUILD_SETTINGS:-0} == 1 ]]; then
   exit 0
 fi
 
+mkdir -p "$core_build_dir"
+exec 9>>"$core_build_dir/../.build-lock"
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+
 # Signing assets are only needed when assembling the dev-profile .app; the
 # LOGSEQ_IOS_LINK_INPUTS_ONLY release path produces OCaml objects for the
 # fastlane archive and skips all provisioning checks.
@@ -111,8 +116,6 @@ if [[ ${LOGSEQ_IOS_LINK_INPUTS_ONLY:-0} != 1 ]]; then
   fi
 fi
 
-mkdir -p "$core_build_dir"
-
 if [[ ! -x $target_prefix/bin/ocamlopt.opt ]]; then
   "$repo_root/scripts/bootstrap-ios-ocaml.sh" device >/dev/null
 fi
@@ -146,17 +149,11 @@ for source in logseq_https_darwin.m logseq_crypto_darwin.m; do
     -o "$core_build_dir/${source%.m}.o"
 done
 
-native_link_fingerprint=$(shasum -a 256 \
-  "$core_object" "$https_object" "$crypto_object" "$ocaml_lib/libthreadsnat.a" \
-  | shasum -a 256 | cut -d ' ' -f 1)
-native_link_dir="$core_build_dir/native-link-inputs/$native_link_fingerprint"
-fingerprinted_core_object="$native_link_dir/logseq_runtime.o"
-mkdir -p "$native_link_dir"
-[[ -s $fingerprinted_core_object ]] || cp "$core_object" "$fingerprinted_core_object"
-native_link_inputs="$fingerprinted_core_object:$https_object:$crypto_object:$ocaml_lib/libthreadsnat.a:-L$ffi_prefix/lib"
 # Both build paths must publish the current core. A later archive can follow a
 # development build and must not reuse a manifest from an older core build.
-printf '%s' "$native_link_inputs" > "$core_build_dir/native-link-inputs.txt"
+native_link_inputs=$(python3 "$repo_root/scripts/publish-ios-native-link-inputs.py" \
+  "$core_build_dir" "$core_object" "$https_object" "$crypto_object" \
+  "$ocaml_lib/libthreadsnat.a" "$ffi_prefix/lib")
 
 # Release path: xcodebuild archives the app via the Xcode project and links
 # the OCaml core through LOGSEQ_NATIVE_LINK_INPUTS. Emit just the inputs so
@@ -188,6 +185,9 @@ cp "$repo_root/apple/App/Info.plist" "$app_dir/Info.plist"
 cp "$profile" "$app_dir/embedded.mobileprovision"
 "$repo_root/scripts/configure-ios-info-plist.sh" "$app_dir/Info.plist" "$bundle_id" "$deployment_target" "iPhoneOS"
 cp "$swift_build_dir/LogseqShell" "$app_dir/Logseq"
+# APNs resolves localization keys against the app bundle, outside SwiftPM bundles.
+xcrun xcstringstool compile "$repo_root/apple/Sources/Logseq/Resources/Localizable.xcstrings" \
+  --output-directory "$app_dir" --language en --language zh-Hans
 "$repo_root/scripts/compile-ios-app-assets.sh" "$app_dir" iphoneos "$deployment_target"
 
 for bundle in "$swift_build_dir"/*.bundle; do
@@ -232,7 +232,7 @@ for key in CFBundleShortVersionString CFBundleVersion; do
 done
 cp "$widget_profile" "$widget_dir/embedded.mobileprovision"
 security cms -D -i "$widget_profile" > "$widget_profile_plist"
-write_development_entitlements "$repo_root/apple/App/Entitlements.plist" \
+write_development_entitlements "$repo_root/apple/App/Widgets/Widgets.entitlements" \
   "$widget_profile_plist" "$widget_bundle_id" "$widget_entitlements"
 codesign "${codesign_keychain_args[@]}" --force --sign "$signing_identity" --timestamp=none \
   --entitlements "$widget_entitlements" "$widget_dir"
@@ -263,6 +263,43 @@ codesign "${codesign_keychain_args[@]}" --force --sign "$signing_identity" --tim
 
 write_development_entitlements "$repo_root/apple/App/Entitlements.plist" \
   "$profile_plist" "$bundle_id" "$entitlements"
+communication_enabled=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.usernotifications.communication' "$profile_plist" 2>/dev/null || true)
+if [[ $communication_enabled == true ]]; then
+  notification_bundle_id="$bundle_id.DiscussionNotificationService"
+  notification_profile=$(python3 "$repo_root/scripts/select-widget-profile.py" \
+    "$profile_plist" "$notification_bundle_id" "${LOGSEQ_IOS_NOTIFICATION_PROFILE:-}")
+  notification_dir="$app_dir/PlugIns/LogseqDiscussionNotificationService.appex"
+  notification_profile_plist="$core_build_dir/notification-profile.plist"
+  notification_entitlements="$core_build_dir/notification-entitlements.plist"
+  xcodebuild -project "$repo_root/apple/App/Logseq.xcodeproj" \
+    -target LogseqDiscussionNotificationService -configuration "$configuration_name" \
+    -sdk iphoneos -arch arm64 ONLY_ACTIVE_ARCH=YES \
+    IPHONEOS_DEPLOYMENT_TARGET="$deployment_target" \
+    PRODUCT_BUNDLE_IDENTIFIER="$notification_bundle_id" \
+    CONFIGURATION_BUILD_DIR="$widget_build_dir" CODE_SIGNING_ALLOWED=NO -quiet build
+  cp -R "$widget_build_dir/LogseqDiscussionNotificationService.appex" "$notification_dir"
+  for key in CFBundleShortVersionString CFBundleVersion; do
+    value=$(/usr/libexec/PlistBuddy -c "Print :$key" "$app_dir/Info.plist")
+    /usr/libexec/PlistBuddy -c "Set :$key $value" "$notification_dir/Info.plist"
+  done
+  cp "$notification_profile" "$notification_dir/embedded.mobileprovision"
+  security cms -D -i "$notification_profile" > "$notification_profile_plist"
+  write_development_entitlements "$repo_root/apple/App/DiscussionNotificationService/Entitlements.plist" \
+    "$notification_profile_plist" "$notification_bundle_id" "$notification_entitlements"
+  codesign "${codesign_keychain_args[@]}" --force --sign "$signing_identity" --timestamp=none \
+    --entitlements "$notification_entitlements" "$notification_dir"
+else
+  /usr/libexec/PlistBuddy -c 'Delete :com.apple.developer.usernotifications.communication' "$entitlements"
+fi
+# Use the APNs environment granted by the app profile. Builds with a profile
+# that lacks the capability continue to support the in-app inbox.
+apns_environment=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:aps-environment' "$profile_plist" 2>/dev/null || true)
+if [[ $apns_environment == development || $apns_environment == production ]]; then
+  /usr/libexec/PlistBuddy -c "Set :aps-environment $apns_environment" "$entitlements"
+  /usr/libexec/PlistBuddy -c "Add :LogseqAPNsEnvironment string $apns_environment" "$app_dir/Info.plist"
+else
+  /usr/libexec/PlistBuddy -c 'Delete :aps-environment' "$entitlements"
+fi
 codesign "${codesign_keychain_args[@]}" --force --sign "$signing_identity" --timestamp=none \
   --entitlements "$entitlements" "$app_dir"
 codesign --verify --deep --strict "$app_dir"

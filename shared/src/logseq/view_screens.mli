@@ -1,4 +1,5 @@
 val search_result_row :
+  Model.logseq_model Signal.signal ->
   Model.search_hit Signal.signal ->
   (Model.logseq_action -> 'a) -> Lui_elements.t
 val search_screen :
@@ -9,10 +10,11 @@ val capture_and_search_row :
   Model.logseq_model Signal.signal ->
   (Model.logseq_action -> bool) -> Lui_elements.t
 val main_bottom_chrome :
-  Lui_ui.ui_context ->
+  ?search_page:bool -> Lui_ui.ui_context ->
   Model.logseq_model Signal.signal ->
   (Model.logseq_action -> bool) -> Lui_elements.t
 val root_outliner_view :
+  ?scroll_to_top:string Signal.signal ->
   Lui_ui.ui_context ->
   Model.logseq_model Signal.signal ->
   bool Signal.signal -> (Model.logseq_action -> bool) -> Lui_elements.t
@@ -36,7 +38,7 @@ val main_header_leading :
   (Model.logseq_action -> bool) -> Lui_elements.t
 val main_header_title :
   Lui_ui.ui_context -> Model.logseq_model Signal.signal -> Lui_elements.t
-val main_header_sync :
+val main_header_primary_action :
   Lui_ui.ui_context ->
   Model.logseq_model Signal.signal ->
   (Model.logseq_action -> bool) -> Lui_elements.t

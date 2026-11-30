@@ -14,15 +14,15 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.assertTouchHeightIsEqualTo
 import androidx.compose.ui.test.assertTouchWidthIsEqualTo
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.click
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -82,23 +82,24 @@ class AndroidComposerMaterialTest {
         ui.onNodeWithTag("field.composer").assertHeightIsAtLeast(56.dp)
     }
 
-    @Test fun enabledSendUsesTheHostMaterialPrimaryContainer() {
+    @Test fun typingEnablesSendAndChangesItsAppearance() {
         composer()
+        val send = ui.onNodeWithTag("button.send")
+        val disabled = send.captureToImage().toPixelMap()
         ui.onNodeWithTag("field.composer").performTextInput("Unsent 中文")
-        val pixels = ui.onNodeWithTag("button.send").captureToImage().toPixelMap()
-        var primaryPixels = 0
-        for (y in 0 until pixels.height) for (x in 0 until pixels.width) {
-            if (pixels[x, y] == primary) primaryPixels++
-        }
-        assertTrue("Send uses the host Material primary color", primaryPixels > pixels.width * pixels.height / 4)
-        ui.onNodeWithTag("button.send")
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        send.assertIsEnabled().assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
             .assertTouchHeightIsEqualTo(48.dp).assertTouchWidthIsEqualTo(48.dp)
+        val enabled = send.captureToImage().toPixelMap()
+        var changed = 0
+        for (y in 0 until enabled.height) for (x in 0 until enabled.width) {
+            if (enabled[x, y] != disabled[x, y]) changed++
+        }
+        assertTrue("Send visibly changes when it becomes available", changed > enabled.width * enabled.height / 10)
     }
 
     @Test fun emptyDraftUsesTheNativeDisabledSendButton() {
         composer()
-        ui.onNodeWithTag("button.send").assertIsNotEnabled().assertWidthIsEqualTo(40.dp)
+        ui.onNodeWithTag("button.send").assertIsNotEnabled().assertWidthIsEqualTo(48.dp)
             .assertTouchHeightIsEqualTo(48.dp).assertTouchWidthIsEqualTo(48.dp)
     }
 
@@ -117,49 +118,28 @@ class AndroidComposerMaterialTest {
         ui.onNodeWithTag("spacer.composer.controls").assertHasNoClickAction()
     }
 
-    @Test fun collapsedCameraUsesTheNativeIconContainerAndTouchTarget() {
+    @Test fun collapsedCaptureUsesACircleButtonBesideSearch() {
         composer(expanded = false)
-        val camera = ui.onNodeWithTag("button.composer.camera")
-        camera.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
-            .assertTouchHeightIsEqualTo(48.dp).assertTouchWidthIsEqualTo(48.dp)
-        val pixels = camera.captureToImage().toPixelMap()
-        var tonalPixels = 0
-        for (y in 0 until pixels.height) for (x in 0 until pixels.width) {
-            if (pixels[x, y] == secondaryContainer) tonalPixels++
-        }
-        assertTrue("Camera uses the host Material tonal container", tonalPixels > pixels.width * pixels.height / 4)
-    }
-
-    @Test fun collapsedCaptureFillsTheSpaceBesideTheCamera() {
-        composer(expanded = false)
-        val surface = ui.onNodeWithTag("surface.composer.root").getUnclippedBoundsInRoot()
-        val capture = ui.onNodeWithTag("button.composer.expand").getUnclippedBoundsInRoot()
-        assertTrue("Capture reaches the trailing edge of its surface", surface.right - capture.right <= 8.dp)
-    }
-
-    @Test fun collapsedCaptureBlankSpaceOpensTheComposer() {
-        composer(expanded = false)
-        ui.onNodeWithTag("surface.composer.root").performTouchInput { click(Offset(width * .75f, height / 2f)) }
+        val search = ui.onNodeWithTag("button.search").getUnclippedBoundsInRoot()
+        val capture = ui.onNodeWithTag("button.composer.expand")
+        capture.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+            .assertTouchHeightIsEqualTo(50.dp).assertTouchWidthIsEqualTo(50.dp)
+        assertTrue("Capture shares the Search row", search.top == capture.getUnclippedBoundsInRoot().top)
+        capture.performClick()
         ui.onNodeWithTag("field.composer").assertIsDisplayed()
-    }
-
-    @Test fun collapsedCaptureHasAnOpaqueMaterialSurface() {
-        composer(expanded = false)
-        val pixels = ui.onNodeWithTag("surface.composer.root").captureToImage().toPixelMap()
-        assertTrue("The capture surface uses its Material container instead of the red journal underneath",
-            pixels[(pixels.width * .75f).toInt(), pixels.height / 2] == surfaceContainerLow)
     }
 
     @Test fun unicodeMultilineDraftAndStatusSurviveCollapseAndReopen() {
         composer()
         val draft = "中文 📝\nSecond line\n"
         ui.onNodeWithTag("field.composer").performTextInput(draft)
-        ui.onNodeWithTag("button.task-status").performClick()
-        ui.onNodeWithText("Todo").performClick()
+        val status = ui.onNodeWithTag("button.task-status")
+        status.performClick()
+        status.assertIsSelected()
         ui.onNodeWithTag("surface.composer.dismiss").performClick()
         ui.onNodeWithTag("button.composer.expand").performClick()
         ui.onNodeWithTag("field.composer").assertTextEquals(draft)
-        ui.onNodeWithTag("button.task-status").performClick()
-        ui.onNodeWithText("Clear task status").assertExists()
+        status.performClick()
+        status.assertIsNotSelected()
     }
 }

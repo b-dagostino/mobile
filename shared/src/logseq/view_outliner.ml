@@ -1,6 +1,167 @@
 open Lui_protocol
 open Lui_elements
 
+let journal_task_field = View_rows.task_field
+let task_text = function `String value -> value | _ -> ""
+
+let task_date_fields = ["scheduled", "Scheduled", "calendar"; "deadline", "Deadline", "deadline"]
+
+let task_effect_active key (current : Model.logseq_model) =
+  List.exists (function
+    | Model.NodePropertyEffect (_, id, _) | Model.LoadPropertyValuesEffect (_, id, _) -> id = key
+    | _ -> false) (current.pending_effects @ current.in_flight_effects)
+
+let task_date_sheet ?repeat (context : Lui_ui.ui_context) parent ~model_source ~name
+    ~saved_dates ~ready ~waiting ~feedback ~close ~submit =
+  let _, field_label, _ = List.find (fun (field, _, _) -> field = name) task_date_fields in
+  let own signal = Signal.own_signal context.Lui_ui.ui_scope signal in
+  let state initial = Signal.state context.ui_scheduler initial in
+  let current = Signal.sample model_source in
+  let tr = View_base.tr current in
+  let node = Lui_ui.extension context "native-task-date-sheet" in
+  attach context parent node;
+  let invalid = state false in
+  let dates = own (Signal.map2 (fun saved ready -> saved, ready) saved_dates ready) in
+  let error = own (Signal.map2 (fun error invalid ->
+    let error = if invalid then Some (tr "Choose a valid date and time") else Option.map tr error in
+    Option.fold ~none:`Null ~some:(fun error -> `String error) error)
+    feedback (Signal.value invalid)) in
+  let repeat_options = match repeat with
+    | Some (options, _) -> options
+    | None -> Signal.constant context.ui_scheduler `Null in
+  let status = own (Signal.map2 (fun waiting (error, repeat) -> waiting, error, repeat) waiting
+    (own (Signal.map2 (fun error repeat -> error, repeat) error repeat_options))) in
+  let payload = own (Signal.map2 (fun (saved, ready) (waiting, error, repeat) ->
+    StringValue (Yojson.Basic.to_string (`Assoc [
+      "title", `String (tr field_label); "clearTitle", `String (tr "Clear" ^ " " ^ tr field_label);
+      "submitTitle", `String (tr "Save"); "mixedTitle", `String (tr "Mixed dates");
+      "value", (match saved with [(`Int _ as value)] -> value | _ -> `Null);
+      "ready", `Bool ready; "waiting", `Bool waiting;
+      "canClear", `Bool (List.exists (fun value -> value <> `Null) saved);
+      "mixed", `Bool (List.length saved > 1);
+      "error", error; "repeatOptions", repeat
+    ]))) dates status) in
+  Lui_ui.extension_property_signal context node "payload" payload;
+  let apply value =
+    if Signal.sample ready && not (Signal.sample waiting) then begin
+      Signal.set invalid false;
+      if Signal.sample saved_dates = [value] then close () else submit value
+    end in
+  Lui_ui.on_event context node (function
+    | ExtensionEvent (_, _, "dismiss", _) -> close ()
+    | ExtensionEvent (_, _, "clear", _) -> apply `Null
+    | ExtensionEvent (_, _, "choose", fields) ->
+      (match String_map.find_opt "value" fields with
+       | Some (StringValue value) ->
+         (match repeat with
+          | Some (_, submit) when String.starts_with ~prefix:"repeat:" value
+              && Signal.sample ready && not (Signal.sample waiting) ->
+            submit (String.sub value 7 (String.length value - 7))
+          | _ -> Option.iter (fun day -> apply (`Assoc ["day", `Int day])) (int_of_string_opt value))
+       | _ -> ())
+    | ExtensionEvent (_, _, "submit", fields) ->
+      (match String_map.find_opt "value" fields with
+       | Some (StringValue text) ->
+         let current = Signal.sample model_source in
+         let locale = if current.language = "system" then current.system_language else current.language in
+         (match Natural_date.timestamp ~locale ~full_match:true text with
+          | Some value -> apply (`Int value)
+          | None -> Signal.set invalid true)
+       | _ -> ())
+    | _ -> ());
+  node
+
+let task_dates_dialog model_source send : t =
+  let close () = ignore (send Model.CloseTaskDates) in
+  reactive (function
+    | None -> box []
+    | Some (editor : Model.task_date_editor) ->
+      custom @@ fun context parent ->
+      let key = editor.task_date_key in
+      let graph = editor.task_date_graph in
+      let editing = editor.task_date_editing in
+      let name = editor.task_date_field in
+      let own signal = Signal.own_signal context.Lui_ui.ui_scope signal in
+      let waiting = own (Signal.map (task_effect_active key) model_source) in
+      let feedback = own (Signal.map (fun (current : Model.logseq_model) ->
+        List.find_map (fun (id, _, error) -> if key = id then error else None) current.result_view_feedback) model_source) in
+      let loaded = own (Signal.map (fun (current : Model.logseq_model) ->
+        match List.assoc_opt key current.property_value_catalogs with
+        | Some data -> (match journal_task_field "targets" (Yojson.Basic.from_string data) with
+          | `List targets -> Some targets | _ -> None)
+        | None -> None) model_source) in
+      let saved_dates = own (Signal.map (Option.fold ~none:[] ~some:(fun targets ->
+        List.map (journal_task_field name) targets |> List.sort_uniq compare)) loaded) in
+      let save changes repeat =
+        match Signal.sample loaded with
+        | Some targets when not (Signal.sample waiting) ->
+          let current = Signal.sample model_source in
+          let collapsed = match editing, current.outliner_edit_scope with
+            | Some uuid, Some (scope, target) when target = uuid && scope = View_rows.journal_task_scope uuid ->
+              `List (List.map (fun name -> `String name) (Model.journal_task_disclosed_groups current))
+            | _ -> `Null in
+          let task_view = match current.destination, collapsed with
+            | Model.TasksDestination, `List _ ->
+              let options = current.tasks_view in
+              `Assoc ["section", `String (Model.tasks_view_section options.tab);
+                "groupByPage", `Bool options.group_by_page;
+                "showCompleted", `Bool options.show_completed; "showPast", `Bool options.show_past]
+            | _ -> `Null in
+          let payload = Yojson.Basic.to_string (`Assoc [
+            "action", `String "saveTaskDates"; "graphId", `String graph;
+            "editingUuid", Option.fold ~none:`Null ~some:(fun uuid -> `String uuid) editing;
+            "agendaDisclosedGroups", collapsed;
+            "tasksView", task_view;
+            "targets", `List targets; "changes", `Assoc changes; "repeat", repeat]) in
+          ignore (send (Model.SubmitNodeProperty (key, payload)))
+        | _ -> () in
+      let ready = own (Signal.map Option.is_some loaded) in
+      let tr = View_base.tr (Signal.sample model_source) in
+      let choices = ["none", "Does not repeat"; "day", "Daily"; "week", "Weekly";
+        "month", "Monthly"; "year", "Yearly"] in
+      let repeat_options = own (Signal.map (function
+        | Some [target] when List.exists (fun (field, _, _) ->
+            journal_task_field field target <> `Null) task_date_fields ->
+          let rule = journal_task_field "repeat" target in
+          let selection = if rule = `Null then "none" else
+            match journal_task_field "frequency" rule, journal_task_field "mode" rule, journal_task_field "custom" rule with
+            | `Int 1, `String "skip-to-future", (`Bool false | `Null) ->
+              (match journal_task_field "unit" rule with `String unit -> unit | _ -> "")
+            | _ -> "" in
+          let label = match List.assoc_opt selection choices with
+            | Some label -> tr label
+            | None -> tr "Custom repeat" in
+          `Assoc ["title", `String (tr "Repeat"); "selection", `String selection;
+            "value", `String label; "choices", `List (List.map (fun (id, label) ->
+              `Assoc ["id", `String id; "label", `String (tr label)]) choices)]
+        | _ -> `Null) loaded) in
+      task_date_sheet ~repeat:(repeat_options, fun unit -> save [] (`String unit))
+        context parent ~model_source ~name ~saved_dates ~ready ~waiting ~feedback ~close
+        ~submit:(fun value -> save [name, value] `Null))
+    (Signal.map (fun (current : Model.logseq_model) -> current.task_date_editor) model_source)
+
+let composer_task_date_dialog model_source send : t =
+  let close () = ignore (send Model.CloseComposerTaskDate) in
+  let choose name value = ignore (send (Model.SetComposerTaskDate (name, value))) in
+  reactive (function
+    | None -> box []
+    | Some name ->
+      custom @@ fun context parent ->
+      let own signal = Signal.own_signal context.Lui_ui.ui_scope signal in
+      let constant value = Signal.constant context.Lui_ui.ui_scheduler value in
+      let saved_dates = own (Signal.map (fun (current : Model.logseq_model) ->
+        [match List.assoc_opt name current.composer_task_dates with
+         | Some value -> `Int value | None -> `Null]) model_source) in
+      let submit = function
+        | `Int value -> choose name (Some value)
+        | `Assoc ["day", `Int day] ->
+          let current = List.assoc_opt name (Signal.sample model_source).Model.composer_task_dates in
+          choose name (Journal_task_dates.reschedule_on_day day current)
+        | _ -> choose name None in
+      task_date_sheet context parent ~model_source ~name ~saved_dates
+        ~ready:(constant true) ~waiting:(constant false) ~feedback:(constant None) ~close ~submit)
+    (Signal.map (fun (current : Model.logseq_model) -> current.composer_task_date_field) model_source)
+
 let code_language row =
     try match Yojson.Basic.from_string row.Model.markup_json with
       | `List (`Assoc fields :: _) -> (match List.assoc_opt "style" fields with Some (`String language) -> language | _ -> "")
@@ -9,10 +170,11 @@ let code_language row =
 let outliner_editor_view model_source block_id_source title_source caret_source send : t
     =
  custom @@ fun context parent ->
+   let own s = Signal.own_signal context.Lui_ui.ui_scope s in
    let node = Lui_ui.extension context "outliner-editor" in
    attach context parent node;
    Lui_ui.extension_property_signal context node "input-policy"
-     (Signal.map2 (fun (current : Model.logseq_model) uuid ->
+     (own (Signal.cutoff (=) (own (Signal.map2 (fun (current : Model.logseq_model) uuid ->
        let row = List.find_opt (fun (row : Model.outline_row) -> row.row_uuid = uuid) current.outliner_rows in
        let display_type = Option.bind row (fun row -> row.Model.row_display_type) in
        let special = List.mem display_type [Some "code"; Some "math"] in
@@ -20,69 +182,131 @@ let outliner_editor_view model_source block_id_source title_source caret_source 
          "multiline", `Bool (display_type = Some "code"); "code", `Bool (display_type = Some "code");
          "language", `String (Option.fold ~none:"" ~some:code_language row);
          "emptyPairs", `List [`Assoc ["text", `String "[[]]"; "deleteOffset", `Int 1]]])
-         else Outliner_state.native_input_policy)) model_source block_id_source);
+         else Outliner_state.native_input_policy)) model_source block_id_source))));
    Lui_ui.extension_property_signal context node "focus-enabled"
-     (Signal.map (fun (current : Model.logseq_model) -> BoolValue
-       (match current.outliner_autocomplete with
+     (own (Signal.cutoff (=) (own (Signal.map (fun (current : Model.logseq_model) -> BoolValue
+       (current.task_date_editor = None && match current.outliner_autocomplete with
         | Some {autocomplete_kind = Model.PickerAutocomplete _; _} -> false
-        | _ -> true)) model_source);
+        | _ -> true)) model_source))));
    Lui_ui.extension_property_signal context node "selection-revision"
-     (Signal.map (fun (current : Model.logseq_model) ->
-       IntValue current.outliner_selection_revision) model_source);
+     (own (Signal.cutoff (=) (own (Signal.map (fun (current : Model.logseq_model) ->
+       IntValue current.outliner_selection_revision) model_source))));
    Lui_ui.extension_property_signal context node "block-id"
-     (Signal.map View_base.string_wire_value block_id_source);
+     (own (Signal.cutoff (=) (own (Signal.map View_base.string_wire_value block_id_source))));
    Lui_ui.extension_property_signal context node "title"
-     (Signal.map View_base.string_wire_value title_source);
+     (own (Signal.cutoff (=) (own (Signal.map View_base.string_wire_value title_source))));
    Lui_ui.extension_property_signal context node "caret-utf16-offset"
-     (Signal.map View_base.int_wire_value caret_source);
+     (own (Signal.cutoff (=) (own (Signal.map View_base.int_wire_value caret_source))));
    Lui_ui.on_event context node (fun input_event ->
        ignore
          (View_base.handle_outliner_editor_event input_event
             block_id_source send));
    node
 
-let outliner_rich_block_view ?(show_code_language = true) model_source title_source markup_source
-    youtube_target_source is_asset_source row_source asset_type_source
-    local_path_source send : t =
- custom @@ fun context parent ->
-   let node = Lui_ui.extension context "outliner-block-content" in
-   attach context parent node;
-   Lui_ui.extension_property context node "show-code-language" (BoolValue show_code_language);
-   Lui_ui.extension_property_signal context node "block-id"
-     (Signal.map View_base.outliner_row_id_wire_value row_source);
-   Lui_ui.extension_property_signal context node "title"
-     (Signal.map View_base.string_wire_value title_source);
-   Lui_ui.extension_property_signal context node "markup-json"
-     (Signal.map View_base.string_wire_value markup_source);
-   Lui_ui.extension_property_signal context node "youtube-target-url"
-     (Signal.map View_base.string_wire_value youtube_target_source);
-   Lui_ui.extension_property_signal context node "is-asset"
-     (Signal.map View_base.bool_wire_value is_asset_source);
-   Lui_ui.extension_property_signal context node "is-completed"
-     (Signal.map View_base.outliner_row_completed_wire_value row_source);
-   Lui_ui.extension_property_signal context node "asset-type"
-     (Signal.map View_base.string_wire_value asset_type_source);
-   Lui_ui.extension_property_signal context node "local-path"
-     (Signal.map View_base.string_wire_value local_path_source);
-   Lui_ui.on_event context node (fun input_event ->
-       ignore
-         (View_base.handle_outliner_block_content_event input_event
-            model_source send));
-   node
+let row_metadata (row : Model.outline_row) =
+  try Yojson.Basic.from_string row.row_metadata_json with _ -> `Null
 
-let outliner_collapse_button (context : Lui_ui.ui_context) row_source send :
-    t =
+let metadata_member key row =
+  match row_metadata row with `Assoc fields -> Option.value ~default:`Null (List.assoc_opt key fields) | _ -> `Null
+
+let row_reactions row =
+  match metadata_member "reactions" row with `List values -> values | _ -> []
+
+let block_menu_reactions current row =
+  let owned = View_collaboration.selected_reactions (row_reactions row) in
+  let choices = Reaction_emoji.quick ~limit:5 (Model.recent_reaction_ids current) in
+  `List (List.map (fun (choice : Reaction_emoji.emoji) -> `Assoc [
+    "id", `String choice.id; "emoji", `String choice.glyph; "name", `String choice.name;
+    "selected", `Bool (List.mem choice.id owned);
+  ]) choices)
+
+let block_menu_labels current =
+  `Assoc (List.map (fun label -> label, `String (View_base.tr current label))
+    ["Open block"; "More actions"; "Add comment"; "Add reaction"; "Edit"; "Back"; "Task"; "Scheduled"; "Deadline"; "Status"; "Copy"; "Cut"; "Copy reference"; "Copy URL";
+     "Move"; "Move up"; "Move down"; "Outdent"; "Indent"; "Delete"; "Select"; "Unselect"])
+
+let open_annotation reference send =
+  match reference with
+  | `Assoc _ ->
+    ignore (send (Model.PdfWorkspaceEvent (Yojson.Basic.to_string (`Assoc
+      ["action", `String "open-annotation"; "annotation", reference]))))
+  | _ -> ()
+
+let handle_block_menu_event model_source row_source send = function
+  | ExtensionEvent (_, _, "menu-action", values) ->
+    let row : Model.outline_row = Signal.sample row_source in
+    (match String_map.find_opt "payload" values with
+     | Some (StringValue "open") ->
+       let uuid = Option.value ~default:row.row_uuid row.row_embed_source_uuid in
+       ignore (send (View_base.request_node_action (Signal.sample model_source) uuid))
+     | Some (StringValue "open-asset") ->
+       ignore (send (Model.OpenOutlinerAsset row))
+     | Some (StringValue "open-annotation") ->
+       open_annotation (metadata_member "pdfAnnotation" row) send
+     | Some (StringValue "select") -> ignore (send (Model.ToggleOutlinerSelection row.row_uuid))
+     | Some (StringValue "comments") ->
+       let uuid = Option.value ~default:row.row_uuid row.row_embed_source_uuid in
+       ignore (send (Model.ComposeDiscussion ([uuid], None)))
+     | Some (StringValue "reaction") ->
+       let uuid = Option.value ~default:row.row_uuid row.row_embed_source_uuid in
+       ignore (send (Model.OpenReactionPicker (uuid, View_collaboration.selected_reactions (row_reactions row))))
+     | Some (StringValue action) when String.starts_with ~prefix:"reaction:" action ->
+       let uuid = Option.value ~default:row.row_uuid row.row_embed_source_uuid in
+       let emoji = String.sub action 9 (String.length action - 9) in
+       ignore (send (Model.ChooseDiscussionReaction (uuid, emoji)))
+     | Some (StringValue ("scheduled" | "deadline" as field)) ->
+       if metadata_member "isTask" row = `Bool true then
+         ignore (send (Model.OpenBlockTaskDate (row.row_uuid, field)))
+     | Some (StringValue action) -> ignore (send (Model.PerformOutlinerBlockAction (row.row_uuid, action)))
+     | _ -> ())
+  | ExtensionEvent (_, _, "set-status", values) ->
+    (match String_map.find_opt "count" values with
+     | Some (IntValue index) when index >= 0 ->
+       Option.iter (fun (status : Model.task_status) ->
+         ignore (send (Model.SetOutlinerTaskStatus ((Signal.sample row_source).row_uuid, status.uuid))))
+         (List.nth_opt (Signal.sample model_source).Model.task_statuses index)
+     | _ -> ())
+  | input -> ignore (View_base.handle_outliner_block_content_event input model_source send)
+
+let outliner_rich_block_view ?(show_code_language = true) ~allow_drag model_source row_source send : t =
+ custom @@ fun context parent ->
+   let row_actions = if Lui_ui.host context <> KotlinHost then None else Some (
+       Signal.map2 (fun current row ->
+         let is_task = metadata_member "isTask" row = `Bool true in
+         let statuses = if not is_task then [] else
+           List.map (fun (status : Model.task_status) -> `Assoc [
+             "title", `String status.title;
+             "icon", `String (View_base.task_status_icon_name status);
+             "foreground", `String (View_base.task_status_foreground status);
+           ]) current.Model.task_statuses in
+         StringValue (Yojson.Basic.to_string (`Assoc [
+           "selectionMode", `Bool (View_base.outliner_selection_active_ current);
+           "selectionMember", `Bool (View_base.row_selected_ current row);
+           "allowsDrag", `Bool allow_drag;
+           "isTask", `Bool is_task;
+           "discussionsAvailable", `Bool (current.collaboration <> `Null && metadata_member "discussionKind" row <> `String "thread");
+           "isComment", `Bool (metadata_member "discussionKind" row = `String "comment");
+           "statuses", `List statuses;
+           "labels", block_menu_labels current;
+           "reactionChoices", block_menu_reactions current row;
+         ]))) model_source row_source) in
+   mount context ?parent (View_base.rich_block_content ~show_code_language ?row_actions
+     row_source ~on_event:(handle_block_menu_event model_source row_source send))
+
+let outliner_collapse_button (context : Lui_ui.ui_context) model_source row_source
+    send : t =
   let current_row = Signal.sample row_source in
+  let current = Signal.sample model_source in
   if Lui_ui.host context = KotlinHost then
     View_base.with_label_signal
-      (Signal.map View_base.outliner_row_collapse_label row_source)
+      (Signal.map2 View_base.outliner_row_collapse_label model_source row_source)
       (View_base.with_string_prop_signal InlineIconName
          (Signal.map
             (fun (current_row : Model.outline_row) ->
               View_base.outliner_collapse_icon_name
                 current_row.is_collapsed)
             row_source)
-         (icon_button ~icon:(`app "disclosure-right") ~label:(View_base.outliner_row_collapse_label current_row) ~variant:`ghost ~width:24 ~height:24
+         (icon_button ~icon:(`app "disclosure-right") ~label:(View_base.outliner_row_collapse_label current current_row) ~variant:`ghost ~width:24 ~height:24
             ~accessibility_identifier:
               (View_base.outliner_collapse_identifier current_row)
             ~on_press:(fun _ ->
@@ -93,14 +317,14 @@ let outliner_collapse_button (context : Lui_ui.ui_context) row_source send :
             []))
   else
     View_base.with_label_signal
-      (Signal.map View_base.outliner_row_collapse_label row_source)
+      (Signal.map2 View_base.outliner_row_collapse_label model_source row_source)
       (View_base.with_string_prop_signal InlineIconName
          (Signal.map
             (fun (current_row : Model.outline_row) ->
               if current_row.is_collapsed then "app:disclosure-right"
               else "app:disclosure-down")
             row_source)
-         (icon_button ~icon:(`app "disclosure-right") ~label:(View_base.outliner_row_collapse_label current_row) ~size:`icon ~style_class:"body-line"
+         (icon_button ~icon:(`app "disclosure-right") ~label:(View_base.outliner_row_collapse_label current current_row) ~size:`icon ~style_class:"body-line"
             ~foreground:"secondary" ~variant:`ghost ~width:44 ~height:44
             ~accessibility_identifier:
               (View_base.outliner_collapse_identifier current_row)
@@ -118,10 +342,11 @@ let outliner_indent_view width_source : t =
    Lui_ui.int_property_signal context node WidthValue width_source;
    node
 
-let breadcrumb_button breadcrumb_source search_open send : t =
+let node_breadcrumb_button model_source breadcrumb_source send : t =
   let breadcrumb = Signal.sample breadcrumb_source in
+  let search_open = (Signal.sample model_source : Model.logseq_model).search_open in
   button
-    ~text:(reactive View_base.breadcrumb_title breadcrumb_source)
+    ~text:(reactive (Signal.map2 View_base.sidebar_page_title model_source breadcrumb_source))
     ~variant:`ghost ~style_class:"caption single-line" ~padding:0 ~height:28 ~foreground:"muted-foreground"
     ~accessibility_identifier:(View_base.breadcrumb_identifier breadcrumb)
     ~on_press:(fun _ ->
@@ -134,10 +359,6 @@ let breadcrumb_button breadcrumb_source search_open send : t =
               Model.RequestAppNode
                 (Signal.sample breadcrumb_source : Model.sidebar_page).uuid)))
     []
-
-let node_breadcrumb_button model_source breadcrumb_source send : t =
-  let search_open = (Signal.sample model_source : Model.logseq_model).search_open in
-  breadcrumb_button breadcrumb_source search_open send
 
 let node_breadcrumbs model_source send : t =
   scroll ~orientation:`horizontal ~height:32 ~padding_horizontal:16
@@ -195,29 +416,32 @@ let outliner_zoom_control (context : Lui_ui.ui_context) model_source
     let uuid = Option.value ~default:row.row_uuid row.row_embed_source_uuid in
     ignore (send (View_base.request_node_action (Signal.sample model_source) uuid)) in
   if Lui_ui.host context = KotlinHost then
+    let node_icon_source =
+      Signal.map2 (fun current (row : Model.outline_row) ->
+        View_base.outliner_node_icon current row) model_source row_source
+    in
     stack ~width:24 ~height:24
       [
-        row ~width:24 ~height:24 ~main:`center ~cross:`center
-          [
-            if_ ~test:(Signal.map (fun (row : Model.outline_row) -> row.row_list_number <> None && not row.row_is_embed) row_source)
-              (text ~value:(reactive (fun (row : Model.outline_row) ->
-                Option.fold ~none:"" ~some:(fun n -> string_of_int n ^ ".") row.row_list_number) row_source)
-                ~font_size:"14" ~foreground:"muted-foreground"
-                ~accessibility_identifier:("outliner.number." ^ View_base.outliner_row_uuid current_row) []);
-            View_base.node_icon_view ~size:18 (Signal.map2 (fun current (row : Model.outline_row) ->
-              View_base.outliner_node_icon current row) model_source row_source);
-            if_ ~test:(Signal.map2 (fun current (row : Model.outline_row) ->
-              View_base.outliner_node_icon current row = "" && row.row_list_number = None) model_source row_source)
-            (icon ~name:(reactive (fun (row : Model.outline_row) ->
-                `app (if row.is_collapsed && row.has_children then "outliner-bullet-closed" else "outliner-bullet")) row_source)
-              ~width:24 ~height:24 ~foreground:"border"
-              ~accessibility_identifier:
-                ("outliner.bullet-glyph."
-                 ^ View_base.outliner_row_uuid current_row)
-              []);
-          ];
+        if_ ~test:(Signal.map (fun (row : Model.outline_row) -> row.row_list_number <> None && not row.row_is_embed) row_source)
+          (row ~width:24 ~height:24 ~main:`center ~cross:`center [
+            text ~value:(reactive (fun (row : Model.outline_row) ->
+              Option.fold ~none:"" ~some:(fun n -> string_of_int n ^ ".") row.row_list_number) row_source)
+              ~font_size:"14" ~foreground:"muted-foreground"
+              ~accessibility_identifier:("outliner.number." ^ View_base.outliner_row_uuid current_row) []]);
+        if_ ~test:(Signal.map (fun icon -> icon <> "") node_icon_source)
+          (row ~width:24 ~height:24 ~main:`center ~cross:`center [
+            View_base.node_icon_view ~size:18 node_icon_source]);
+        if_ ~test:(Signal.map2 (fun icon (row : Model.outline_row) ->
+          icon = "" && row.row_list_number = None) node_icon_source row_source)
+          (icon ~name:(reactive (fun (row : Model.outline_row) ->
+              `app (if row.is_collapsed && row.has_children then "outliner-bullet-closed" else "outliner-bullet")) row_source)
+            ~width:24 ~height:24 ~foreground:"outliner-bullet"
+            ~accessibility_identifier:
+              ("outliner.bullet-glyph."
+               ^ View_base.outliner_row_uuid current_row)
+            []);
         View_base.with_label_signal
-          (Signal.map View_base.outliner_row_zoom_label row_source)
+          (Signal.map2 View_base.outliner_row_zoom_label model_source row_source)
           (button ~text:"" ~variant:`ghost ~width:24 ~height:24
              ~accessibility_identifier_signal:
                (Signal.map View_base.outliner_row_zoom_identifier
@@ -227,8 +451,8 @@ let outliner_zoom_control (context : Lui_ui.ui_context) model_source
       ]
   else
     View_base.with_label_signal
-      (Signal.map View_base.outliner_row_zoom_label row_source)
-      (icon_button ~icon:(`app "outliner-bullet") ~label:(View_base.outliner_row_zoom_label current_row) ~size:`icon
+      (Signal.map2 View_base.outliner_row_zoom_label model_source row_source)
+      (icon_button ~icon:(`app "outliner-bullet") ~label:(View_base.outliner_row_zoom_label (Signal.sample model_source) current_row) ~size:`icon
          ~style_class:"body-line" ~variant:`ghost ~foreground:"border"
          ~width:24 ~height:24
          ~accessibility_identifier_signal:
@@ -365,7 +589,7 @@ let code_language_control context model_source row_source send : t =
       ~accessibility_identifier:("outliner.code.language-header." ^ current_row.row_uuid)
       [box ~height:28 [trigger]])
 
-let code_block_content model_source retained_source row_source send : t =
+let code_block_content ~allow_drag model_source retained_source row_source send : t =
  custom @@ fun context parent ->
   let current_row = Signal.sample row_source in
   let source = Signal.map (fun retained -> if View_rows.retained_row_editing_ retained then
@@ -379,17 +603,15 @@ let code_block_content model_source retained_source row_source send : t =
     if_ ~test:(Signal.map (fun retained -> not (View_rows.retained_row_editing_ retained)) retained_source)
       (list_item ~padding:0
         ~accessibility_identifier:("outliner.code.content." ^ current_row.row_uuid)
-        ~on_press:(fun _ -> ignore (send (Model.BeginOutlinerEdit (Signal.sample row_source).row_uuid)))
-        ~on_long_press:(fun _ -> ignore (send (Model.LongPressOutlinerBlock (Signal.sample row_source).row_uuid)))
+        ~on_press:(fun _ ->
+          let uuid = (Signal.sample row_source).row_uuid in
+          ignore (send (if View_base.outliner_selection_active_ (Signal.sample model_source)
+            then Model.ToggleOutlinerSelection uuid else Model.BeginOutlinerEdit uuid)))
+        ?on_long_press:(if Lui_ui.host context = SwiftUIHost then None else
+          Some (fun _ -> ignore (send (Model.LongPressOutlinerBlock (Signal.sample row_source).row_uuid))))
         [reactive (fun calculator -> if calculator then
           text ~value:(reactive source) ~font_family:"monospace" ~font_size:"17" ~padding:12 [] else
-          outliner_rich_block_view ~show_code_language:false model_source
-            (Signal.map View_base.outliner_row_title row_source)
-            (Signal.map (fun (row : Model.outline_row) -> row.markup_json) row_source)
-            (Signal.map View_base.outliner_row_youtube_target row_source)
-            (Signal.map (fun (row : Model.outline_row) -> row.is_asset) row_source) row_source
-            (Signal.map View_base.outliner_row_asset_type row_source)
-            (Signal.map View_base.outliner_row_local_path row_source) send) calculator]);
+          outliner_rich_block_view ~show_code_language:false ~allow_drag model_source row_source send) calculator]);
   ] in
   mount context ?parent (column ~gap:0 ~cross:`stretch ~corner_radius:8
     ~background_signal:(Signal.map (fun retained ->
@@ -399,17 +621,10 @@ let code_block_content model_source retained_source row_source send : t =
       reactive (fun calculator -> if not calculator then input else
         row ~gap:0 ~cross:`start
           ~accessibility_identifier:("outliner.calculator." ^ current_row.row_uuid) [box ~grow:1.0 [input];
-          box ~min_width:64 ~padding:12 [
-            text ~value:(reactive (fun source -> String.concat "\n" (Node_presentation.calculator_results source)) source)
-              ~font_family:"monospace" ~font_size:"17" ~foreground:"muted-foreground"
-              ~accessibility_identifier:("outliner.calculator.results." ^ current_row.row_uuid) []]]) calculator;
+          text ~value:(reactive (fun source -> String.concat "\n" (Node_presentation.calculator_results source)) source)
+            ~min_width:64 ~padding:12 ~font_family:"monospace" ~font_size:"17" ~foreground:"muted-foreground"
+            ~accessibility_identifier:("outliner.calculator.results." ^ current_row.row_uuid) []]) calculator;
     ])
-
-let row_metadata (row : Model.outline_row) =
-  try Yojson.Basic.from_string row.row_metadata_json with _ -> `Null
-
-let metadata_member key row =
-  match row_metadata row with `Assoc fields -> Option.value ~default:`Null (List.assoc_opt key fields) | _ -> `Null
 
 let annotation_page_link row_source send =
   let reference = Signal.map (metadata_member "pdfAnnotation") row_source in
@@ -417,33 +632,16 @@ let annotation_page_link row_source send =
   if_ ~test:(Signal.map (function `Assoc _ -> true | _ -> false) reference)
     (button ~text:"" ~variant:`ghost ~foreground:"link" ~height:44 ~padding_horizontal:4
       ~accessibility_identifier:("pdf.annotation-page." ^ current_row.Model.row_uuid)
-      ~on_press:(fun _ -> ignore (send (Model.PdfWorkspaceEvent (Yojson.Basic.to_string (`Assoc
-        ["action", `String "open-annotation"; "annotation", Signal.sample reference])))))
+      ~on_press:(fun _ -> open_annotation (Signal.sample reference) send)
       [text ~value:(reactive (fun value ->
         let page = try Yojson.Basic.Util.(value |> member "page" |> to_int) with _ -> 0 in
         "📌 P" ^ string_of_int page) reference) ~style_class:"caption" []])
 
-let outliner_row_main_content (context : Lui_ui.ui_context) model_source
+let outliner_row_main_content' ?(allow_drag = true) ?(margin_left = 0) (context : Lui_ui.ui_context) model_source
     retained_row_source row_source send : t =
   let current_row = Signal.sample row_source in
   let block_id_source =
     Signal.map View_base.outliner_row_uuid row_source
-  in
-  let title_source = Signal.map View_base.outliner_row_title row_source in
-  let markup_source =
-    Signal.map (fun (r : Model.outline_row) -> r.markup_json) row_source
-  in
-  let youtube_target_source =
-    Signal.map View_base.outliner_row_youtube_target row_source
-  in
-  let is_asset_source =
-    Signal.map (fun (r : Model.outline_row) -> r.is_asset) row_source
-  in
-  let asset_type_source =
-    Signal.map View_base.outliner_row_asset_type row_source
-  in
-  let local_path_source =
-    Signal.map View_base.outliner_row_local_path row_source
   in
   let editing_title_source =
     Signal.map View_rows.retained_row_editing_title retained_row_source
@@ -451,14 +649,10 @@ let outliner_row_main_content (context : Lui_ui.ui_context) model_source
   let editing_caret_source =
     Signal.map View_rows.retained_row_editing_caret retained_row_source
   in
-  let editing_source =
-    Signal.map View_rows.retained_row_editing_ retained_row_source
-  in
-  let not_editing_source =
-    Signal.map2
-      (fun (current : Model.logseq_model) (r : Model.outline_row) ->
-        View_base.row_not_editing_ current r)
-      model_source row_source
+  let content_mode_source =
+    Signal.map2 (fun (row : Model.outline_row) (retained : View_rows.retained_row) ->
+      row.row_display_type = Some "code", View_rows.retained_row_editing_ retained)
+      row_source retained_row_source
   in
   let has_children_source =
     Signal.map View_base.outliner_row_has_children row_source
@@ -472,7 +666,7 @@ let outliner_row_main_content (context : Lui_ui.ui_context) model_source
   let sync_failed_source =
     Signal.map View_base.outliner_row_sync_failed_ row_source
   in
-  row ~gap:7 ~cross:`start ~grow:1.0
+  row ~gap:7 ~cross:`start ~grow:1.0 ~margin_left
     [
       if_ ~test:has_status_source
         (column ~cross:`start
@@ -480,17 +674,14 @@ let outliner_row_main_content (context : Lui_ui.ui_context) model_source
       if_ ~test:(reactive (fun (row : Model.outline_row) -> row.row_priority <> None) row_source)
         (outliner_priority_control model_source row_source send);
       annotation_page_link row_source send;
-      column ~gap:2 ~grow:1.0 ~cross:`start
+      column ~gap:2 ~grow:1.0 ~cross:`stretch
         ~accessibility_identifier:("outliner.title-and-tags." ^ current_row.row_uuid)
         [
-          reactive (fun code -> if code then code_block_content model_source retained_row_source row_source send else
-            column ~gap:0 ~cross:`stretch [
-              if_ ~test:editing_source
-                (outliner_editor_view model_source block_id_source editing_title_source editing_caret_source send);
-              if_ ~test:not_editing_source
-                (outliner_rich_block_view model_source title_source markup_source youtube_target_source is_asset_source
-                  row_source asset_type_source local_path_source send)])
-            (Signal.map (fun (row : Model.outline_row) -> row.row_display_type = Some "code") row_source);
+          reactive (fun (code, editing) ->
+            if code then code_block_content ~allow_drag model_source retained_row_source row_source send
+            else if editing then outliner_editor_view model_source block_id_source editing_title_source editing_caret_source send
+            else outliner_rich_block_view ~allow_drag model_source row_source send)
+            content_mode_source;
           if_ ~test:has_tags_source
             (row ~gap:6
                [
@@ -509,35 +700,78 @@ let outliner_row_main_content (context : Lui_ui.ui_context) model_source
         ];
       if_ ~test:has_children_source
         (column ~cross:`start
-           [ outliner_collapse_button context row_source send ]);
+           [ outliner_collapse_button context model_source row_source send ]);
     ]
 
-let outliner_row_content context model_source retained_row_source
+let outliner_row_main_content ?(allow_drag = true) context model_source retained_row_source
+    row_source send : t =
+  outliner_row_main_content' ~allow_drag context model_source retained_row_source row_source send
+
+let outliner_row_content ?(allow_drag = true) context model_source retained_row_source
     row_source send : t =
   row ~gap:0 ~cross:`start ~padding_vertical:2
     [
       outliner_indent_view
         (Signal.map View_base.outliner_row_indent row_source);
       outliner_zoom_control context model_source row_source send;
-      box ~width:2 [];
-      outliner_row_main_content context model_source retained_row_source
+      outliner_row_main_content' ~allow_drag ~margin_left:2 context model_source retained_row_source
         row_source send;
     ]
 
-let native_outliner_row model_source retained_source row_source send : t =
+let outliner_payload_model_equal (a : Model.logseq_model) (b : Model.logseq_model) =
+  a == b
+  || (a.collaboration == b.collaboration
+      && a.recent_reactions == b.recent_reactions
+      && a.node_icons == b.node_icons
+      && (a.outliner_selected_block_ids == b.outliner_selected_block_ids
+          || a.outliner_selected_block_ids = b.outliner_selected_block_ids)
+      && a.destination = b.destination
+      && a.tasks_selection_mode = b.tasks_selection_mode
+      && (a.node_routes == b.node_routes || a.node_routes = b.node_routes)
+      && (a.selected_page == b.selected_page || a.selected_page = b.selected_page)
+      && (a.properties_json == b.properties_json || a.properties_json = b.properties_json)
+      && (a.task_priorities == b.task_priorities || a.task_priorities = b.task_priorities)
+      && (a.task_statuses == b.task_statuses || a.task_statuses = b.task_statuses)
+      && (a.language == b.language || a.language = b.language)
+      && (a.system_language == b.system_language || a.system_language = b.system_language))
+
+let outliner_marker_model_equal (a : Model.logseq_model) (b : Model.logseq_model) =
+  a == b
+  || (View_base.journal_root_visible_ a = View_base.journal_root_visible_ b
+      && (a.selected_page = None) = (b.selected_page = None)
+      && (a.outliner_section_markers == b.outliner_section_markers
+          || List.equal
+               (fun (x : Model.journal_section_marker) (y : Model.journal_section_marker) ->
+                 x.block_id = y.block_id && x.has_divider = y.has_divider)
+               a.outliner_section_markers b.outliner_section_markers))
+
+let outliner_active_route_equal a b =
+  a == b || (match a, b with
+    | None, None -> true
+    | Some a, Some b ->
+      a.Model.node_uuid = b.Model.node_uuid && a.node_page_uuid = b.node_page_uuid
+      && a.node_properties_json == b.node_properties_json
+    | _ -> false)
+
+let native_outliner_row ?payload_model_source ~allow_drag ~trailing_inset model_source retained_source row_source send : t =
  custom @@ fun context parent ->
   let node = Lui_ui.extension context "outliner-block-row" in
   attach context parent node;
   let summary (page : Model.sidebar_page) = `Assoc ["uuid", `String page.uuid; "title", `String page.title] in
   let status (status : Model.task_status) = `Assoc ["uuid", `String status.uuid;
     "title", `String status.title; "icon", `String (View_base.task_status_icon_name status);
+    "optionId", `String (View_base.outliner_task_status_option_identifier status);
     "foreground", `String (View_base.task_status_foreground status)] in
   let payload (current : Model.logseq_model) (retained : View_rows.retained_row) =
     let row = View_rows.retained_row_value retained in
     Yojson.Basic.to_string (`Assoc [
       "uuid", `String row.row_uuid; "title", `String row.row_title;
+      "scrollAnchorID", `String (Option.fold ~none:row.row_uuid
+        ~some:(fun scope -> scope ^ "/" ^ row.row_uuid) retained.edit_scope);
       "embedSourceUuid", (match row.row_embed_source_uuid with Some uuid -> `String uuid | None -> `Null);
       "pdfAnnotation", metadata_member "pdfAnnotation" row;
+      "discussionsAvailable", `Bool (current.collaboration <> `Null && metadata_member "discussionKind" row <> `String "thread");
+      "isComment", `Bool (metadata_member "discussionKind" row = `String "comment");
       "listNumber", (match (if row.row_is_embed then None else row.row_list_number) with Some n -> `Int n | None -> `Null);
       "nodeIcon", (let icon = View_base.outliner_node_icon current row in
         if icon = "" then `Null else Yojson.Basic.from_string icon);
@@ -545,34 +779,59 @@ let native_outliner_row model_source retained_source row_source send : t =
       "depth", `Int row.depth; "hasChildren", `Bool row.has_children;
       "collapsed", `Bool row.is_collapsed; "isAsset", `Bool row.is_asset;
       "assetType", `String (View_base.outliner_row_asset_type row);
+      "imageDimensions", metadata_member "imageDimensions" row;
       "localPath", `String (View_base.outliner_row_local_path row);
       "youtubeURL", `String (View_base.outliner_row_youtube_target row);
       "completed", `Bool (View_base.outliner_row_completed_ row);
       "selected", `Bool retained.is_selected;
+      "selectionMode", `Bool (View_base.outliner_selection_active_ current);
+      "selectionMember", `Bool (View_base.row_selected_ current row);
+      "isTask", metadata_member "isTask" row;
+      "menuLabels", block_menu_labels current;
+      "reactionChoices", block_menu_reactions current row;
       "editing", `Bool (View_rows.retained_row_editing_ retained);
+      "allowsDrag", `Bool allow_drag;
+      "trailingInset", `Int trailing_inset;
       "hasCustomContent", `Bool (View_rows.retained_row_editing_ retained || row.row_display_type = Some "code");
       "canRemoveTags", `Bool (Model.node_can_set_tags current row.row_uuid);
       "removeTagTitle", `String (View_base.tr current "Remove tag");
+      "openLabel", `String (View_base.outliner_row_zoom_label current row);
+      "editLabel", `String (View_base.outliner_row_action_label current row);
+      "collapseLabel", `String (View_base.outliner_row_collapse_label current row);
       "opensAsPage", `Bool row.opens_as_page;
       "journalBullet", `Bool false;
       "syncFailed", `Bool (View_base.outliner_row_sync_failed_ row);
       "priority", (match row.row_priority with None -> `Null | Some priority ->
         `Assoc ["uuid", `String priority.uuid; "title", `String priority.title;
           "icon", `String (View_base.task_priority_icon_name priority)]);
+      "clearPriorityTitle", `String (View_base.tr current "Clear priority");
       "priorities", `List (List.map (fun (priority : Model.task_status) ->
         `Assoc ["uuid", `String priority.uuid; "title", `String priority.title;
           "icon", `String (View_base.task_priority_icon_name priority)]) current.task_priorities);
       "status", (match row.row_status with Some value -> status value | None -> `Null);
       "statuses", `List (List.map status current.task_statuses);
       "tags", `List (List.map summary row.tags)]) in
+  let own s = Signal.own_signal context.Lui_ui.ui_scope s in
+  let payload_model_source = match payload_model_source with
+    | Some shared -> shared
+    | None -> own (Signal.cutoff outliner_payload_model_equal model_source)
+  in
   Lui_ui.extension_property_signal context node "payload"
-    (Signal.map2 (fun current retained -> StringValue (payload current retained)) model_source retained_source);
-  ignore (mount context ~parent:node (reactive (fun code -> if code then code_block_content model_source retained_source row_source send else
-    if_ ~test:(reactive View_rows.retained_row_editing_ retained_source)
-      (box ~padding:0 [outliner_editor_view model_source (Signal.map View_base.outliner_row_uuid row_source)
-        (Signal.map View_rows.retained_row_editing_title retained_source)
-        (Signal.map View_rows.retained_row_editing_caret retained_source) send]))
-    (Signal.map (fun (row : Model.outline_row) -> row.row_display_type = Some "code") row_source)));
+    (own (Signal.map2 (fun current retained -> StringValue (payload current retained))
+      payload_model_source retained_source));
+  let is_code_source =
+    own (Signal.cutoff Bool.equal (own (Signal.map (fun (row : Model.outline_row) -> row.row_display_type = Some "code") row_source)))
+  in
+  let is_editing_source =
+    own (Signal.cutoff Bool.equal (own (Signal.map View_rows.retained_row_editing_ retained_source)))
+  in
+  ignore (mount context ~parent:node (reactive (fun code -> if code then code_block_content ~allow_drag model_source retained_source row_source send else
+    if_ ~test:is_editing_source
+      (box ~padding:0 [outliner_editor_view model_source
+        (own (Signal.map View_base.outliner_row_uuid row_source))
+        (own (Signal.map View_rows.retained_row_editing_title retained_source))
+        (own (Signal.map View_rows.retained_row_editing_caret retained_source)) send]))
+    is_code_source));
   Lui_ui.on_event context node (function
     | ExtensionEvent (_, _, "remove-tag", values) ->
       (match String_map.find_opt "uuid" values with
@@ -584,25 +843,48 @@ let native_outliner_row model_source retained_source row_source send : t =
       (match String_map.find_opt "priority" values with
        | Some (StringValue priority) -> ignore (send (Model.SetOutlinerTaskPriority ((Signal.sample row_source).row_uuid, priority)))
        | _ -> ())
-    | ExtensionEvent (_, _, "set-status", values) ->
-      let index = match String_map.find_opt "count" values with Some (IntValue value) -> value | _ -> -1 in
-      (match (if index < 0 then None else List.nth_opt (Signal.sample model_source).Model.task_statuses index) with
-       | Some status -> ignore (send (Model.SetOutlinerTaskStatus ((Signal.sample row_source).row_uuid, status.uuid)))
-       | None -> ())
-    | input -> ignore (View_base.handle_outliner_block_content_event input model_source send));
+    | input -> handle_block_menu_event model_source row_source send input);
   node
 
 let selected_row ~selected_signal content =
   View_base.with_bool_prop_signal Selected selected_signal content
 
-let outliner_row_body (context : Lui_ui.ui_context) model_source
+let with_ios_trailing_padding padding content =
+  custom (fun context parent ->
+    let node = mount context ?parent content in
+    if Lui_ui.host context = SwiftUIHost then Lui_ui.padding_right context node padding;
+    node)
+
+let android_outliner_row_swipe model_source retained_source row_source send content =
+  custom (fun context parent ->
+    if Lui_ui.host context <> KotlinHost then mount context ?parent content else
+    let node = Lui_ui.extension context "outliner-row-swipe" in
+    attach context parent node;
+    Lui_ui.extension_property_signal context node "block-id" (Signal.map View_base.outliner_row_id_wire_value row_source);
+    Lui_ui.extension_property_signal context node "enabled"
+      (Signal.map (fun row -> BoolValue (not (View_rows.retained_row_editing_ row))) retained_source);
+    Lui_ui.extension_property_signal context node "marker-inset"
+      (Signal.map (fun (row : Model.outline_row) ->
+        (* The icon is centered in a 24-point slot. Numbered markers may fill it. *)
+        let padding = if row.row_list_number <> None && not row.row_is_embed then 0 else 3 in
+        IntValue (View_base.outliner_row_indent row + padding)) row_source);
+    Lui_ui.on_event context node (fun input ->
+      ignore (View_base.handle_outliner_block_content_event input model_source send));
+    ignore (mount context ~parent:node content);
+    node)
+
+let outliner_row_body' ?payload_model_source ?(allow_drag = true) ?(trailing_inset = 0) (context : Lui_ui.ui_context) model_source
     retained_row_source row_source send : t =
   let current_row = Signal.sample row_source in
   let search_open = (Signal.sample model_source : Model.logseq_model).search_open in
-  if Lui_ui.host context = SwiftUIHost then
-    selected_row ~selected:(reactive View_rows.retained_row_selected_ retained_row_source)
-      (box ~padding:0 ~accessibility_identifier:(reactive View_base.outliner_row_identifier row_source)
-        [native_outliner_row model_source retained_row_source row_source send])
+  let swipe = android_outliner_row_swipe model_source retained_row_source row_source send in
+  if Lui_ui.host context = SwiftUIHost || Lui_ui.host context = KotlinHost then
+    custom @@ fun body_ctx parent ->
+    let own s = Signal.own_signal body_ctx.Lui_ui.ui_scope s in
+    mount body_ctx ?parent
+      (selected_row ~selected_signal:(own (Signal.cutoff Bool.equal (own (Signal.map View_rows.retained_row_selected_ retained_row_source))))
+        (box ~padding:0 ~accessibility_identifier_signal:(own (Signal.cutoff String.equal (own (Signal.map View_base.outliner_row_identifier row_source))))
+          [native_outliner_row ?payload_model_source ~allow_drag ~trailing_inset model_source retained_row_source row_source send]))
   else
   if
     View_base.outliner_row_list_item_press_enabled_
@@ -614,7 +896,7 @@ let outliner_row_body (context : Lui_ui.ui_context) model_source
            (Signal.map View_base.outliner_row_identifier row_source)
          ~padding:0 ~corner_radius:10
          [
-           row ~gap:0 ~cross:`start ~padding_vertical:2
+           swipe (row ~gap:0 ~cross:`start ~padding_vertical:2
           [
             outliner_indent_view
               (Signal.map View_base.outliner_row_indent row_source);
@@ -642,8 +924,7 @@ let outliner_row_body (context : Lui_ui.ui_context) model_source
                          if native_image then true
                          else send
                            (if (current_row : Model.outline_row).is_asset then
-                              Model.OpenOutlinerAsset
-                                current_row.row_uuid
+                              Model.OpenOutlinerAsset current_row
                             else if current_row.opens_as_page then
                               if search_open then
                                 Model.RequestSearchNode
@@ -659,10 +940,10 @@ let outliner_row_body (context : Lui_ui.ui_context) model_source
                            (Model.LongPressOutlinerBlock
                               (Signal.sample row_source : Model.outline_row).row_uuid)))
                     [
-                      outliner_row_main_content context model_source
+                      outliner_row_main_content ~allow_drag context model_source
                         retained_row_source row_source send;
                     ]));
-           ];
+           ]);
          ])
   else
     selected_row ~selected:(reactive View_rows.retained_row_selected_ retained_row_source)
@@ -676,8 +957,8 @@ let outliner_row_body (context : Lui_ui.ui_context) model_source
               (Signal.map View_base.outliner_row_identifier row_source)
             ~padding:0 ~corner_radius:10
             [
-              outliner_row_content context model_source
-                retained_row_source row_source send;
+              swipe (outliner_row_content ~allow_drag context model_source
+                retained_row_source row_source send);
             ]))
 
 let outliner_text_leading context (row : Model.outline_row) =
@@ -686,6 +967,14 @@ let outliner_text_leading context (row : Model.outline_row) =
     26 + (if status then 31 else 0) + (if priority then 27 else 0)
   else (if status then 49 else if priority then 20 else 26) + (if priority then 25 else 0) in
   leading + row.depth * 22
+
+let outliner_metadata_leading context (row : Model.outline_row) =
+  match row.row_status with
+  | None -> outliner_text_leading context row
+  | Some _ ->
+    (* Center the 16-point property glyph on the status control. *)
+    let root = if Lui_ui.host context = KotlinHost then 30 else 24 in
+    root + row.depth * 22
 
 let outliner_continuation ?(is_body = false) row_source content : t = custom @@ fun context parent ->
   let node = Lui_ui.extension context "outliner-continuation" in
@@ -702,40 +991,35 @@ let outliner_continuation ?(is_body = false) row_source content : t = custom @@ 
   node
 
 let outliner_task_dates context model_source row_source send =
+  let task_completed = Signal.map (fun (row : Model.outline_row) ->
+    Option.exists (fun (status : Model.task_status) ->
+      status.ident = Some "logseq.property/status.done"
+      || status.ident = Some "logseq.property/status.canceled") row.row_status) row_source in
   View_base.with_int_prop_signal PaddingLeft
-    (Signal.map (outliner_text_leading context) row_source)
-    (box ~padding_horizontal:8 [View_property.view ~compact:true ~render_block:(fun _ _ -> box [])
+    (Signal.map (outliner_metadata_leading context) row_source)
+    (box ~padding_horizontal:8 [View_property.view ~compact:true ~task_completed ~render_block:(fun _ _ -> box [])
       model_source (Signal.map (fun (row : Model.outline_row) -> row.row_task_dates_json) row_source) send])
 
-let discussion_body model_source row_source body : t =
-  let row = Signal.sample row_source in
-  reactive (fun kind ->
-    if kind = "thread" || kind = "comment" then
-      column ~gap:4 ~padding_vertical:6 ~padding_horizontal:8 ~corner_radius:6
-        ~background:"surface-container-low" ~border_width:1 ~border_color:"border"
-        ~accessibility_identifier:("outliner.comment." ^ row.Model.row_uuid)
-        [text ~value:(View_base.tr (Signal.sample model_source) (if kind = "thread" then "Comments" else "Comment"))
-           ~style_class:"caption" ~foreground:"muted-foreground" []; body]
-    else body)
-    (Signal.map (fun row -> match metadata_member "discussionKind" row with `String value -> value | _ -> "") row_source)
+let outliner_row_body ?(allow_drag = true) ?(trailing_inset = 0) context model_source
+    retained_row_source row_source send : t =
+  outliner_row_body' ~allow_drag ~trailing_inset context model_source retained_row_source row_source send
 
-let reaction_strip row_source : t =
-  let reactions = Signal.map (fun row -> match metadata_member "reactions" row with
-    | `List values -> values | _ -> []) row_source in
-  if_ ~test:(Signal.map (fun values -> values <> []) reactions)
-    (row ~gap:6 ~padding_horizontal:32 ~padding_vertical:4
-      [keyed ~source:reactions ~key:(fun value -> Yojson.Basic.Util.member "emoji" value) ~cmp:compare
-        ~mount:(fun source ->
-          text ~value:(reactive (Signal.map (fun value ->
-            let open Yojson.Basic.Util in
-            let emoji = try value |> member "emoji" |> to_string with _ -> "" in
-            let count = try value |> member "count" |> to_int with _ -> 0 in
-            emoji ^ " " ^ string_of_int count) source))
-            ~padding_horizontal:8 ~padding_vertical:4 ~corner_radius:8
-            ~background:"muted" ~style_class:"caption" [])])
-
-let decorate_row model_source row_source send body =
-  column ~gap:0 [discussion_body model_source row_source body; reaction_strip row_source]
+let outliner_discussion context model_source row_source send =
+  custom @@ fun disc_ctx parent ->
+  let own s = Signal.own_signal disc_ctx.Lui_ui.ui_scope s in
+  let target (row : Model.outline_row) = Option.value ~default:row.row_uuid row.row_embed_source_uuid in
+  let items name row = match metadata_member name row with `List values -> values | _ -> [] in
+  let state = own (Signal.map2 (fun (model : Model.logseq_model) row ->
+    let id = target row in
+    id, items "reactions" row, items "commentThreads" row,
+    View_collaboration.ready model, List.mem id model.expanded_discussions)
+    model_source row_source) in
+  mount disc_ctx ?parent
+    (if_ ~test:(own (Signal.cutoff Bool.equal (own (Signal.map (fun (_, reactions, threads, _, _) -> reactions <> [] || threads <> []) state))))
+      (View_base.with_int_prop_signal PaddingLeft
+        (own (Signal.map (outliner_metadata_leading context) row_source))
+        (box [reactive (fun (target, reactions, threads, _, _) ->
+          View_collaboration.inline (Signal.sample model_source) send ~target ~reactions ~threads) state])))
 
 let with_embed_children model_source edit_scope row_source send render_row render_child : t =
   reactive (fun has_embed_children ->
@@ -744,7 +1028,8 @@ let with_embed_children model_source edit_scope row_source send render_row rende
         let initial = Signal.sample row_source in
         let child_scope =
           if initial.Model.row_is_embed then
-            Some (initial.row_uuid ^ "." ^ string_of_int (Option.value ~default:0 parent))
+            Some (View_rows.embedded_edit_scope ~parent_scope:edit_scope ~page:initial.page_id
+              ~row:initial.row_uuid ~mount_id:(Option.value ~default:0 parent))
           else edit_scope in
         let collapsed = Signal.state context.Lui_ui.ui_scheduler None in
         let row_source = Signal.map2 (fun (row : Model.outline_row) collapsed ->
@@ -767,14 +1052,17 @@ let with_embed_children model_source edit_scope row_source send render_row rende
         ]))
     (Signal.map (fun (row : Model.outline_row) -> row.row_embed_children <> []) row_source)
 
+let send_scoped_outliner_edit edit_scope send action =
+  match edit_scope, action with
+  | Some scope, Model.BeginOutlinerEdit uuid ->
+    send (Model.BeginEmbeddedOutlinerEdit (scope, uuid, None))
+  | Some scope, Model.BeginOutlinerEditAt (uuid, offset) ->
+    send (Model.BeginEmbeddedOutlinerEdit (scope, uuid, Some offset))
+  | _ -> send action
+
 let rec render_result_block_in_scope context model_source edit_scope row_source send =
   with_embed_children model_source edit_scope row_source send (fun row_source send ->
-    let send action = match edit_scope, action with
-      | Some scope, Model.BeginOutlinerEdit uuid ->
-        send (Model.BeginEmbeddedOutlinerEdit (scope, uuid, None))
-      | Some scope, Model.BeginOutlinerEditAt (uuid, offset) ->
-        send (Model.BeginEmbeddedOutlinerEdit (scope, uuid, Some offset))
-      | _ -> send action in
+    let send = send_scoped_outliner_edit edit_scope send in
     let retained = Signal.map2 (View_rows.make_retained_outline_row ?edit_scope) model_source row_source in
     column ~gap:0 [
       if_ ~test:(Signal.map View_base.outliner_row_structured_breadcrumb_ row_source)
@@ -782,18 +1070,33 @@ let rec render_result_block_in_scope context model_source edit_scope row_source 
       if_ ~test:(Signal.map View_base.outliner_row_fallback_breadcrumb_ row_source)
         (text ~value:(reactive (Signal.map View_base.outliner_row_breadcrumb row_source))
           ~style_class:"caption" ~foreground:"muted-foreground" []);
-      (let body = decorate_row model_source row_source send (outliner_row_body context model_source retained row_source send) in
-       if Lui_ui.host context = KotlinHost then outliner_continuation ~is_body:true row_source body else body);
-      outliner_continuation row_source (outliner_task_dates context model_source row_source send)])
+      outliner_row_body context model_source retained row_source send;
+      outliner_continuation row_source (column ~gap:0 [
+        outliner_task_dates context model_source row_source send;
+        outliner_discussion context model_source row_source send])])
     (render_result_block_in_scope context model_source)
 
-let render_result_block context model_source =
-  render_result_block_in_scope context model_source None
+let render_result_block context model_source row_source send =
+  custom (fun mount_context parent ->
+    let uuid = (Signal.sample row_source : Model.outline_row).row_uuid in
+    let scope = Some ("result." ^ string_of_int (Option.value ~default:0 parent) ^ "." ^ uuid) in
+    mount mount_context ?parent (render_result_block_in_scope context model_source scope row_source send))
 
 let node_properties ?(root = false) context model_source send =
-  View_property.view ~render_block:(render_result_block context model_source) model_source
+  View_property.view ~render_block:(render_result_block_in_scope context model_source None) model_source
     (Signal.map (fun (model : Model.logseq_model) -> if root then model.properties_json else match View_base.active_node_projection model with
       | Some route -> route.node_properties_json | None -> model.properties_json) model_source) send
+
+let page_title_spacer ?(has_properties = false) () =
+  box ~height:(if has_properties then 24 else 20)
+    ~accessibility_identifier:"spacer.page-title" []
+
+let outliner_entry_inset = 8
+let android_bullet_center_inset = 12
+
+let page_title_inset context =
+  if Lui_ui.host context = KotlinHost then outliner_entry_inset + android_bullet_center_inset
+  else 16
 
 let with_result_page ?(root = false) context model_source send fallback : t =
   reactive (fun full_page -> if not full_page then fallback else
@@ -803,13 +1106,13 @@ let with_result_page ?(root = false) context model_source send fallback : t =
         (node_breadcrumbs model_source send);
       if_ ~test:(reactive (if root then View_base.selected_page_content_title_visible_ else View_base.node_title_visible_) model_source)
         (column ~gap:0 [
-          box ~padding_horizontal:16 [row ~gap:8 ~cross:`center [
+          box ~padding_horizontal:(page_title_inset context) [row ~gap:8 ~cross:`center [
             View_base.node_icon_view ~size:28 (Signal.map (fun current ->
               View_base.node_icon current (View_base.active_node_uuid current)) model_source);
-            heading ~level:`h3 ~style_class:"scroll-section-title"
+            heading ~level:`h3 ~style_class:"scroll-section-title" ~foreground:"foreground"
               ~value:(reactive View_base.active_node_title model_source)
               ~accessibility_identifier:(if root then "title.selected-page" else "title.node") []]];
-          box ~height:12 []]);
+          page_title_spacer ()]);
       node_properties ~root context model_source send;
       box ~grow:1.0 ~padding_horizontal:16 ~padding_vertical:8 [
         View_query.collection ~fill_height:true ~render_block:(render_result_block context model_source)
@@ -819,42 +1122,79 @@ let with_result_page ?(root = false) context model_source send fallback : t =
       (View_base.current_content_is_tag_ current || View_base.current_content_is_property_ current)
       && View_base.page_content_ready_ current && View_base.active_node_result_views current <> "") model_source)
 
-let outliner_row context model_source retained_row_source row_source send : t =
-  with_embed_children model_source None row_source send (fun row_source send ->
-  let retained_row_source = Signal.map2 (fun (retained : View_rows.retained_row) value ->
-    {retained with value}) retained_row_source row_source in
-  let body = outliner_row_body context model_source retained_row_source row_source send in
-  let body = decorate_row model_source row_source send body in
-  let body = if Lui_ui.host context = KotlinHost then outliner_continuation ~is_body:true row_source body else body in
-  let render_block = render_result_block context model_source in
+let outliner_row_metadata_continuation context model_source ?active_route_source ~trailing_inset row_source send =
   let bullet_inset = if Lui_ui.host context = KotlinHost then 12 else 20 in
-  reactive (fun (has_query, has_properties, has_dates) ->
-    if not has_query && not has_properties && not has_dates then body else
-    let dates = if has_properties || not has_dates then [] else [outliner_task_dates context model_source row_source send] in
-    let properties = if not has_properties then [] else [
-      View_base.with_int_prop_signal PaddingLeft
-        (Signal.map (fun row -> max 0 (outliner_text_leading context row - 16)) row_source)
-        (box [node_properties context model_source send])] in
-    let query = if not has_query then [] else [
-      View_base.with_int_prop_signal PaddingLeft
-        (Signal.map (fun (row : Model.outline_row) -> bullet_inset + row.depth * 22) row_source)
-        (box ~padding_horizontal:8
-          ~accessibility_identifier_signal:(Signal.map (fun (row : Model.outline_row) -> "query.inset." ^ row.row_uuid) row_source)
-          [View_query.view ~render_block model_source row_source send])] in
-    column ~gap:0 [body; outliner_continuation row_source (column ~gap:0 (dates @ properties @ query))])
-    (Signal.map2 (fun (model : Model.logseq_model) (row : Model.outline_row) ->
-      row.query_json <> "", (match View_base.active_node_projection model with
-      | Some route -> route.node_uuid = row.row_uuid && route.node_uuid <> route.node_page_uuid
+  custom @@ fun mount_context parent ->
+  let own s = Signal.own_signal mount_context.Lui_ui.ui_scope s in
+  let render_block = render_result_block context model_source in
+  let active_route_source = match active_route_source with
+    | Some shared -> shared
+    | None ->
+      own (Signal.cutoff outliner_active_route_equal
+        (own (Signal.map View_base.active_node_projection model_source))) in
+  let layout = own (Signal.cutoff (=)
+    (own (Signal.map2 (fun active_route (row : Model.outline_row) ->
+      let has_properties = match active_route with
+      | Some route -> route.Model.node_uuid = row.row_uuid && route.node_uuid <> route.node_page_uuid
         && View_property.has_properties route.node_properties_json
-      | None -> false), View_property.has_properties row.row_task_dates_json) model_source row_source))
+      | None -> false in
+      row.query_json <> "", has_properties, View_property.has_properties row.row_task_dates_json)
+      active_route_source row_source))) in
+  let has_discussion = own (Signal.cutoff Bool.equal
+    (own (Signal.map (fun row ->
+      match row_metadata row with
+      | `Assoc fields ->
+        List.exists (function ("reactions" | "commentThreads"), `List (_ :: _) -> true | _ -> false) fields
+      | _ -> false) row_source))) in
+  let has_metadata = own (Signal.cutoff Bool.equal
+    (own (Signal.map2 (fun (query, properties, dates) discussion ->
+      query || properties || dates || discussion) layout has_discussion))) in
+  mount mount_context ?parent
+    (if_ ~test:has_metadata (outliner_continuation row_source
+      (reactive (fun (has_query, has_properties, has_dates) ->
+        let discussion = outliner_discussion context model_source row_source send in
+        let dates = if has_properties || not has_dates then [] else
+          [outliner_task_dates context model_source row_source send] in
+        let properties = if not has_properties then [] else [
+          View_base.with_int_prop_signal PaddingLeft
+            (Signal.map (fun row -> max 0 (outliner_text_leading context row - 16)) row_source)
+            (box [node_properties context model_source send])] in
+        let query = if not has_query then [] else [
+          View_base.with_int_prop_signal PaddingLeft
+            (Signal.map (fun (row : Model.outline_row) -> bullet_inset + row.depth * 22) row_source)
+            (box ~padding_horizontal:8
+              ~accessibility_identifier_signal:(Signal.map (fun (row : Model.outline_row) -> "query.inset." ^ row.row_uuid) row_source)
+              [View_query.view ~render_block model_source row_source send])] in
+        with_ios_trailing_padding trailing_inset
+          (column ~gap:0 (dates @ properties @ (discussion :: query)))) layout)))
+
+let outliner_row' ?payload_model_source ?active_route_source ?(trailing_inset = 0) context model_source retained_row_source row_source send : t =
+  with_embed_children model_source None row_source send (fun row_source send ->
+  custom @@ fun mount_context parent ->
+  let own s = Signal.own_signal mount_context.Lui_ui.ui_scope s in
+  let retained_row_source = own (Signal.map2 (fun (retained : View_rows.retained_row) value ->
+    {retained with value}) retained_row_source row_source) in
+  let body = outliner_row_body' ?payload_model_source ~trailing_inset context model_source retained_row_source row_source send in
+  (* The body keeps its editor and layout when metadata appears or disappears. *)
+  mount mount_context ?parent (column ~gap:0 [
+    body;
+    outliner_row_metadata_continuation context model_source ?active_route_source ~trailing_inset row_source send;
+  ]))
     (render_result_block_in_scope context model_source)
 
-let journal_heading model_source row_source send children : t =
+let outliner_row ?(trailing_inset = 0) context model_source retained_row_source row_source send : t =
+  outliner_row' ~trailing_inset context model_source retained_row_source row_source send
+
+let page_heading_text ?accessibility_identifier ?(tracks_scroll_title = true) title =
+  let style_class = if tracks_scroll_title then Some "scroll-section-title" else None in
+  heading ~level:`h3 ?style_class ~foreground:"foreground" ~value:(reactive Fun.id title)
+    ?accessibility_identifier []
+
+let journal_heading model_source row_source title send children : t =
  custom @@ fun context parent ->
   let node =
     mount context ?parent (View_base.with_label_signal
-       (Signal.map2 View_base.outliner_journal_accessibility_label
-          model_source row_source)
+       (Signal.map2 View_base.journal_heading_label model_source title)
        (box ~padding:0
           ~accessibility_identifier_signal:
             (Signal.map2 View_base.outliner_journal_button_identifier
@@ -868,70 +1208,96 @@ let journal_heading model_source row_source send children : t =
          (Signal.sample model_source) (Signal.sample row_source)))));
   node
 
-let outliner_entry context model_source retained_row_source row_source
+let outliner_entry' ?payload_model_source ?marker_model_source ?active_route_source context model_source retained_row_source row_source
     send : t =
-  column ~padding_horizontal:8
-    ~accessibility_identifier_signal:(Signal.map (fun (row : Model.outline_row) -> "outliner.entry." ^ row.row_uuid) row_source)
-    [
-      if_
-        ~test:
-          (Signal.map2
-             (fun (current : Model.logseq_model) (r : Model.outline_row) ->
-               View_base.outliner_journal_divider_visible_ current r)
-             model_source row_source)
-        (column ~gap:0
-           [ box ~height:26 [];
-             separator ~accessibility_identifier:"journal.divider" [] ]);
-      if_
-        ~test:
-          (Signal.map2
-             (fun (current : Model.logseq_model) (r : Model.outline_row) ->
-               View_base.outliner_journal_heading_visible_ current r)
-             model_source row_source)
-        (journal_heading model_source row_source send
-           [
-             (* Align the Android title edge with the center of its 24dp bullet slot. *)
-             box
-               ~padding_horizontal:
-                 (if Lui_ui.host context = KotlinHost then 12 else 8)
-               [
-                 View_base.with_int_prop_signal HeightValue
-                   (Signal.map2
-                      (fun (current : Model.logseq_model) (r : Model.outline_row) ->
-                        if View_base.outliner_journal_divider_visible_ current r
-                        then 26 else 0)
-                      model_source row_source)
-                   (box []);
-                 row ~gap:8 ~cross:`center [
-                 View_base.node_icon_view ~size:28 (Signal.map2 (fun current row ->
-                   View_base.node_icon current (View_base.outliner_journal_page_id current row)) model_source row_source);
-                 heading ~level:`h3 ~style_class:"scroll-section-title"
-                   ~value:
-                     (reactive (Signal.map2
-                        (fun (current : Model.logseq_model)
-                             (r : Model.outline_row) ->
-                          View_base.outliner_journal_title current r)
-                        model_source row_source))
-                   []];
-                 box ~height:12 [];
-               ];
-           ]);
-      outliner_row context model_source retained_row_source row_source
-        send;
-    ]
+ custom @@ fun entry_ctx parent ->
+  let own s = Signal.own_signal entry_ctx.Lui_ui.ui_scope s in
+  let inset = outliner_entry_inset in
+  let marker_source = match marker_model_source with
+    | Some shared -> shared
+    | None -> own (Signal.cutoff outliner_marker_model_equal model_source) in
+  let divider_visible =
+    own (Signal.cutoff Bool.equal (own (Signal.map2
+      (fun (current : Model.logseq_model) (r : Model.outline_row) ->
+        View_base.outliner_journal_divider_visible_ current r)
+      marker_source row_source))) in
+  let heading_visible =
+    own (Signal.cutoff Bool.equal (own (Signal.map2
+      (fun (current : Model.logseq_model) (r : Model.outline_row) ->
+        View_base.outliner_journal_heading_visible_ current r)
+      marker_source row_source))) in
+  (* On iOS the disclosure button includes the trailing gutter. *)
+        let row_children =
+          let initial_row : Model.outline_row = Signal.sample row_source in
+          if Lui_ui.host context = KotlinHost
+             && not initial_row.row_is_embed
+             && initial_row.row_embed_children = [] then
+            let has_embed_children =
+              own (Signal.cutoff Bool.equal
+                (own (Signal.map (fun (row : Model.outline_row) -> row.row_embed_children <> []) row_source))) in
+            [
+              outliner_row_body' ?payload_model_source ~trailing_inset:inset context model_source retained_row_source row_source send;
+              outliner_row_metadata_continuation context model_source ?active_route_source ~trailing_inset:inset row_source send;
+              if_ ~test:has_embed_children
+                (keyed
+                  ~source:(own (Signal.map (fun (row : Model.outline_row) ->
+                    if row.is_collapsed then [] else List.map (fun (child : Model.outline_row) ->
+                      {child with depth = row.depth + 1}) row.row_embed_children) row_source))
+                  ~key:View_base.outliner_row_uuid ~cmp:String.compare
+                  ~mount:(fun source -> render_result_block_in_scope context model_source None source send));
+            ]
+          else
+            [outliner_row' ?payload_model_source ?active_route_source ~trailing_inset:inset context model_source retained_row_source row_source send]
+        in
+        mount entry_ctx ?parent
+          (with_ios_trailing_padding 0 (column ~padding_horizontal:inset
+            ~accessibility_identifier_signal:(own (Signal.cutoff String.equal
+              (own (Signal.map (fun (row : Model.outline_row) -> "outliner.entry." ^ row.row_uuid) row_source))))
+            ([
+              if_
+                ~test:divider_visible
+                (with_ios_trailing_padding inset (column ~gap:0
+                   [ box ~height:26 [];
+                     separator ~accessibility_identifier:"journal.divider" [] ]));
+              if_
+                ~test:heading_visible
+                (custom @@ fun heading_ctx parent ->
+                  let hown s = Signal.own_signal heading_ctx.Lui_ui.ui_scope s in
+                  let title = hown (Signal.cutoff String.equal
+                    (hown (Signal.map2 View_base.outliner_journal_title model_source row_source))) in
+                  mount heading_ctx ?parent
+                    (with_ios_trailing_padding inset (journal_heading model_source row_source title send
+                       [
+                         (* Align the Android title edge with the center of its 24dp bullet slot. *)
+                         box
+                           ~padding_horizontal:
+                             (if Lui_ui.host context = KotlinHost then android_bullet_center_inset else 8)
+                           [
+                             View_base.with_int_prop_signal HeightValue
+                               (hown (Signal.map (fun visible -> if visible then 26 else 0) divider_visible))
+                               (box []);
+                             row ~gap:8 ~cross:`center [
+                             View_base.node_icon_view ~size:28 (hown (Signal.cutoff String.equal
+                               (hown (Signal.map2 (fun current row ->
+                                 View_base.node_icon current (View_base.outliner_journal_page_id current row))
+                                 model_source row_source))));
+                             page_heading_text ~tracks_scroll_title:false title];
+                             page_title_spacer ();
+                           ];
+                       ])));
+            ] @ row_children)))
+
+let outliner_entry context model_source retained_row_source row_source send : t =
+  outliner_entry' context model_source retained_row_source row_source send
 
 
 let toolbar_button model_source icon label identifier action send : t =
   icon_button ~icon ~variant:`ghost ~size:`icon ~width:48 ~height:48
-    ~label ~accessibility_identifier:identifier
+    ~label:(View_base.tr (Signal.sample model_source) label)
+    ~accessibility_identifier:identifier
     ~on_press:(fun _ ->
       ignore (send (Model.PerformOutlinerToolbarAction action)))
     []
-
-let selection_toolbar_button model_source icon label identifier action send =
-  Lui_elements.toolbar_icon_button ~icon ~variant:`ghost ~size:`icon ~width:48 ~height:48
-    ~label ~accessibility_identifier:identifier
-    ~on_press:(fun () -> ignore (send (Model.PerformOutlinerToolbarAction action))) []
 
 type selection_tag_snapshot = {
   selection_tag_id : string;
@@ -943,7 +1309,24 @@ type selection_tag_snapshot = {
     * Model.navigation_route list * string list;
 }
 
-let outliner_selection_toolbar (context : Lui_ui.ui_context) model_source send : t =
+let outliner_selection_toolbar ?(retain_task_actions = false) model_source send : t =
+  custom @@ fun context parent ->
+  let task_selection =
+    if retain_task_actions then begin
+      (* Keep the outgoing capsule's actions at their current positions while it fades. *)
+      let selected = Signal.state context.ui_scheduler
+        (Model.outliner_task_selection_ (Signal.sample model_source)) in
+      ignore (Signal.own context.ui_scope (Signal.observe model_source (fun current ->
+        if View_base.bottom_chrome_selection_ current then
+          Signal.set selected (Model.outliner_task_selection_ current))));
+      Signal.value selected
+    end else Signal.map Model.outliner_task_selection_ model_source in
+  let date_buttons button =
+    List.map (fun (field, label, icon) ->
+      let id = "button.outliner.selection." ^ field in
+      let on_press () = ignore (send (Model.OpenSelectedTaskDate field)) in
+      if_toolbar ~test:task_selection
+        (button (`app icon) label id on_press)) task_date_fields in
   let location (current : Model.logseq_model) =
     current.destination,
     Option.map (fun (page : Model.sidebar_page) -> page.uuid) current.selected_page,
@@ -1018,87 +1401,148 @@ let outliner_selection_toolbar (context : Lui_ui.ui_context) model_source send :
           model_source property (fun () -> Signal.set picker None)
       | _ -> box [] in
   let selection_toolbar =
-    if Lui_ui.host context = KotlinHost then
-      box
-        ~accessibility_identifier:"surface.outliner.selection-toolbar"
-        [
-          toolbar ~orientation:`horizontal ~label:(View_base.tr (Signal.sample model_source) "Outliner selection")
-            ~accessibility_identifier:"toolbar.outliner.selection"
-            ~style_class:"scroll-leading" ~toolbar_gap:4
-            [
-              selection_toolbar_button model_source (`app "toolbar-copy") "Copy"
-                "button.outliner.selection.copy" "copy" send;
-              Lui_elements.toolbar_icon_button ~icon:(`app "toolbar-tag") ~variant:`ghost ~size:`icon ~width:48 ~height:48
-                ~label:tag_label ~accessibility_identifier:"button.outliner.selection.tag"
-                ~on_press:(fun _ -> open_picker ()) [];
-              selection_toolbar_button model_source (`app "toolbar-outdent") "Outdent"
-                "button.outliner.selection.outdent" "outdent" send;
-              selection_toolbar_button model_source (`app "toolbar-indent") "Indent"
-                "button.outliner.selection.indent" "indent" send;
-              selection_toolbar_button model_source (`app "toolbar-delete") "Delete"
-                "button.outliner.selection.delete" "delete" send;
-              selection_toolbar_button model_source (`app "toolbar-copy-reference") "Copy reference"
-                "button.outliner.selection.copyReference" "copyReference"
-                send;
-              selection_toolbar_button model_source (`app "toolbar-copy-url") "Copy URL"
-                "button.outliner.selection.copyURL" "copyURL" send;
-              selection_toolbar_button model_source (`app "toolbar-unselect") "Unselect"
-                "button.outliner.selection.unselect" "unselect" send;
-            ];
-        ]
-    else
-      let button_width (current : Model.logseq_model) =
-            if current.viewport_width >= Model.wide_content_breakpoint then 58
-            else if current.viewport_width >= 390 then 50 else 46 in
-      reactive ~equal:(fun before after -> button_width before = button_width after) (fun current ->
-      let apple_button ?on_press icon label identifier action : toolbar_el =
-          Lui_elements.toolbar_button ~width:(button_width current) ~icon ~variant:`ghost ~height:46
-          ~icon_placement:`top ~label
+    let android = Lui_ui.host context = KotlinHost in
+    let hit_size = if android then 48 else 44 in
+      reactive ~equal:(fun before after ->
+        before.Model.task_statuses = after.Model.task_statuses && before.language = after.language) (fun current ->
+      let quick_button ?on_press icon label identifier action : toolbar_el =
+          let label = View_base.tr current label in
+          Lui_elements.toolbar_icon_button ~width:hit_size ~icon ~variant:`ghost ~height:hit_size ~size:`icon
+          ~foreground:"foreground" ~label
           ~accessibility_identifier:identifier
           ~on_press:(Option.value on_press ~default:(fun () ->
             ignore (send (Model.PerformOutlinerToolbarAction action))))
-          ~text:label []
+          []
       in
-      let apple_tag_button =
-        apple_button ~on_press:open_picker (`app "toolbar-tag") tag_label
+      let tag_button =
+        quick_button ~on_press:open_picker (`app "toolbar-tag") tag_label
           "button.outliner.selection.tag" ""
       in
-      toolbar ~orientation:`horizontal ~label:(View_base.tr (Signal.sample model_source) "Outliner selection")
-           ~accessibility_identifier:"toolbar.outliner.selection"
-           ~style_class:"scroll-leading"
-           ~toolbar_gap:2 ~placement:`bottom
-        [
-          apple_button (`app "toolbar-copy") "Copy"
-            "button.outliner.selection.copy" "copy";
-          apple_tag_button;
-          apple_button (`app "toolbar-outdent") "Outdent"
-            "button.outliner.selection.outdent" "outdent";
-          apple_button (`app "toolbar-indent") "Indent"
-            "button.outliner.selection.indent" "indent";
-          apple_button (`app "toolbar-delete") "Delete"
-            "button.outliner.selection.delete" "delete";
-          apple_button (`app "toolbar-copy-reference") "Copy reference"
-            "button.outliner.selection.copyReference" "copyReference";
-          apple_button (`app "toolbar-copy-url") "Copy URL"
-            "button.outliner.selection.copyURL" "copyURL";
-          Lui_elements.toolbar_button ~icon:(`app "toolbar-unselect") ~variant:`ghost ~width:52
-            ~height:46 ~icon_placement:`top ~label:(View_base.tr (Signal.sample model_source) "Unselect")
-            ~accessibility_identifier:"button.outliner.selection.unselect"
-            ~on_press:(fun _ ->
-              ignore
-                (send (Model.PerformOutlinerToolbarAction "unselect")))
-            ~text:(View_base.tr (Signal.sample model_source) "Unselect") [];
-        ]) model_source
+      let status_menu = toolbar_menu ~icon:(`app "toolbar-task") ~label:(View_base.tr current "Status")
+        ~accessibility_identifier:"button.outliner.selection.status"
+        (List.map (fun (status : Model.task_status) ->
+           dropdown_menu_item ~text:status.title ~icon:(View_base.icon_of_wire_name (View_base.task_status_icon_name status))
+             ~foreground:(View_base.task_status_foreground status)
+             ~accessibility_identifier:("button.outliner.selection.status." ^ status.uuid)
+             ~on_press:(fun () -> ignore (send (Model.SetSelectedOutlinerTaskStatus status.uuid))) [])
+           current.task_statuses) in
+      let perform_action action = ignore (send (Model.PerformOutlinerToolbarAction action)) in
+      let more_label = View_base.tr current "More actions" in
+      let more_actions =
+        List.map (fun (icon, label, action, destructive) ->
+          icon, View_base.tr current label, action, destructive) [
+          "toolbar-copy", "Copy", "copy", false;
+          "toolbar-cut", "Cut", "cut", false;
+          "toolbar-copy-reference", "Copy reference", "copyReference", false;
+          "toolbar-copy-url", "Copy URL", "copyURL", false;
+          "toolbar-delete", "Delete", "delete", true;
+        ] in
+      let can_comment = Signal.map (fun (current : Model.logseq_model) ->
+        View_collaboration.ready current && current.outliner_selected_block_ids <> []) model_source in
+      let can_react = Signal.map (fun (current : Model.logseq_model) ->
+        View_collaboration.ready current && List.length current.outliner_selected_block_ids = 1) model_source in
+      let selected () =
+        let current : Model.logseq_model = Signal.sample model_source in
+        let blocks = current.outliner_selected_block_ids in
+        let pending = Hashtbl.create (List.length blocks) in
+        List.iter (fun uuid -> Hashtbl.add pending uuid ()) blocks;
+        let ordered = List.filter_map (fun (row : Model.outline_row) ->
+          if not (Hashtbl.mem pending row.row_uuid) then None else (
+            Hashtbl.remove pending row.row_uuid;
+            Some (Option.value ~default:row.row_uuid row.row_embed_source_uuid)))
+          current.outliner_rows in
+        List.filter (Hashtbl.mem pending) blocks @ ordered in
+      let add_comment () = ignore (send (Model.ComposeDiscussion (selected (), None))) in
+      let open_reaction () =
+        let current : Model.logseq_model = Signal.sample model_source in
+        match selected (), current.outliner_selected_block_ids with
+        | [target], [row_id] ->
+          let owned =
+            List.find_opt (fun (row : Model.outline_row) -> row.row_uuid = row_id) current.outliner_rows
+            |> Option.fold ~none:[] ~some:(fun row -> View_collaboration.selected_reactions (row_reactions row)) in
+          ignore (send (Model.OpenReactionPicker (target, owned)))
+        | _ -> () in
+      let discussion_actions = [
+        if_toolbar ~test:can_comment (quick_button ~on_press:add_comment (`app "discussion-comment")
+          "Add comment" "button.outliner.selection.comment" "");
+        if_toolbar ~test:can_react
+          (quick_button ~on_press:open_reaction (`app "reaction-add")
+            "Add reaction" "button.outliner.selection.reaction" "");
+      ] in
+      (* The native iOS toolbar supplies the first action's status menu. *)
+      let leading_actions = if android then discussion_actions @ [status_menu]
+        else status_menu :: discussion_actions in
+      let actions = leading_actions @ [
+        quick_button (`app "toolbar-outdent") "Outdent" "button.outliner.selection.outdent" "outdent";
+        quick_button (`app "toolbar-indent") "Indent" "button.outliner.selection.indent" "indent";
+        quick_button (`app "toolbar-move-up") "Move up" "button.outliner.selection.moveUp" "moveUp";
+        quick_button (`app "toolbar-move-down") "Move down" "button.outliner.selection.moveDown" "moveDown";
+      ] @ date_buttons (fun icon label id on_press ->
+        quick_button ~on_press icon label id "") @ [
+        quick_button (`app "toolbar-copy") "Copy" "button.outliner.selection.copy" "copy";
+        tag_button;
+      ] in
+      let label = View_base.tr current "Outliner selection" in
+      if android then
+        let more = toolbar_menu ~icon:(`app "more-horiz") ~label:more_label
+          ~accessibility_identifier:"button.outliner.selection.more"
+          (List.map (fun (icon, title, action, destructive) ->
+            let variant = if destructive then `destructive else `ghost in
+            dropdown_menu_item ~icon:(`app icon) ~variant ~text:title
+              ~accessibility_identifier:("button.outliner.selection.menu." ^ action)
+              ~on_press:(fun () -> perform_action action) []) more_actions) in
+        row ~grow:1.0 ~cross:`center ~gap:8
+          ~accessibility_identifier:"surface.outliner.selection-toolbar" [
+            box ~grow:1.0 [
+              toolbar ~orientation:`horizontal ~label
+                ~accessibility_identifier:"toolbar.outliner.selection" ~toolbar_gap:2 actions;
+            ];
+            toolbar ~orientation:`horizontal ~label:more_label [more];
+          ]
+      else
+        custom (fun context parent ->
+          let node = Lui_ui.extension context "native-outliner-selection-toolbar" in
+          attach context parent node;
+          Lui_ui.extension_property context node "more-label" (StringValue more_label);
+          Lui_ui.extension_property context node "more-actions" (StringValue (Yojson.Basic.to_string (`List
+            (List.map (fun (icon, title, action, destructive) -> `Assoc [
+              "action", `String action; "title", `String title;
+              "icon", `String icon; "destructive", `Bool destructive;
+            ]) more_actions))));
+          Lui_ui.extension_property context node "status-label" (StringValue (View_base.tr current "Status"));
+          Lui_ui.extension_property context node "statuses" (StringValue (Yojson.Basic.to_string (`List
+            (List.map (fun (status : Model.task_status) -> `Assoc [
+              "uuid", `String status.uuid; "title", `String status.title;
+              "icon", `String (View_base.task_status_icon_name status);
+              "foreground", `String (View_base.task_status_foreground status);
+            ]) current.task_statuses))));
+          Lui_ui.on_event context node (function
+            | ExtensionEvent (_, _, "select-status", values) ->
+              (match String_map.find_opt "value" values with
+               | Some (StringValue uuid) -> ignore (send (Model.SetSelectedOutlinerTaskStatus uuid))
+               | _ -> ())
+            | ExtensionEvent (_, _, "perform-action", values) ->
+              (match String_map.find_opt "value" values with
+               | Some (StringValue action) when List.exists (fun (_, _, key, _) -> key = action) more_actions ->
+                 perform_action action
+               | _ -> ())
+            | _ -> ());
+          ignore (mount context ~parent:node
+            (toolbar ~orientation:`horizontal ~label ~accessibility_identifier:"toolbar.outliner.selection"
+              ~toolbar_gap:2 ~placement:`bottom actions));
+          node))
+      model_source
   in
-  stack [
+  mount context ?parent (stack [
     selection_toolbar;
     reactive render_tag_picker (Signal.value picker);
-  ]
+  ])
 
 let outliner_autocomplete_row (context : Lui_ui.ui_context)
+    ?(choose_action = fun value -> Model.ChooseOutlinerAutocomplete value)
     ~node_labels candidate_source send : t =
   let candidate = Signal.sample candidate_source in
-  let choose () = ignore (send (Model.ChooseOutlinerAutocomplete
+  let choose () = ignore (send (choose_action
     (Signal.sample candidate_source : Model.outliner_autocomplete_candidate).candidate_value)) in
   let reference_label = custom @@ fun context parent ->
     let node = Lui_ui.extension context "outliner-block-content" in
@@ -1149,19 +1593,20 @@ let outliner_autocomplete_bar (context : Lui_ui.ui_context) model_source send : 
     | PropertyAutocomplete -> "property" | PickerAutocomplete kind -> kind in
   let title = function "command" -> "Commands" | "node" -> "Pages" | "tag" -> "Tags"
     | "embed" -> "Embed a node" | "template" -> "Templates" | "link" -> "Link"
-    | "image" -> "Image link" | "date" -> "Date picker" | "deadline" -> "Deadline"
-    | "scheduled" -> "Scheduled" | "youtube" -> "YouTube timestamp" | _ -> "Properties" in
+    | "image" -> "Image link" | "date" -> "Date picker"
+    | "youtube" -> "YouTube timestamp" | _ -> "Properties" in
   let emit event value = ignore (send (Model.EditorCompletion (event, value))) in
   let dismiss () = emit "dismissAutocomplete" "" in
   let source = Signal.map (fun (current : Model.logseq_model) ->
-    match current.outliner_autocomplete with Some request -> [kind request.autocomplete_kind] | None -> []) model_source in
+    match current.outliner_autocomplete with
+    | None | Some {autocomplete_kind = PickerAutocomplete ("scheduled" | "deadline"); _} -> []
+    | Some request -> [kind request.autocomplete_kind]) model_source in
   keyed ~source ~key:Fun.id ~cmp:String.compare ~mount:(fun source ->
     let kind = Signal.sample source in
-    let form = List.mem kind ["link"; "image"; "date"; "deadline"; "scheduled"; "youtube"] in
+    let form = List.mem kind ["link"; "image"; "date"; "youtube"] in
     if form then (custom @@ fun context parent ->
-      let temporal = List.mem kind ["date"; "deadline"; "scheduled"] in
-      let date_kind = if kind = "date" then "date" else "datetime" in
-      let value = Signal.state context.Lui_ui.ui_scheduler (if temporal then View_query.temporal_default date_kind else "") in
+      let temporal = kind = "date" in
+      let value = Signal.state context.Lui_ui.ui_scheduler (if temporal then View_query.temporal_default "date" else "") in
       let label = Signal.state context.ui_scheduler "" in
       let input state = fun value -> Signal.set state value  in
       let confirm _ =
@@ -1181,7 +1626,7 @@ let outliner_autocomplete_bar (context : Lui_ui.ui_context) model_source send : 
         ~accessibility_identifier:"sheet.outliner.autocomplete" ~on_dismiss:(fun _ -> dismiss ()) [
         list ~grow:1.0 ~style:`inset_grouped [list_section (
           if temporal then [list_section_item ~padding_horizontal:0 ~padding_vertical:0 [
-            View_query.temporal_picker ~on_submit:confirm model_source date_kind "editor-command" (Signal.value value) (Signal.set value)]]
+            View_query.temporal_picker ~on_submit:confirm model_source "date" "editor-command" (Signal.value value) (Signal.set value)]]
           else [list_section_item [text_field ~text_signal:(Signal.value value) ~autofocus:true
             ~placeholder:(if kind = "youtube" then "1:32" else "https://example.com")
             ~label:(if kind = "youtube" then "Timestamp" else "URL")
@@ -1199,11 +1644,11 @@ let outliner_autocomplete_bar (context : Lui_ui.ui_context) model_source send : 
           button ~text:(View_base.tr (Signal.sample model_source) "Close") ~variant:`ghost ~height:36 ~label:(View_base.tr (Signal.sample model_source) "Close suggestions")
             ~accessibility_identifier:"button.outliner.autocomplete.dismiss" ~on_press:(fun _ -> dismiss ()) []];
         (if kind = "embed" || kind = "template" then
-          search_field ~placeholder:(View_base.tr (Signal.sample model_source) "Search") ~label:(title kind) ~autofocus:true
+          View_base.filter_search_field ~model_source ~placeholder:(View_base.tr (Signal.sample model_source) "Search") ~label:(title kind) ~autofocus:true
             ~text_signal:(Signal.map (fun (current : Model.logseq_model) ->
               Option.fold ~none:"" ~some:(fun request -> request.Model.autocomplete_query) current.outliner_autocomplete) model_source)
             ~accessibility_identifier:"field.outliner.autocomplete.search"
-            ~on_input:(fun value -> emit "searchAutocomplete" value ) []
+            ~on_input:(fun value -> emit "searchAutocomplete" value ) ()
          else box []);
         scroll ~height:(if kind = "embed" || kind = "template" then 128 else 164) ~max_height:164 ~style_class:"outliner-autocomplete" [
           column ~gap:2 ~cross:`stretch [
@@ -1216,8 +1661,55 @@ let outliner_autocomplete_bar (context : Lui_ui.ui_context) model_source send : 
           ]];
       ])
 
+let composer_reference_bar (context : Lui_ui.ui_context) model_source send : t =
+  let tr = View_base.tr (Signal.sample model_source) in
+  column ~gap:2 ~padding:8 ~height:220 ~max_height:220 ~cross:`stretch ~main:`start
+    ~accessibility_identifier:"toolbar.composer.references" [
+    row ~grow:0.0 ~main:`space_between ~cross:`center [
+      text ~value:(tr "Pages") ~font_size:"13" ~foreground:"muted-foreground" ~padding_horizontal:8 [];
+      button ~text:(tr "Close") ~variant:`ghost ~height:36 ~label:(tr "Close suggestions")
+        ~accessibility_identifier:"button.composer.references.dismiss"
+        ~on_press:(fun _ -> ignore (send Model.DismissComposerReference)) []];
+    scroll ~height:164 ~max_height:164 ~style_class:"outliner-autocomplete" [
+      column ~gap:2 ~cross:`stretch [
+        keyed ~source:(reactive (fun (current : Model.logseq_model) -> current.composer_reference_candidates) model_source)
+          ~key:(fun (c : Model.outliner_autocomplete_candidate) -> c.candidate_value) ~cmp:String.compare
+          ~mount:(fun source -> outliner_autocomplete_row context
+            ~choose_action:(fun value -> Model.ChooseComposerReference value)
+            ~node_labels:true source send);
+        if_ ~test:(reactive (fun (current : Model.logseq_model) -> current.composer_reference_candidates = []) model_source)
+          (text ~value:(tr "No results") ~foreground:"muted-foreground" ~padding:16 []);
+      ]];
+  ]
+
 let outliner_editor_toolbar (context : Lui_ui.ui_context) model_source send
     : t =
+  let model_source = Signal.map (fun (model : Model.logseq_model) ->
+    match View_rows.journal_task_editing_row model with
+    | Some row -> {model with outliner_rows = row :: model.outliner_rows}
+    | None -> model) model_source in
+  let editing_task (current : Model.logseq_model) =
+    Option.exists (fun (editing : Model.outliner_editing) ->
+      match editing.editing_is_task with
+      | Some is_task -> is_task
+      | None -> List.exists (fun (row : Model.outline_row) ->
+          row.row_uuid = editing.editing_uuid && metadata_member "isTask" row = `Bool true)
+          current.outliner_rows) current.outliner_editing in
+  let show_task_dates = Signal.map editing_task model_source in
+  let open_date field () =
+    let current : Model.logseq_model = Signal.sample model_source in
+    if editing_task current then
+      Option.iter (fun editing ->
+        ignore (send (Model.OpenBlockTaskDate (editing.Model.editing_uuid, field)))) current.outliner_editing in
+  let date_label name = View_base.tr (Signal.sample model_source) name in
+  let android_date field name image =
+    icon_button ~icon:(`app image) ~variant:`ghost ~size:`icon ~width:48 ~height:48
+      ~label:(date_label name) ~accessibility_identifier:("button.outliner.editor." ^ field)
+      ~on_press:(open_date field) [] in
+  let ios_date field name image =
+    Lui_elements.toolbar_icon_button ~icon:(`app image) ~variant:`ghost ~width:38 ~height:42
+      ~label:(date_label name) ~accessibility_identifier:("button.outliner.editor." ^ field)
+      ~on_press:(open_date field) [] in
   let new_block =
     if_ ~test:(Signal.map (fun (current : Model.logseq_model) ->
       Option.fold ~none:false ~some:(fun editing ->
@@ -1230,6 +1722,21 @@ let outliner_editor_toolbar (context : Lui_ui.ui_context) model_source send
         ~label:(View_base.tr (Signal.sample model_source) "Create new block")
         ~accessibility_identifier:"button.outliner.editor.newBlock"
         ~on_press:(fun _ -> ignore (send (Model.PerformOutlinerToolbarAction "newBlock"))) []) in
+  let editing_non_code_block (current : Model.logseq_model) =
+    Option.fold ~none:false ~some:(fun editing ->
+      not (List.exists (fun (row : Model.outline_row) -> row.row_uuid = editing.Model.editing_uuid
+        && row.row_display_type = Some "code") current.outliner_rows)) current.outliner_editing in
+  let line_break_label = View_base.tr (Signal.sample model_source) "Line break" in
+  let line_break =
+    if_ ~test:(reactive editing_non_code_block model_source)
+      (toolbar_button model_source (`app "toolbar-line-break") line_break_label
+         "button.outliner.editor.lineBreak" "lineBreak" send) in
+  let toolbar_line_break =
+    if_toolbar ~test:(reactive editing_non_code_block model_source)
+      (Lui_elements.toolbar_icon_button ~icon:(`app "toolbar-line-break") ~variant:`ghost
+         ~width:38 ~height:42 ~label:line_break_label
+         ~accessibility_identifier:"button.outliner.editor.lineBreak"
+         ~on_press:(fun () -> ignore (send (Model.PerformOutlinerToolbarAction "lineBreak"))) []) in
   let toolbar_new_block =
     if_toolbar ~test:(reactive (fun (current : Model.logseq_model) ->
       Option.fold ~none:false ~some:(fun editing ->
@@ -1259,6 +1766,11 @@ let outliner_editor_toolbar (context : Lui_ui.ui_context) model_source send
       | Some status -> View_base.task_status_foreground status
       | None -> "foreground"
     in
+    let more_item icon label identifier action =
+      dropdown_menu_item ~icon:(`app icon)
+        ~text:(View_base.tr (Signal.sample model_source) label)
+        ~accessibility_identifier:identifier
+        ~on_press:(fun _ -> ignore (send (Model.PerformOutlinerToolbarAction action))) [] in
     box
       ~accessibility_identifier:"surface.outliner.editor-toolbar"
       [
@@ -1269,7 +1781,7 @@ let outliner_editor_toolbar (context : Lui_ui.ui_context) model_source send
           [
             View_base.with_label_signal
               (Signal.map View_base.outliner_editor_task_label model_source)
-              (icon_button ~label:"Task status" ~icon:(reactive task_icon model_source)
+              (icon_button ~label:(View_base.tr (Signal.sample model_source) "Task status") ~icon:(reactive task_icon model_source)
                  ~foreground:(reactive task_foreground model_source)
                  ~variant:`ghost
                  ~size:`icon ~width:48 ~height:48
@@ -1279,6 +1791,10 @@ let outliner_editor_toolbar (context : Lui_ui.ui_context) model_source send
                      (send
                         (Model.PerformOutlinerToolbarAction "task")))
                  []);
+            if_ ~test:show_task_dates (android_date "scheduled" "Scheduled" "calendar");
+            if_ ~test:show_task_dates (android_date "deadline" "Deadline" "deadline");
+            toolbar_button model_source (`app "toolbar-tag") "Tag"
+              "button.outliner.editor.tag" "tag" send;
             toolbar_button model_source (`app "toolbar-outdent") "Outdent"
               "button.outliner.editor.outdent" "outdent" send;
             toolbar_button model_source (`app "toolbar-indent") "Indent"
@@ -1288,18 +1804,17 @@ let outliner_editor_toolbar (context : Lui_ui.ui_context) model_source send
             toolbar_button model_source (`app "toolbar-move-down") "Move down"
               "button.outliner.editor.moveDown" "moveDown" send;
             new_block;
-            toolbar_button model_source (`app "toolbar-tag") "Tag"
-              "button.outliner.editor.tag" "tag" send;
-            toolbar_button model_source (`app "toolbar-camera") "Photo"
-              "button.outliner.editor.camera" "camera" send;
-            toolbar_button model_source (`app "toolbar-audio") "Record audio"
-              "button.outliner.editor.audio" "audio" send;
-            toolbar_button model_source (`app "toolbar-attachment") "Upload asset"
-              "button.outliner.editor.attachment" "attachment" send;
-            toolbar_button model_source (`app "toolbar-page-reference")
-              (View_base.tr (Signal.sample model_source) "Page reference")
-              "button.outliner.editor.pageReference" "pageReference" send;
+            line_break;
               ] ];
+            menu_trigger ~icon:(`app "more-horiz")
+              ~label:(View_base.tr (Signal.sample model_source) "More editor tools")
+              ~accessibility_identifier:"button.outliner.editor.more"
+              (dropdown_menu [
+                more_item "toolbar-camera" "Take photo" "button.outliner.editor.camera" "camera";
+                more_item "toolbar-audio" "Record audio" "button.outliner.editor.audio" "audio";
+                more_item "toolbar-attachment" "Upload asset" "button.outliner.editor.attachment" "attachment";
+                more_item "toolbar-page-reference" "Page reference" "button.outliner.editor.pageReference" "pageReference";
+              ]);
             toolbar_button model_source (`app "toolbar-hide-keyboard") "Hide keyboard"
               "button.outliner.editor.hideKeyboard" "hideKeyboard" send;
           ];
@@ -1308,6 +1823,7 @@ let outliner_editor_toolbar (context : Lui_ui.ui_context) model_source send
     reactive ~equal:(fun before after -> View_base.outliner_editor_task_label before =
       View_base.outliner_editor_task_label after) (fun current ->
     let apple_icon_button icon label identifier action : toolbar_el =
+      let label = View_base.tr current label in
       Lui_elements.toolbar_icon_button ~icon ~variant:`ghost ~width:38 ~height:42 ~label
         ~accessibility_identifier:identifier
         ~on_press:(fun _ ->
@@ -1321,6 +1837,8 @@ let outliner_editor_toolbar (context : Lui_ui.ui_context) model_source send
       [
         apple_icon_button (`app "toolbar-task") (View_base.outliner_editor_task_label current)
           "button.outliner.editor.task" "task";
+        if_toolbar ~test:show_task_dates (ios_date "scheduled" "Scheduled" "calendar");
+        if_toolbar ~test:show_task_dates (ios_date "deadline" "Deadline" "deadline");
         apple_icon_button (`app "toolbar-outdent") "Outdent"
           "button.outliner.editor.outdent" "outdent";
         apple_icon_button (`app "toolbar-indent") "Indent"
@@ -1330,9 +1848,10 @@ let outliner_editor_toolbar (context : Lui_ui.ui_context) model_source send
         apple_icon_button (`app "toolbar-move-down") "Move down"
           "button.outliner.editor.moveDown" "moveDown";
         toolbar_new_block;
+        toolbar_line_break;
         apple_icon_button (`app "toolbar-tag") "Tag"
           "button.outliner.editor.tag" "tag";
-        apple_icon_button (`app "toolbar-camera") "Photo"
+        apple_icon_button (`app "toolbar-camera") "Take photo"
           "button.outliner.editor.camera" "camera";
         apple_icon_button (`app "toolbar-audio") "Record audio"
           "button.outliner.editor.audio" "audio";
@@ -1353,7 +1872,7 @@ let outliner_editor_toolbar (context : Lui_ui.ui_context) model_source send
           [];
       ]) model_source
 
-let node_related_row ?(reference = false) context model_source ~source:row_source send : t =
+let node_related_row ?(reference = false) ?(trailing_inset = 0) context model_source ~source:row_source send : t =
   let send action = send (match action with
     | Model.ToggleOutlinerCollapsed uuid when reference ->
       Model.ToggleReferenceCollapsed (uuid, not (Signal.sample row_source : Model.outline_row).is_collapsed)
@@ -1373,18 +1892,18 @@ let node_related_row ?(reference = false) context model_source ~source:row_sourc
   column ~gap:0
     [
       if_ ~test:structured_breadcrumb_source
-        (box ~padding_horizontal:8
-           [ box ~height:10 []; related_row_breadcrumbs model_source row_source send ]);
+        (with_ios_trailing_padding (8 + trailing_inset) (box ~padding_horizontal:8
+           [ box ~height:10 []; related_row_breadcrumbs model_source row_source send ]));
       if_ ~test:fallback_breadcrumb_source
-        (box ~padding_horizontal:8
+        (with_ios_trailing_padding (8 + trailing_inset) (box ~padding_horizontal:8
            [
              box ~height:10 [];
              text
                ~value:
                  (reactive (Signal.map View_base.outliner_row_breadcrumb row_source))
                ~style_class:"caption" ~foreground:"muted-foreground" [];
-           ]);
-      outliner_row context model_source retained_row_source row_source
+           ]));
+      outliner_row ~trailing_inset context model_source retained_row_source row_source
         send;
     ]
 
@@ -1419,9 +1938,10 @@ let reference_entry context model_source entry_source send : t =
           ~accessibility_identifier:("reference.page." ^ page.uuid)
           [ node_breadcrumb_button model_source page_source send ]
       | View_rows.Reference_row (key, _) ->
-        box ~padding_horizontal:8
-          [ node_related_row ~reference:(key <> "tagged") context model_source
-              ~source:(reactive View_rows.reference_entry_row entry_source) send ]
+        let inset = 8 in
+        with_ios_trailing_padding 0 (box ~padding_horizontal:inset
+          [ node_related_row ~reference:(key <> "tagged") ~trailing_inset:inset context model_source
+              ~source:(reactive View_rows.reference_entry_row entry_source) send ])
 
 let page_loading_view model_source : t =
   if_ ~test:(reactive View_base.page_loading_visible_ model_source)
@@ -1430,50 +1950,448 @@ let page_loading_view model_source : t =
        [ spinner ~width:16 ~height:16 [];
          text ~foreground:"muted-foreground" ~value:(View_base.tr (Signal.sample model_source) "Loading blocks…") [] ])
 
-let placeholder_block context model_source (value : View_rows.placeholder) send : t =
+let placeholder_block context model_source (value : View_rows.placeholder) show_button send : t =
+  let android = Lui_ui.host context = KotlinHost in
+  let vertical_padding = if Lui_ui.host context = SwiftUIHost then 4 else 2 in
+  let height = 24 + 2 * vertical_padding in
+  let label = View_base.tr (Signal.sample model_source) "Add block" in
   let placeholder : t = custom @@ fun mount_context parent ->
-    let node = mount mount_context ?parent (box ~height:28
+    let node = mount mount_context ?parent (box
+      ?height:(if android then None else Some height) ~min_height:height
       ~accessibility_identifier:("button.outliner.placeholder." ^ value.parent_uuid)
-      [row ~cross:`center ~gap:0 ~padding_vertical:2
-        [box ~opacity:0.35 [icon ~name:(`app "outliner-bullet") ~width:24 ~height:24 ~foreground:"muted-foreground"
-           ~accessibility_identifier:("outliner.placeholder.bullet." ^ value.parent_uuid) []];
+      [row ~cross:`center ~gap:0 ~padding_vertical:vertical_padding
+        [box ?opacity:(if android then None else Some 0.35)
+           [icon ~name:(`app "outliner-bullet") ~width:24 ~height:24
+              ~foreground:(if android then "outliner-bullet" else "muted-foreground")
+              ~accessibility_identifier:("outliner.placeholder.bullet." ^ value.parent_uuid) []];
          box ~grow:1.0 []]]) in
-    Lui_ui.string_property mount_context node AccessibilityLabel "Add block";
+    Lui_ui.string_property mount_context node AccessibilityLabel label;
     Lui_ui.bool_property mount_context node PressEnabled true;
     register_press mount_context node (fun _ -> ignore (send (Model.AddRootBlock value.parent_uuid)));
     node in
-  let placeholder = box ~height:28 [
-    if_ ~test:(Signal.map (fun (current : Model.logseq_model) ->
-      match current.outliner_editing with
-      | None -> true
-      | Some editing -> List.exists (fun (row : Model.outline_row) ->
-          row.row_uuid = editing.editing_uuid && List.mem row.row_display_type [Some "math"; Some "code"])
-          current.outliner_rows) model_source) placeholder] in
+  let placeholder = box ?height:(if android then None else Some height) ~min_height:height
+    [if_ ~test:show_button placeholder] in
   match value.journal_heading with
   | None -> box ~padding_horizontal:8 [placeholder]
-  | Some (title, _, divider) ->
+  | Some (title, day, divider) ->
+    let title = Signal.map (fun current -> View_base.journal_display_title current (Some day) title) model_source in
     column ~padding_horizontal:8 ~gap:0 [
       (if divider then column ~gap:0 [box ~height:26 []; separator ~accessibility_identifier:"journal.divider" []; box ~height:26 []]
        else box []);
       (custom @@ fun mount_context parent ->
         let node = mount mount_context ?parent (View_base.with_label_signal
-          (Signal.constant mount_context.Lui_ui.ui_scheduler ("Open " ^ title))
+          (Signal.map2 View_base.journal_heading_label model_source title)
           (box ~accessibility_identifier:("button.journal." ^ value.parent_uuid)
-            ~padding_horizontal:(if Lui_ui.host context = KotlinHost then 12 else 8)
-            [heading ~level:`h3 ~style_class:"scroll-section-title" ~value:title []])) in
+            ~padding_horizontal:(if android then android_bullet_center_inset else 8)
+            [row ~gap:8 ~cross:`center [page_heading_text ~tracks_scroll_title:false title]])) in
         Lui_ui.bool_property mount_context node PressEnabled true;
         register_press mount_context node (fun _ -> ignore (send (Model.RequestAppNode value.parent_uuid)));
         node);
-      box ~height:12 []; placeholder]
+      page_title_spacer (); placeholder]
 
-let outliner_entries context model_source ~source send : t =
+let journal_task_row context model_source task_source send =
+  let decode task = Option.map (fun row -> {row with Model.row_list_number = None})
+    (Response_snapshot.related_row (journal_task_field "block" task)) in
+  match decode (Signal.sample task_source) with
+  | None -> box []
+  | Some initial ->
+    let uuid = initial.row_uuid in
+    let scope = Some (View_rows.journal_task_scope uuid) in
+    let source = Signal.map (fun task -> Option.value ~default:initial (decode task)) task_source in
+    let view_model = Signal.map (fun (model : Model.logseq_model) ->
+      {model with node_icons = String_map.remove uuid model.node_icons}) model_source in
+    let retained = Signal.map2 (View_rows.make_retained_outline_row ?edit_scope:scope) view_model source in
+    let send_block = function
+      | Model.DropOutlinerBlocks _ -> true
+      | action -> send_scoped_outliner_edit scope send action in
+    let task_metadata = Signal.map2 (fun current task ->
+      let day = match journal_task_field "pageJournalDay" task with `Int day -> Some day | _ -> None in
+      let page =
+        if current.Model.tasks_view.group_by_page then ""
+        else View_base.journal_display_title current day (task_text (journal_task_field "page" task)) in
+      let dates = List.map (fun (key, name, image) ->
+        key, name, image, journal_task_field key task) task_date_fields in
+      (current.Model.language, current.system_language), dates, page,
+      journal_task_field "repeat" task <> `Null) model_source task_source in
+    let metadata = reactive (fun (_, dates, page, repeats) ->
+      let current = Signal.sample model_source in
+      let chip id ?icon_name ?overdue_signal ~label value on_press =
+        View_property.compact_task_metadata ?icon_name ?overdue_signal ~label
+          ~identifier:("journal-task." ^ id ^ "." ^ uuid)
+          (Signal.constant context.Lui_ui.ui_scheduler value) on_press in
+      let dates = List.filter_map (fun (key, name, image, date) ->
+        match date with
+        | `Int date ->
+          let overdue_signal = if key <> "deadline" then None else
+            Some (Signal.map (fun (current : Model.logseq_model) ->
+              match journal_task_field "day" current.journal_tasks with
+              | `Int today -> View_property.task_date_overdue ~today date
+              | _ -> false) model_source) in
+          Some (chip key ~icon_name:image ?overdue_signal ~label:(View_base.tr current name)
+            (View_property.task_date_label current date)
+            (fun () -> ignore (send (Model.OpenBlockTaskDate (uuid, key)))))
+        | _ -> None) dates in
+      let repeat =
+        if repeats then [icon ~name:`repeat ~width:14 ~height:14 ~foreground:"muted-foreground"
+          ~accessibility_identifier:("journal-task.repeat." ^ uuid) []]
+        else [] in
+      let items = dates @ repeat @ (if page = "" then [] else
+        [chip "page" ~label:(View_base.tr_named current "Open {1}" page) page (fun () ->
+          ignore (send (View_base.request_node_action (Signal.sample model_source) (Signal.sample source).page_id)))]) in
+      let items = List.concat (List.mapi (fun index item ->
+        if index = 0 then [item] else
+          [text ~value:"·" ~style_class:"footnote" ~foreground:"muted-foreground" []; item]) items) in
+      row ~gap:5 ~main:`start ~cross:`center
+        ~accessibility_identifier:("journal-task.metadata." ^ uuid) items) task_metadata in
+    let inset = 8 in
+    with_ios_trailing_padding 0 (column ~gap:0 ~padding_horizontal:inset ~padding_vertical:1
+      ~accessibility_identifier:(View_rows.journal_task_scope uuid) [
+        outliner_row_body ~allow_drag:false ~trailing_inset:inset context view_model retained source send_block;
+        if_ ~test:(Signal.map (fun (current : Model.logseq_model) -> not current.tasks_view.compact) model_source)
+        (View_base.with_int_prop_signal PaddingLeft
+          (Signal.map (outliner_metadata_leading context) source)
+          (with_ios_trailing_padding inset (box [metadata])));
+        outliner_discussion context view_model source send_block;
+      ])
+
+let task_heading ~page context model_source send group (label, count) =
+    let collapsed = Signal.map (fun (model : Model.logseq_model) ->
+      let section = Model.tasks_view_section model.tasks_view.tab in
+      Journal_task_dates.task_group_is_collapsed ~section
+        ~disclosed_groups:(Model.journal_task_disclosed_groups model) page) model_source in
+    let title = text ~value:label ~style_class:"semibold" ~foreground:"muted-foreground" [] in
+    let chevron =
+      if Lui_ui.platform context = IOS && Lui_ui.host context = SwiftUIHost then
+        custom (fun context parent ->
+          let node = Lui_ui.extension context "journal-task-chevron" in
+          attach context parent node;
+          Lui_ui.extension_property_signal context node "collapsed"
+            (Signal.map (fun value -> BoolValue value) collapsed);
+          ignore (mount context ~parent:node (icon ~name:(`app "chevron-right")
+            ~width:14 ~height:14 ~foreground:"muted-foreground" []));
+          node)
+      else icon ~name:(`app "chevron-down")
+        ~name_signal:(Signal.map (fun collapsed -> `app (if collapsed then "chevron-right" else "chevron-down")) collapsed)
+        ~width:14 ~height:14 ~foreground:"muted-foreground" [] in
+    let toggle () = ignore (send (Model.ToggleJournalTaskSection group)) in
+    let current = Signal.sample model_source in
+    let disabled = Signal.map View_base.outliner_selection_active_ model_source in
+    box ~padding_horizontal:16 ~margin_top:12 (match count with
+    | Some count ->
+      let disclosure_disabled = Signal.map (fun model -> not (Model.task_group_toggle_allowed model group)) model_source in
+      [button ~variant:`ghost ~padding_horizontal:0 ~min_height:44 ~text:"" ~label
+        ~disabled_signal:disclosure_disabled ~accessibility_identifier:group ~on_press:(fun _ -> toggle ()) [
+          row ~grow:1.0 ~gap:8 ~cross:`center [
+            box ~grow:1.0 [title];
+            text ~value:(string_of_int count) ~style_class:"footnote" ~foreground:"muted-foreground" [];
+            chevron;
+          ]
+        ]]
+    | None when page <> "" ->
+      let disclosure_label = Signal.map (fun collapsed ->
+        View_base.tr current (if collapsed then "Expand" else "Collapse")) collapsed in
+      [row ~gap:0 ~cross:`center [
+        button ~variant:`ghost ~padding_horizontal:0 ~foreground:"muted-foreground"
+          ~min_height:44 ~text_alignment:`start ~text:label
+          ~label:(View_base.tr_named current "Open {1}" label)
+          ~disabled_signal:disabled ~accessibility_identifier:(group ^ ".open")
+          ~on_press:(fun _ -> ignore (send (View_base.request_node_action (Signal.sample model_source) page))) [title];
+        View_base.with_string_prop_signal AccessibilityLabel disclosure_label
+          (button ~variant:`ghost ~width:44 ~min_height:44 ~text:""
+            ~disabled_signal:disabled ~accessibility_identifier:group ~on_press:(fun _ -> toggle ()) [chevron]);
+      ]]
+    | None ->
+      [button ~variant:`ghost ~padding_horizontal:0 ~foreground:"muted-foreground"
+        ~min_height:44 ~text_alignment:`start ~text:label ~label
+        ~disabled_signal:disabled ~accessibility_identifier:group
+        ~on_press:(fun _ -> toggle ()) [row ~gap:6 ~cross:`center [title; chevron]]])
+
+let journal_task_entry context model_source send = function
+  | View_rows.Journal_task_error ->
+    let reason (current : Model.logseq_model) =
+      if journal_task_field "retained" current.journal_tasks = `Bool true
+      then "Couldn't refresh tasks" else "Couldn't load tasks" in
+    let waiting = Signal.map (task_effect_active "journal-tasks.refresh") model_source in
+    row ~gap:12 ~cross:`center ~padding_horizontal:16 ~padding_vertical:8 ~accessibility_identifier:"journal-tasks.error" [
+      text ~grow:1.0 ~foreground:"muted-foreground" ~value:(reactive (fun current ->
+        View_base.tr current (reason current)) model_source) [];
+      button ~variant:`ghost ~min_height:44 ~text:(View_base.tr (Signal.sample model_source) "Retry")
+        ~disabled_signal:waiting ~accessibility_identifier:"journal-tasks.retry"
+        ~on_press:(fun _ -> ignore (send Model.RetryJournalTasks)) [];
+    ]
+  | _ -> box []
+
+let with_journal_task_transition model_source content =
+  custom @@ fun context parent ->
+    match Lui_ui.platform context, Lui_ui.host context with
+    | IOS, SwiftUIHost ->
+      let node = Lui_ui.extension context "journal-task-transition" in
+      attach context parent node;
+      Lui_ui.extension_property_signal context node "collapsed"
+        (Signal.map (fun model ->
+          StringValue (String.concat "," (List.sort String.compare (Model.journal_task_disclosed_groups model)))) model_source);
+      ignore (mount context ~parent:node content);
+      node
+    | _ -> mount context ?parent content
+
+let mount_journal_task_entry context model_source send entry_source =
+  match Signal.sample entry_source with
+  | View_rows.Journal_task_row (initial, _) ->
+    journal_task_row context model_source (Signal.map (function
+      | View_rows.Journal_task_row (task, _) -> task | _ -> initial) entry_source) send
+  | View_rows.Tasks_page_heading (group, page, label, count) ->
+    reactive (task_heading ~page context model_source send group)
+      (Signal.map (function View_rows.Tasks_page_heading (_, _, label, count) -> label, count
+        | _ -> label, count) entry_source)
+  | entry -> journal_task_entry context model_source send entry
+
+let outliner_bottom_spacer () =
+  let height = 120 in
+  custom @@ fun context parent ->
+    match Lui_ui.platform context, Lui_ui.host context with
+    | IOS, SwiftUIHost ->
+      let node = Lui_ui.extension context "outliner-bottom-spacer" in
+      attach context parent node;
+      Lui_ui.extension_property context node "height" (IntValue height);
+      node
+    | _ -> mount context ?parent (box ~height [])
+
+let update_tasks_view model_source send change =
+  let current : Model.logseq_model = Signal.sample model_source in
+  ignore (send (Model.SetTasksView (change current.tasks_view)))
+
+let tasks_menu ~android model_source send =
+  let current = Signal.sample model_source in
+  let tr = View_base.tr current in
+  let option read = Signal.map (fun (current : Model.logseq_model) -> read current.tasks_view) model_source in
+  let item id label selected change =
+    dropdown_menu_item ~text:(tr label) ~selected_signal:(option selected)
+      ~accessibility_identifier:("tasks.menu." ^ id)
+      ~on_press:(fun _ -> update_tasks_view model_source send change) [] in
+  let choice id label read write value =
+    item id label (fun options -> read options = value) (fun options -> write options value) in
+  let toggle id label read write =
+    item id label read (fun options -> write options (not (read options))) in
+  let submenu ?disabled_signal id label icon entries =
+    if android then
+      dropdown_menu_item ~text:(tr label) ~icon ?disabled_signal
+        ~accessibility_identifier:("tasks.menu." ^ id)
+        [dropdown_menu_view (dropdown_menu entries)]
+    else dropdown_menu_submenu ~text:(tr label) ~icon ?disabled_signal entries in
+  let today = option (fun options -> options.Model.tab = Model.TasksToday) in
+  let lookback_choice (id, label, value) =
+    choice id label (fun options -> options.Model.lookback)
+      (fun options lookback -> {options with Model.lookback}) value in
+  let control = box ~width:44 ~height:44 [
+    menu ~icon:(`app "more-horiz") ?style_class:(if android then None else Some "capsule")
+      ?foreground:(if android then Some "foreground" else None)
+      ~label:(tr "Task options") ~accessibility_identifier:"button.tasks.more" [
+        dropdown_menu_item ~icon:(if android then `app "toolbar-task" else `check_circle) ~text:(tr "Select")
+          ~accessibility_identifier:"tasks.menu.select"
+          ~on_press:(fun _ -> ignore (send Model.SelectTasks)) [];
+        submenu "group-by" "Group by" (`app "view-group")
+          (List.map (fun (id, label, value) ->
+            choice id label (fun options -> options.Model.group_by_page)
+              (fun options group_by_page -> { options with Model.group_by_page }) value)
+            ["ungrouped", "None", false; "group-page", "Page", true]);
+        submenu ~disabled_signal:(option (fun options -> not options.Model.group_by_page))
+          "sort-pages" "Sort pages" (if android then `app "document" else `file_text)
+          (List.map (fun (id, label, value) ->
+            choice id label (fun options -> options.Model.sort_pages)
+              (fun options sort_pages -> { options with Model.sort_pages }) value)
+            ["page-name", "Name", Model.PageName; "page-updated", "Updated date", Model.PageUpdated;
+             "page-created", "Created date", Model.PageCreated]);
+        submenu "sort-tasks" "Sort tasks" (`app "view-sort")
+          (List.map (fun (id, label, value) ->
+            choice id label (fun options -> options.Model.sort_tasks)
+              (fun options sort_tasks -> { options with Model.sort_tasks }) value)
+            ["scheduled", "Scheduled date", Model.ScheduledDate; "deadline", "Deadline", Model.DeadlineDate;
+             "page-order", "Page order", Model.PageOrder]);
+        submenu "display" "Display" (`app "view-display")
+          (List.map (fun (id, label, value) ->
+            choice id label (fun options -> options.Model.compact)
+              (fun options compact -> { options with Model.compact }) value)
+            ["compact", "Compact", true; "expanded", "Expanded", false]);
+        if_dropdown_menu_item ~test:today
+          (dropdown_menu_separator []);
+        if_dropdown_menu_item ~test:today
+          (submenu "range" "Time range" (`app "calendar")
+            (List.map lookback_choice Journal_task_dates.[
+              "range.week", "One week", OneWeek;
+              "range.month", "One month", OneMonth;
+              "range.three-months", "Three months", ThreeMonths;
+              "range.year", "One year", OneYear;
+            ]));
+        if_dropdown_menu_item ~test:today
+          (toggle "completed" "Show completed tasks" (fun options -> options.Model.show_completed)
+             (fun options show_completed -> { options with Model.show_completed }));
+        if_dropdown_menu_item ~test:today
+          (toggle "past" "Show past-dated tasks" (fun options -> options.Model.show_past)
+             (fun options show_past -> { options with Model.show_past }));
+      ]
+  ] in
+  if not android then control
+  else custom (fun context parent ->
+    let node = Lui_ui.platform_tweak context "tasks-menu-material" in
+    ignore (mount context ~parent:node control);
+    attach context parent node;
+    node)
+
+let tasks_screen context model_source send : t = custom @@ fun mount_context parent ->
+  let own signal = Signal.own_signal mount_context.ui_scope signal in
+  let tab = own (Signal.map (fun (current : Model.logseq_model) -> current.tasks_view.tab) model_source) in
+  let entry_inputs_equal (left : Model.logseq_model) (right : Model.logseq_model) =
+    let section = Model.tasks_view_section left.tasks_view.tab in
+    let task_input field =
+      let previous = journal_task_field field left.journal_tasks in
+      let next = journal_task_field field right.journal_tasks in
+      previous == next || previous = next in
+    left.tasks_view = right.tasks_view
+    && task_input section
+    && task_input "error"
+    && left.journal_title_format = right.journal_title_format
+    && left.language = right.language
+    && left.system_language = right.system_language
+    && left.selected_graph_id = right.selected_graph_id
+    && Model.journal_task_disclosed_groups left = Model.journal_task_disclosed_groups right
+    && left.outliner_edit_scope = right.outliner_edit_scope
+    && Option.map (fun (edit : Model.outliner_editing) -> edit.editing_uuid) left.outliner_editing =
+       Option.map (fun (edit : Model.outliner_editing) -> edit.editing_uuid) right.outliner_editing in
+  let entry_inputs = own (Signal.cutoff entry_inputs_equal model_source) in
+  let entries = own (Signal.map View_rows.tasks_view_rows entry_inputs) in
+  let empty = own (Signal.map ((=) []) entries) in
+  let loading = own (Signal.map (fun (current : Model.logseq_model) ->
+    current.tasks_view.tab = Model.TasksAll
+    && journal_task_field "all" current.journal_tasks = `Null
+    && task_effect_active "journal-tasks.refresh" current) model_source) in
+  let tab_icon = function
+    | Model.TasksToday -> "tasks-today"
+    | Model.TasksUpcoming -> "calendar"
+    | Model.TasksAll -> "tasks-all" in
+  let disabled = own (Signal.map View_base.outliner_selection_active_ model_source) in
+  let native_filters = match Lui_ui.platform mount_context, Lui_ui.host mount_context with
+    | IOS, SwiftUIHost | AndroidOS, KotlinHost -> true
+    | _ -> false in
+  let tab_button value name =
+    let label = View_base.tr (Signal.sample model_source) name in
+    let selected = own (Signal.map ((=) value) tab) in
+    let background = own (Signal.map (fun selected ->
+      if selected then "task-tab-selected-background" else "task-tab-background") selected) in
+    let identifier = "tasks.tab." ^ Model.tasks_view_section value in
+    let on_press _ = update_tasks_view model_source send (fun options -> { options with tab = value }) in
+    let glyph_color = own (Signal.map (fun selected -> if selected then "link" else "foreground") selected) in
+    let glyph = icon ~name:(`app (tab_icon value)) ~width:16 ~height:16 ~foreground_signal:glyph_color [] in
+    let title = text ~value:label ~line_clamp:1 ~truncate:true ~foreground:"link" [] in
+    let content =
+      if native_filters then
+        custom (fun context parent ->
+          let node = Lui_ui.extension context "task-filter-label" in
+          attach context parent node;
+          Lui_ui.extension_property_signal context node "selected"
+            (own (Signal.map (fun selected -> BoolValue selected) selected));
+          ignore (mount context ~parent:node glyph);
+          ignore (mount context ~parent:node title);
+          node)
+      else row ~gap:8 ~cross:`center [glyph; if_ ~test:selected title] in
+    box ~background_signal:background ~corner_radius:22 [
+      button ~text:"" ~label ~variant:`ghost
+        ~min_width:72 ~min_height:44 ~padding_horizontal:14 ~corner_radius:22
+        ~selected_signal:selected ~disabled_signal:disabled
+        ~accessibility_identifier:identifier ~on_press [content];
+    ] in
+  let buttons = [tab_button Model.TasksToday "Today"; tab_button Model.TasksUpcoming "Upcoming";
+    tab_button Model.TasksAll "All"] in
+  let filters =
+    if native_filters then
+      custom (fun context parent ->
+        let node = Lui_ui.extension context "task-filter-strip" in
+        attach context parent node;
+        Lui_ui.extension_property_signal context node "selected"
+          (own (Signal.map (fun tab -> StringValue (Model.tasks_view_section tab)) tab));
+        List.iter (fun button -> ignore (mount context ~parent:node button)) buttons;
+        node)
+    else row ~gap:8 ~cross:`center buttons in
+  let window =
+    (* On SwiftUI, keep the same scroll stack and filter header while a tab has no rows yet. *)
+    let keep_empty = Lui_ui.host mount_context = SwiftUIHost in
+    keyed ~source:(own (Signal.map (fun tab -> [tab]) tab)) ~key:Fun.id ~cmp:compare
+      ~mount:(fun _ ->
+        View_rows.windowed_keyed ~keep_empty ~identifier:"tasks.window" ~source:entries ~key:View_rows.page_entry_identifier ~cmp:compare
+          ~is_pinned:View_rows.page_entry_pinned_
+          ~mount:(fun entry -> box [mount_journal_task_entry context model_source send entry]) ()) in
+  let list = with_journal_task_transition model_source
+    (virtual_list ~grow:1.0 ~gap:0 ~accessibility_identifier:"list.tasks" [
+      column ~gap:12 ~padding_horizontal:16 ~padding_vertical:12 [
+        heading ~value:(View_base.tr (Signal.sample model_source) "Tasks")
+          ~level:`h1 ~style_class:"semibold" ~accessibility_identifier:"tasks.title" [];
+        filters;
+      ];
+      box ~height:16 [];
+      window;
+      outliner_bottom_spacer ();
+    ]) in
+  let title = View_base.tr (Signal.sample model_source) in
+  let empty_icon = own (Signal.map (fun tab -> `app (tab_icon tab)) tab) in
+  let empty_text = own (Signal.map (fun tab ->
+    title (if tab = Model.TasksUpcoming then "No upcoming tasks" else "No tasks to show")) tab) in
+  mount mount_context ?parent (View_base.with_reading_insets
+    (column ~grow:1.0 ~accessibility_identifier:"screen.tasks" [
+      overlay ~grow:1.0 ~alignment:`center [
+        box ~grow:1.0 [list];
+        if_ ~test:(own (Signal.map2 ( && ) empty loading))
+          (spinner ~accessibility_identifier:"tasks.loading" []);
+        if_ ~test:(own (Signal.map2 (fun empty loading -> empty && not loading) empty loading))
+          (column ~gap:10 ~cross:`center ~padding_horizontal:16 [
+            icon ~name_signal:empty_icon ~name:(`app (tab_icon Model.TasksToday))
+              ~width:25 ~height:25 ~foreground:"muted-foreground" ~accessibility_identifier:"tasks.empty.icon" [];
+            text ~value_signal:empty_text ~text_alignment:`center ~foreground:"muted-foreground"
+              ~accessibility_identifier:"tasks.empty" [];
+          ]);
+      ];
+    ]))
+
+let outliner_entries ?prefetch_history ?reset_key context model_source ~source send : t =
  custom @@ fun mount_context parent ->
-  let entries = Signal.own_signal mount_context.Lui_ui.ui_scope
-    (Signal.map2 View_rows.page_entries source model_source) in
-  let first_section = Signal.own_signal mount_context.ui_scope
-    (Signal.map View_rows.first_journal_section_count model_source) in
-  let section_titles = Signal.own_signal mount_context.ui_scope
-    (Signal.map View_rows.journal_section_titles model_source) in
+  let previous_pin = ref None in
+  let ios = Lui_ui.platform mount_context = IOS && Lui_ui.host mount_context = SwiftUIHost in
+  let project_entries rows current =
+    let entries = View_rows.page_entries rows current in
+    if ios && View_base.journal_home_visible_ current then begin
+      (* Keep the last edited row in its native slot as the editor becomes a
+         read-only row. Swapping both identities makes the lazy list remeasure. *)
+      let pin, entries = View_rows.retain_page_entry_pin !previous_pin entries in
+      previous_pin := pin;
+      entries
+    end else begin
+      previous_pin := None;
+      entries
+    end in
+  let own signal = Signal.own_signal mount_context.Lui_ui.ui_scope signal in
+  let page_entries_context_equal (left : Model.logseq_model) (right : Model.logseq_model) =
+    left.destination = right.destination
+    && left.selected_page = right.selected_page
+    && left.selected_page_is_tag = right.selected_page_is_tag
+    && left.selected_page_is_property = right.selected_page_is_property
+    && left.search_open = right.search_open
+    && left.node_routes == right.node_routes
+    && left.app_navigation_path == right.app_navigation_path
+    && left.search_navigation_path == right.search_navigation_path
+    && left.graph_loading = right.graph_loading
+    && left.selected_page_ready = right.selected_page_ready
+    && left.result_views_json == right.result_views_json
+    && left.empty_journals == right.empty_journals
+    && left.related_rows == right.related_rows
+    && left.linked_reference_rows == right.linked_reference_rows
+    && left.outliner_edit_scope = right.outliner_edit_scope
+    && (left.outliner_rows = []) = (right.outliner_rows = [])
+    && Option.map (fun (e : Model.outliner_editing) -> e.editing_uuid) left.outliner_editing =
+       Option.map (fun (e : Model.outliner_editing) -> e.editing_uuid) right.outliner_editing in
+  let page_ctx = own (Signal.cutoff page_entries_context_equal model_source) in
+  let entries = own (Signal.map2 project_entries source page_ctx) in
+  let journal_home = own (Signal.cutoff Bool.equal (own (Signal.map View_base.journal_home_visible_ page_ctx))) in
+  let first_section = own (Signal.cutoff Int.equal
+    (own (Signal.map2 (fun home entries ->
+      View_rows.first_journal_section_count_of_entries ~journal_home:home entries) journal_home entries))) in
   let ensure_content () =
     let requested = ref [] in
     fun entries ->
@@ -1484,38 +2402,75 @@ let outliner_entries context model_source ~source send : t =
       end in
   let on_window = ensure_content () in
   let on_prefetch = ensure_content () in
-  let scroll_target = Signal.own_signal mount_context.ui_scope
-    (Signal.map (fun current -> match View_base.active_node_projection current with
-      | Some route -> Option.map (fun uuid -> "outline." ^ uuid) route.Model.node_scroll_target | None -> None) model_source) in
+  let on_visible_range = match prefetch_history with
+    | None -> fun _ _ -> ()
+    | Some request ->
+      let count = Signal.own_signal mount_context.ui_scope (Signal.map List.length entries) in
+      let prefetched_through = ref (-1) in
+      fun _ last ->
+        (* Leave room for a flick to decelerate while older journals load. *)
+        if last > !prefetched_through && Signal.sample count - last <= 12
+           && request () then prefetched_through := last in
+  let scroll_target = own (Signal.cutoff (Option.equal String.equal)
+    (own (Signal.map (fun (current : Model.logseq_model) ->
+      match View_base.active_node_projection current with
+      | Some route -> Option.map (fun uuid -> "outline." ^ uuid) route.Model.node_scroll_target | None -> None) model_source))) in
+  let shared_payload_model = own (Signal.cutoff outliner_payload_model_equal model_source) in
+  let shared_marker_model = own (Signal.cutoff outliner_marker_model_equal model_source) in
+  let shared_active_route = own (Signal.cutoff outliner_active_route_equal
+    (own (Signal.map View_base.active_node_projection model_source))) in
   mount mount_context ?parent
-    (View_rows.windowed_keyed ~scroll_target ~first_section ~section_titles ~on_window
-      ~on_prefetch ~is_pinned:View_rows.page_entry_editor_ ~source:entries
+    (View_rows.windowed_keyed ~scroll_target ?reset_key ~first_section ~on_window ~on_visible_range
+      ~on_prefetch ~is_pinned:View_rows.page_entry_pinned_ ~item_equal:View_rows.page_entry_fast_equal
+      ~source:entries
       ~key:View_rows.page_entry_identifier ~cmp:compare
       ~mount:(fun entry_source ->
+        custom @@ fun row_ctx parent ->
+        let own s = Signal.own_signal row_ctx.Lui_ui.ui_scope s in
+        let entry_source = own (Signal.cutoff View_rows.page_entry_fast_equal entry_source) in
         let render () = match Signal.sample entry_source with
         | View_rows.Outline_entry _ ->
-          let retained = Signal.map View_rows.page_entry_outline entry_source in
-          outliner_entry context model_source retained
-            (Signal.map View_rows.retained_row_value retained) send
-        | View_rows.Placeholder_entry value -> placeholder_block context model_source value send
+          let retained = own (Signal.map View_rows.page_entry_outline entry_source) in
+          outliner_entry'
+            ~payload_model_source:shared_payload_model
+            ~marker_model_source:shared_marker_model
+            ~active_route_source:shared_active_route
+            context model_source retained
+            (own (Signal.map View_rows.retained_row_value retained)) send
+        | View_rows.Placeholder_entry value ->
+          let show_button = own (Signal.map (function View_rows.Placeholder_entry value -> value.show_button
+            | _ -> false) entry_source) in
+          placeholder_block context model_source value show_button send
         | View_rows.Reference_entry _ ->
           reference_entry context model_source
-            (Signal.map View_rows.page_entry_reference entry_source) send in
-        box ~padding:0
-          [ reactive (fun ready -> if ready then render ()
-              else box ~height:32 ~padding_horizontal:16
-                ~accessibility_identifier:"outliner.row-loading"
-                [box ~width:160 ~height:14 ~corner_radius:4 ~background:"muted" []])
-              (Signal.map View_rows.page_entry_ready entry_source) ]) ())
+            (own (Signal.map View_rows.page_entry_reference entry_source)) send
+        | View_rows.Tasks_page_heading _ | View_rows.Journal_task_error | View_rows.Journal_task_row _ ->
+          assert false in
+        let ready_source = own (Signal.cutoff Bool.equal (own (Signal.map View_rows.page_entry_ready entry_source))) in
+        if Signal.sample ready_source then
+          mount row_ctx ?parent (render ())
+        else
+          mount row_ctx ?parent
+            (box ~padding:0
+              [ reactive (fun ready -> if ready then render ()
+                  else box ~height:32 ~padding_horizontal:16
+                    ~accessibility_identifier:"outliner.row-loading"
+                    [box ~width:160 ~height:14 ~corner_radius:4 ~background:"muted" []])
+                  ready_source ])) ())
 
 let node_screen (context : Lui_ui.ui_context) model_source send : t =
+  let list_style = Signal.map (fun current ->
+    match View_base.active_node_projection current with
+    | Some {Model.node_journal_day = Some _; _} -> ""
+    | _ -> "scroll-section-titles") model_source in
   View_base.with_reading_insets
     (column ~accessibility_identifier:"screen.node"
     ~grow:(if Lui_ui.host context = KotlinHost then 1.0 else 0.0)
     [
       with_result_page context model_source send
       (View_base.with_selected_signal (Signal.constant context.Lui_ui.ui_scheduler true)
-      (virtual_list ~grow:1.0 ~gap:0 ~style_class:"scroll-section-titles" ~accessibility_identifier:"list.outliner"
+      (View_base.with_string_prop_signal StyleClass list_style
+      (virtual_list ~grow:1.0 ~gap:0 ~accessibility_identifier:"list.outliner"
         ~data_attrs_signal:(Signal.map (fun current ->
           ["data-scroll-identity", View_base.outliner_scroll_identity current]) model_source)
         [
@@ -1524,13 +2479,13 @@ let node_screen (context : Lui_ui.ui_context) model_source send : t =
             (node_breadcrumbs model_source send);
           if_ ~test:(reactive View_base.node_title_visible_ model_source)
             (column ~gap:0
-               [ box ~padding_horizontal:16 ~accessibility_identifier:"layout.node.title"
+               [ box ~padding_horizontal:(page_title_inset context) ~accessibility_identifier:"layout.node.title"
                    [ row ~gap:8 ~cross:`center [
                        View_base.node_icon_view ~size:28 (Signal.map (fun current ->
                          View_base.node_icon current (View_base.active_node_uuid current)) model_source);
-                       heading ~level:`h3 ~style_class:"scroll-section-title" ~value:(reactive View_base.active_node_title model_source)
-                         ~accessibility_identifier:"title.node" [] ] ];
-                 reactive (fun has_properties -> box ~height:(if has_properties then 16 else 12) [])
+                       page_heading_text ~accessibility_identifier:"title.node"
+                         (Signal.map View_base.active_node_title model_source) ] ];
+                 reactive (fun has_properties -> page_title_spacer ~has_properties ())
                    (Signal.map (fun model -> match View_base.active_node_projection model with
                      | Some route -> View_property.has_properties route.node_properties_json | None -> false) model_source) ]);
           page_loading_view model_source;
@@ -1539,7 +2494,8 @@ let node_screen (context : Lui_ui.ui_context) model_source send : t =
             | Some route -> route.node_uuid = route.node_page_uuid | None -> false) model_source)
             (node_properties context model_source send);
           outliner_entries context model_source
-            ~source:(reactive View_rows.retained_outliner_rows model_source) send;
-          box ~height:120 [];
-        ]));
+            ~source:(Signal.map View_rows.retained_outliner_rows
+              (Signal.cutoff View_rows.retained_rows_inputs_equal model_source)) send;
+          outliner_bottom_spacer ();
+        ])));
     ])

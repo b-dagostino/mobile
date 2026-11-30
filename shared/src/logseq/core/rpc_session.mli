@@ -1,7 +1,7 @@
 (** Session-level RPC dispatcher and snapshot encoders. *)
 
 val default_options : Session_types.host_options
-val create_session : Session_types.host_options -> Session_types.session
+val create_session : ?journal_tasks:Journal_task_dates.cache -> Session_types.host_options -> Session_types.session
 val state : Session_types.session -> Session_types.session_state
 val host : Session_types.session -> Session_types.host_options
 val now_ms : unit -> int
@@ -191,11 +191,13 @@ val node_routes_json :
   (Cache_model.block -> Yojson.Basic.t) ->
   Yojson.Basic.t
 val snapshot :
+  ?graph_snapshot_recovery:bool ->
   Session_types.session ->
   Cache_model.block list ->
   Cache_model.block list ->
   string
 val outliner_patch_result :
+  ?include_agenda:bool ->
   Session_types.session ->
   Outliner_state.outliner_context ->
   Cache_model.block list ->
@@ -203,11 +205,13 @@ val outliner_patch_result :
   Yojson.Basic.t list ->
   string
 val outliner_patch :
+  ?include_agenda:bool ->
   Session_types.session ->
   Outliner_state.outliner_context ->
   string list ->
   string
 val structural_outliner_patch :
+  ?include_agenda:bool ->
   bool ->
   Session_types.session ->
   Outliner_state.outliner_context ->
@@ -223,7 +227,7 @@ val discover_graphs :
 val resolve_graph : Api.api_config -> (Api.api_config, string) result
 val dispatch_outliner_event : Session_types.session -> string -> string
 val switch_graph_model :
-  Session_types.session -> string -> (unit, string) result
+  ?preserve_navigation:bool -> Session_types.session -> string -> (unit, string) result
 val with_object :
   string ->
   string option ->
@@ -287,6 +291,6 @@ val delete_blocks :
   string
 val delete_block :
   Session_types.session -> (string * Yojson.Basic.t) list -> string
-val reload_flashcards : Session_types.session -> int -> unit
+val reload_flashcards : ?resume:bool -> Session_types.session -> int -> unit
 val dispatch : Session_types.session -> string -> string option -> string
 val call : Session_types.session -> string -> string

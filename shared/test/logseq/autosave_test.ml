@@ -80,6 +80,22 @@ let autocomplete_suppresses_idle_save () = with_editor (fun session saved ->
   check_eq (Native_bridge.take_effect ()) "";
   check_eq (!saved).Cache_model.title "Before")
 
+let composing_text_waits_for_commit_before_autosaving () = with_editor (fun session saved ->
+  let title = "Composing" in
+  send (Model.ComposeOutlinerText ("editing", title, 9));
+  send (Model.MoveOutlinerCaret ("editing", 3));
+  let dispatch = take_ready () in
+  check_eq (kind dispatch) "compose-outliner-text";
+  let encoded = member "effect" (J.from_string dispatch) in
+  check_eq (member "value" encoded) (`Int 3);
+  let response = Rpc_test.dispatch_json session "executeEffect" (J.to_string encoded) |> J.to_string in
+  ignore (Native_bridge.apply_response response);
+  ignore (Native_bridge.resolve_effect (effect_id dispatch) true response);
+  check_eq (pending_kinds ()) [];
+  check_eq (!saved).Cache_model.title "Before";
+  type_text session title;
+  check_eq (pending_kinds ()) ["save-outliner-editing"])
+
 let completion_resumes_the_save_deadline () = with_editor (fun session _ ->
   type_text session "[[";
   check_eq (pending_kinds ()) [];
@@ -203,6 +219,21 @@ let toolbar_actions_that_keep_editing_preserve_autosave () =
     apply_effect session save ["type", `String "saveEditing"];
     check_eq ~msg:(action ^ " cannot strand the draft") (!saved).Cache_model.title "Draft"))
     ["indent"; "outdent"; "moveUp"; "moveDown"; "task"; "camera"; "audio"; "attachment"]
+
+let toolbar_line_break_saves_the_draft () = with_editor (fun session saved ->
+  type_text session "Draft";
+  let rec next_ready () =
+    let pending = take_ready () in
+    if kind pending = "sync-pending" then next_ready () else pending in
+  apply_effect session (next_ready ()) ["type", `String "saveEditing"];
+  send (Model.PerformOutlinerToolbarAction "lineBreak");
+  let toolbar = next_ready () in
+  check_eq (kind toolbar) "outliner-toolbar";
+  apply_effect session toolbar ["type", `String "toolbar"; "action", `String "lineBreak"];
+  let save = next_ready () in
+  check_eq (kind save) "save-outliner-editing";
+  apply_effect session save ["type", `String "saveEditing"];
+  check_eq ~msg:"a line break without further typing is saved" (!saved).Cache_model.title "Draft\n")
 
 let an_old_noop_save_cannot_mark_newer_typing_synced () = with_editor (fun session _ ->
   ignore (Native_bridge.apply_response (Rpc_session.call session
@@ -361,12 +392,14 @@ let cases = [
   case "deleting text saves the latest content" deleting_text_replaces_the_save_with_the_latest_content;
   case "an old no-op save cannot mark newer typing synced" an_old_noop_save_cannot_mark_newer_typing_synced;
   case "toolbar actions that keep editing preserve autosave" toolbar_actions_that_keep_editing_preserve_autosave;
+  case "toolbar line break saves the draft" toolbar_line_break_saves_the_draft;
   case "rapid editing and reparenting settles after the last save" rapid_editing_and_reparenting_settles_after_the_last_save;
   case "full pending responses never restart their own pump" full_pending_responses_do_not_restart_a_completed_pump;
   case "external pending work wakes sync once" externally_restored_pending_work_wakes_sync_once;
   case "platform deletion confirmation uses shared effects" platform_delete_confirmation_uses_shared_effects;
   case "idle save commits once then wakes sync" idle_save_commits_once_then_wakes_sync;
   case "autocomplete suppresses idle save" autocomplete_suppresses_idle_save;
+  case "composing text waits for commit before autosaving" composing_text_waits_for_commit_before_autosaving;
   case "completion resumes the save deadline" completion_resumes_the_save_deadline;
   case "new text replaces deadline and ignores stale resolution" newer_text_replaces_deadline_and_stale_resolution;
   case "structural input cancels save without waiting" structural_input_cancels_save_without_waiting;

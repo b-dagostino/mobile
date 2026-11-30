@@ -10,6 +10,8 @@
     </dict>
     <key>LogseqRevision</key>
     <string>$(LOGSEQ_BUILD_REVISION)</string>
+    <key>LogseqAPNsEnvironment</key>
+    <string>$(LOGSEQ_APNS_ENVIRONMENT)</string>
     <key>UIApplicationShortcutItems</key>
     <array>
         <dict>
@@ -73,6 +75,10 @@
     <string>Record audio to add to your Logseq graph.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Transcribe your audio recordings on this device.</string>
+    <key>NSUserActivityTypes</key>
+    <array>
+        <string>INSendMessageIntent</string>
+    </array>
     <key>UIBackgroundModes</key>
     <array>
         <string>fetch</string>

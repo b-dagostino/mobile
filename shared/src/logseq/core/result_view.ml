@@ -55,6 +55,17 @@ let property ?owner db attr =
      match Option.map (fun id -> display (get db id "block/title")) id with Some title when title <> "" -> title | _ -> attr);
    many = Option.fold ~none:false ~some:(fun schema -> schema.Ds.cardinality = Ds.Many) schema;
    ref_ = Option.fold ~none:false ~some:(fun schema -> schema.Ds.value_type = Some Ds.RefType) schema}
+
+let can_clear_single_choice db owner p = function
+  | [value] when not p.many && not (empty db value)
+      && p.attr <> "logseq.property.view/type"
+      && (p.attr <> "logseq.property.class/extends" || not (Node_title.is_class db owner)) ->
+    not (Option.exists (fun definition ->
+      List.exists (fun attr -> get db definition attr = value)
+        ["logseq.property/default-value"; "logseq.property/scalar-default-value"])
+      (attr_eid db p.attr))
+  | _ -> false
+
 let node_target_id db p value =
   Option.map (fun id ->
     if p.typ <> "node" || ref_id db (get db id "logseq.property/created-from-property") <> attr_eid db p.attr then id else
@@ -274,17 +285,19 @@ let row_json ~compact_block ~include_asset db encode properties = function
         @ asset_fields)
       else encode block in
     `Assoc ["block", encoded; "properties", `List (List.map (fun p ->
+      let assigned = attr_values db id p.attr in
       let editor = if p.closed then
         let choices = G.scope_closed_value_eids db ~owner:id p.choices in
         if choices = p.choices then [] else
           ["choices", choices_json db choices; "closed", `Bool true; "canCreate", `Bool false]
         else [] in
       `Assoc (editor @ ["attr", `String p.attr; "kind", `String p.typ; "editable", `Bool (editable p && (p.attr <> "block/title" || Node_title.can_edit db id));
-        "text", `String (String.concat ", " (List.map (property_display db p) (attr_values db id p.attr)));
-        "editorValue", `String (match attr_values db id p.attr with
+        "canClearChoice", `Bool (can_clear_single_choice db id p assigned);
+        "text", `String (String.concat ", " (List.map (property_display db p) assigned));
+        "editorValue", `String (match assigned with
           | value :: _ when p.attr = "block/title" -> title_editor_value db (display value)
           | value :: _ -> temporal_value db p value | [] -> "");
-        "references", `List (property_references db p (attr_values db id p.attr));
+        "references", `List (property_references db p assigned);
         "raw", semantic_json db (raw db id p.attr)])) properties)]
 type row_window = {view_uuid : string option; offset : int; limit : int}
 type prepared_view = {
@@ -584,7 +597,11 @@ let edit_property ?(text_value = false) ?(allow_builtin = false) db ~now ~fresh_
       Some (if p.many then Ops.Set_value (List.map (fun text -> value (String.trim text)) (String.split_on_char ',' text))
         else value text)
       | _ -> invalid_arg "Invalid selected values" in
-    let intent = Ops.Set_property {uuid = target; attr; expected = Option.map (semantic db) (raw db target_id attr); value = assigned} in
+    let expected = Option.map (semantic db) (raw db target_id attr) in
+    let intent = if attr = "logseq.property/status" then
+        Task_recurrence.status_edit ~db ~now ~uuid:target ~expected ~value:assigned
+          (Ops.task_status_edit ~now ~uuid:target ~expected ~value:assigned)
+      else Ops.Set_property {uuid = target; attr; expected; value = assigned} in
     if !created = [] then intent else Ops.Atomic (List.rev !created @ [intent])
 let begin_text_edit db ~now ~fresh_uuid input =
   let owner = required "blockUuid" input and attr = required "attr" input in
@@ -611,13 +628,59 @@ let begin_text_edit db ~now ~fresh_uuid input =
       Pending_ops.Set_property {uuid = owner; attr; expected = Option.map (semantic db) raw;
         value = Some (if property.many then Pending_ops.Set_value [value] else value)}])
 
+let query_attr = "logseq.property/query"
+
+let query_definition db owner =
+  match Ds.entid db "block/uuid" (Ds.Uuid owner) with
+  | Some id when Node_title.can_edit db id && G.ref_eids db id "block/link" = []
+      && Query_block.is_query db owner ->
+    let value = raw db id query_attr in
+    (match Option.bind value (ref_id db) with
+     | None when value = None -> Some (value, None)
+     | Some definition when ident db definition = "logseq.property/empty-placeholder" -> Some (value, None)
+     | Some definition when Node_title.can_edit db definition ->
+       (match G.uuid_for_eid db definition, get db definition "block/title" with
+        | Some uuid, Ds.String source -> Some (value, Some (uuid, source))
+        | _ -> None)
+     | _ -> None)
+  | _ -> None
+
+let query_definition_json db owner =
+  Option.fold ~none:`Null ~some:(fun (value, definition) ->
+    `Assoc ["expected", semantic_json db value;
+      "source", `String (Option.fold ~none:"" ~some:snd definition)]) (query_definition db owner)
+
+let save_query_definition db ~now ~fresh_uuid input =
+  let owner = required "blockUuid" input in
+  let title = match member "value" input with
+    | `String title -> Query_block.canonical_source db title | _ -> invalid_arg "Enter a query definition" in
+  match query_definition db owner with
+  | None -> invalid_arg "This query definition is read-only"
+  | Some (value, definition) ->
+    let source = Option.fold ~none:"" ~some:snd definition in
+    if member "expected" input <> semantic_json db value || member "source" input <> `String source then
+      invalid_arg "The query definition changed. Reopen it to edit the latest value";
+    (match definition with
+     | Some (uuid, expected_title) -> Ops.Save_title {uuid; expected_title; title}
+     | None ->
+       let uuid = fresh_uuid () in
+       Ops.Atomic [
+         Ops.Create_property_value {uuid; owner_uuid = owner; property_ident = query_attr;
+           content = Ops.String_value title; created_at = now};
+         Ops.Set_property {uuid; attr = "logseq.property.node/display-type"; expected = None;
+           value = Some (Ops.Keyword_value "code")};
+         Ops.Set_property {uuid; attr = "logseq.property.code/lang"; expected = None;
+           value = Some (Ops.String_value "clojure")};
+         Ops.Set_property {uuid = owner; attr = query_attr; expected = Option.map (semantic db) value;
+           value = Some (Ops.Ref_uuid uuid)}])
+
 let edit_cell db ~now ~fresh_uuid owner feature _view json =
   let target = required "blockUuid" json in
   if not (List.exists (function Query_block.Block block -> block.uuid = target | _ -> false) (scope db owner feature))
   then invalid_arg "This object is no longer in the view";
   edit_property db ~now ~fresh_uuid json
 
-let property_json ?(include_candidates = true) db ~owner ~attr ~encode_block =
+let property_json ?(include_candidates = true) ?(defer_values = false) db ~owner ~attr ~encode_block =
   let id = eid db owner in
   let p = property ~owner:id db attr in
   let assigned = attr_values db id attr in
@@ -626,9 +689,10 @@ let property_json ?(include_candidates = true) db ~owner ~attr ~encode_block =
     Option.bind (ref_id db value) (fun id -> Option.map encode_block
       (G.block (fun value -> Ok value) db id))) assigned in
   let references = property_references db p assigned in
-  let metadata = match column_json ~include_candidates:false db [] p with `Assoc fields -> fields | _ -> [] in
+  let metadata = match column_json ~include_candidates:false ~include_values:(not defer_values) db [] p with
+    | `Assoc fields -> fields | _ -> [] in
   let text = String.concat ", " (List.map (property_display db p) assigned) in
-  let candidates = if text_layout || not include_candidates then [] else
+  let candidates = if text_layout || defer_values || not include_candidates then [] else
     if not p.closed && List.mem p.typ ["node"; "entity"; "page"; "class"; "property"] then reference_candidates db p
     else
     Ds.Db.datoms db Ds.Aevt ~a:attr () |> Seq.map (fun (d : Ds.datom) -> d.v) |> List.of_seq in
@@ -644,6 +708,7 @@ let property_json ?(include_candidates = true) db ~owner ~attr ~encode_block =
       | value :: _ when attr = "block/title" -> title_editor_value db (display value)
       | value :: _ -> temporal_value db p value | [] -> "")) ::
     ("text", `String text) :: ("raw", semantic_json db (raw db id attr)) ::
+    ("canClearChoice", `Bool (can_clear_single_choice db id p assigned)) ::
     ("textLayout", `Bool text_layout) :: ("blocks", `List blocks) ::
     ("references", `List references) ::
     ("markup", Markup.to_yojson (Markup.parse [] [] text)) ::
@@ -681,10 +746,10 @@ let mutation db ~now ~fresh_uuid json =
         let settings = List.filter (fun (attr, _) -> not (List.mem_assoc attr settings)) defaults @ settings in
         Ok (Ops.Atomic (create_page @ [Ops.Insert_block {uuid = view; title = name; page_uuid = page;
           parent_uuid = page; order; created_at = now}; Ops.Set_properties {uuid = view;
-            changes = List.map (fun (attr, value) -> {Ops.attr; expected = None; value = Some value}) settings}]))
+            updated_at = None; changes = List.map (fun (attr, value) -> {Ops.attr; expected = None; value = Some value}) settings}]))
       ) else
         let title = display (get db (eid db view) "block/title") in
         let intents = (if title = name then [] else [Ops.Save_title {uuid = view; expected_title = title; title = name}])
-          @ (if settings = [] then [] else [Ops.Set_properties {uuid = view; changes = List.map (property_change db view) settings}]) in
+          @ (if settings = [] then [] else [Ops.Set_properties {uuid = view; updated_at = None; changes = List.map (property_change db view) settings}]) in
         match intents with [] -> Error "No view settings changed" | [intent] -> Ok intent | intents -> Ok (Ops.Atomic intents)
   with error -> Error (match error with Invalid_argument message -> message | _ -> Printexc.to_string error)

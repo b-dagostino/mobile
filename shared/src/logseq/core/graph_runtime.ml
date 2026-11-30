@@ -161,16 +161,18 @@ let refresh_search_affected runtime before intent operations =
     match runtime.search_index with
     | Some search_index ->
       (try
-         Graph_sqlite.set_search_version search_index.path None;
          let created = List.filter_map (function
            | Ds.Entity entity -> (match List.assoc_opt "block/uuid" entity.Ds.attrs with
                | Some (Ds.One_value (Ds.Uuid uuid)) -> Some uuid | _ -> None)
            | Ds.Add (_, "block/uuid", Ds.Uuid uuid) -> Some uuid
            | _ -> None) operations in
-         Index.refresh_uuids search_index before (db runtime)
-           (created @ Ops.affected_uuids before intent);
-         if (state runtime).search_index_is_fresh then
-           Graph_sqlite.set_search_version search_index.path (Graph_sqlite.search_source_version runtime.path)
+         let version =
+           if (state runtime).search_index_is_fresh then
+             Graph_sqlite.search_source_version runtime.path
+           else None
+         in
+         Index.refresh_uuids_with_version search_index before (db runtime)
+           (created @ Ops.affected_uuids before intent) ~version
        with Failure _ ->
          runtime.state :=
            { !(runtime.state) with search_index_is_fresh = false; search_rebuild = None })
@@ -191,7 +193,10 @@ let refresh_search_after_rebase runtime before operations changed_uuids =
       in
       (try
          Graph_sqlite.set_search_version search_index.path None;
-         Index.refresh_uuids search_index before after affected;
+         (* Local writes are already indexed. An acknowledgement may change the
+            persisted graph and sync metadata without changing any search rows. *)
+         Index.refresh_uuids ~skip_unchanged:(state runtime).search_index_is_fresh
+           search_index before after affected;
          if (state runtime).search_index_is_fresh then
            Graph_sqlite.set_search_version search_index.path (Graph_sqlite.search_source_version runtime.path)
        with Failure _ ->
@@ -207,11 +212,13 @@ let confirmed_operation confirmed server_t _authoritative
      | _ -> false
 
 let stored_transaction runtime database (operation : Ops.pending_operation) =
+  let recompile = operation.base_t <> (state runtime).server_t &&
+    match operation.intent with Ops.Add_comment _ | Ops.Set_reaction _ -> true | _ -> false in
   match Graph_sqlite.pending_tx runtime.path operation.operation_id with
-  | Some (tx, _) -> Ok tx
-  | None ->
-    (* Migrate the previous intent-only queue once. New entries always persist
-       the resolved datoms alongside the intent before publishing the overlay. *)
+  | Some (tx, _) when not recompile -> Ok tx
+  | _ ->
+    (* Discussion writes depend on the current thread and actor's reactions.
+       Other operations retain their resolved transaction during reconciliation. *)
     let ( let* ) = Result.bind in
     let* () =
       if operation.base_t <> (state runtime).server_t && not (Ops.safe_to_rebase operation.intent) then
@@ -295,7 +302,7 @@ let preserve_journal_selection runtime before operations changed_attributes chan
     end
   | _ -> ()
 
-let rebase ?changed_attributes runtime server_t operation_ids changed_uuids =
+let rebase ?agenda_update ?changed_attributes runtime server_t operation_ids changed_uuids =
   let started = Unix.gettimeofday () in
   let before = db runtime in
   let authoritative = Ds.conn_db runtime.conn in
@@ -337,11 +344,33 @@ let rebase ?changed_attributes runtime server_t operation_ids changed_uuids =
         };
     };
   trace_stage "LOGSEQ_REBASE_METRIC" started "projected";
+  (match agenda_update with
+   | Some (cache, (applied : Journal_sync.applied)) when operations = []
+       && List.for_all Journal_task_dates.refreshable_attr applied.changed_attributes ->
+     (* With the pending queue settled, only the incoming journal and the
+        confirmed writes can differ from the previous visible graph. *)
+     let confirmed_target (op : Ops.pending_operation) =
+       let allowed = Journal_task_dates.refreshable_attr in
+       match op.intent with
+       | Ops.Save_title title when not (String_kit.is_blank title.expected_title) -> Some title.uuid
+       | Ops.Set_property change when allowed change.attr -> Some change.uuid
+       | Ops.Set_properties value when List.for_all (fun (change : Ops.property_change) -> allowed change.attr) value.changes ->
+         Some value.uuid
+       | _ -> None in
+     let after = db runtime in
+     let targets = List.filter_map confirmed_target pending in
+     if List.length targets = List.length pending then begin
+       let confirmed = List.filter_map (fun uuid -> Ds.entid before "block/uuid" (Ds.Uuid uuid)) targets in
+       if List.length confirmed = List.length targets then
+         Journal_task_dates.refresh_blocks cache ~before ~after
+           (List.sort_uniq Int.compare (applied.changed_eids @ confirmed))
+     end
+   | _ -> ());
   preserve_journal_selection runtime before pending changed_attributes changed_uuids;
   refresh_search_after_rebase runtime before operations changed_uuids;
   trace_stage "LOGSEQ_REBASE_METRIC" started "complete"
 
-let repair_legacy_page_creations runtime =
+let repair_legacy_page_creations runtime operations =
   let database = Ds.conn_db runtime.conn in
   if Ds.entid database "db/ident" (Ds.Keyword "logseq.class/Page") <> None then
     List.iter (fun (operation : Ops.pending_operation) ->
@@ -380,9 +409,9 @@ let repair_legacy_page_creations runtime =
                  | Ops.Conflicted _ -> Ops.save runtime.path { operation with state = Ops.Queued }
                  | _ -> ())
               end))
-      | _ -> ()) (Ops.list runtime.path)
+      | _ -> ()) operations
 
-let repair_legacy_page_deletions runtime =
+let repair_legacy_page_deletions runtime operations =
   let database = Ds.conn_db runtime.conn in
   List.iter (fun (operation : Ops.pending_operation) ->
     match operation.intent, operation.state with
@@ -414,14 +443,19 @@ let repair_legacy_page_deletions runtime =
               | Ops.Conflicted _ -> Ops.save runtime.path { operation with state = Ops.Queued }
               | _ -> ())
            end)
-    | _ -> ()) (Ops.list runtime.path)
+    | _ -> ()) operations
 
 let create_base path server_t conn options =
   let started = Unix.gettimeofday () in
   let search_index =
     match options.search_index_path with
     | Some path ->
-      (try Some (Index.create path)
+      let directory = Filename.dirname path in
+      (try
+         if not (Sys.file_exists directory) then Unix.mkdir directory 0o755;
+         if not (Sys.file_exists path) then
+           close_out (open_out_gen [ Open_creat; Open_wronly ] 0o644 path);
+         Some { Index.path }
        with error ->
          search_error "open" error;
          None)
@@ -456,11 +490,15 @@ let create_base path server_t conn options =
     }
   in
   trace_stage "LOGSEQ_RUNTIME_METRIC" started "search";
-  repair_legacy_page_creations runtime;
-  repair_legacy_page_deletions runtime;
+  (match Ops.list runtime.path with
+   | [] -> ()
+   | operations ->
+     repair_legacy_page_creations runtime operations;
+     repair_legacy_page_deletions runtime operations);
   rebase runtime server_t [] [];
   let fresh = match search_index with
     | None -> false
+    | Some index when (try (Unix.stat index.path).Unix.st_size = 0 with _ -> true) -> false
     | Some index ->
       (try match Graph_sqlite.search_source_version path with
        | Some version -> Graph_sqlite.search_version index.path = Some version
@@ -596,12 +634,62 @@ let refresh_split_page_cache runtime before intent =
           runtime.state := { !(runtime.state) with read_cache = Some (database, caches) }
         end
       | _ -> ()) page
+  | Ops.Insert_block ins, Some (cached_db, cached) when cached_db == before ->
+    (match Hashtbl.find_opt cached.page_blocks ins.page_uuid with
+     | Some blocks ->
+       let database = db runtime in
+       let read uuid = Option.bind (Ds.entid database "block/uuid" (Ds.Uuid uuid))
+           (Read.block ~with_breadcrumbs:false (fun value -> Ok value) database) in
+       (match read ins.uuid with
+        | Some ({ order = Some co; _ } as created) ->
+          let valid = ref true in
+          let prev_sibling =
+            List.fold_left (fun acc (block : Model.block) ->
+              if block.parent_id = created.parent_id then
+                match block.order with
+                | Some bo when String.compare bo co < 0 -> Some block.uuid
+                | Some _ -> acc
+                | None -> valid := false; acc
+              else acc) None blocks
+          in
+          let updated =
+            if not !valid then None
+            else match prev_sibling with
+            | Some prev_uuid ->
+              let subtree = Hashtbl.create 16 in
+              Hashtbl.add subtree prev_uuid ();
+              let seen = ref false and inserted = ref false in
+              let reversed = List.fold_left (fun acc (block : Model.block) ->
+                let descendant = Option.fold ~none:false ~some:(Hashtbl.mem subtree) block.parent_id in
+                if !seen && descendant then Hashtbl.replace subtree block.uuid ();
+                let acc = if !seen && not descendant && not !inserted then
+                    (inserted := true; created :: acc) else acc in
+                if block.uuid = prev_uuid then seen := true;
+                block :: acc) [] blocks in
+              let reversed = if !inserted then reversed else created :: reversed in
+              Some (List.rev reversed)
+            | None ->
+              (match created.parent_id with
+               | None -> Some (created :: blocks)
+               | Some pid when pid = ins.page_uuid -> Some (created :: blocks)
+               | Some pid ->
+                 let inserted = ref false in
+                 let reversed = List.fold_left (fun acc (block : Model.block) ->
+                   let acc = block :: acc in
+                   if block.uuid = pid && not !inserted then (inserted := true; created :: acc)
+                   else acc) [] blocks in
+                 if !inserted then Some (List.rev reversed) else None)
+          in
+          Option.iter (fun updated ->
+            let caches = new_read_caches () in
+            Hashtbl.add caches.page_blocks ins.page_uuid updated;
+            runtime.state := { !(runtime.state) with read_cache = Some (database, caches) }) updated
+        | _ -> ())
+     | None -> ())
   | _ -> ()
 
-let stage runtime (operation : Ops.pending_operation) =
-  let existing = Ops.list runtime.path in
-  let previous = List.find_opt
-      (fun (op : Ops.pending_operation) -> op.operation_id = operation.operation_id) existing in
+let stage ?journal_tasks runtime (operation : Ops.pending_operation) =
+  let previous = Ops.find_opt runtime.path operation.operation_id in
   match previous with
   | Some previous when (match operation.state with Ops.Conflicted _ -> true | _ -> false) ->
     Ops.save runtime.path { previous with state = operation.state };
@@ -677,14 +765,19 @@ let stage runtime (operation : Ops.pending_operation) =
          runtime.state :=
            { !(runtime.state) with snapshot =
                { s.snapshot with Projection.db = projected;
-                 statuses = if local_only then s.snapshot.statuses else s.snapshot.statuses @ [ operation.operation_id, Ops.Applied ] } });
-      (match normalized.intent with
-       | Ops.Save_title _ ->
+                 statuses = if local_only then s.snapshot.statuses else s.snapshot.statuses @ [ operation.operation_id, Ops.Applied ] } };
+         if projected == report.db_after then
+           Option.iter (fun cache ->
+             Journal_task_dates.refresh_local_edit cache ~before ~after:projected report.tx_data) journal_tasks);
+      (match normalized.intent, (state runtime).read_cache, (state runtime).journal_block_limit with
+       | Ops.Save_title _, Some (cached, _), Some limit
+         when cached == visible_before && limit <= initial_journal_block_limit ->
          let attributes = List.fold_left (fun attributes -> function
            | Ds.Add (_, attr, _) | Ds.Retract (_, attr, _) ->
              Option.map (fun attributes -> attr :: attributes) attributes
            | _ -> None) (Some []) operations in
-         preserve_journal_selection runtime visible_before (normalized :: existing) attributes
+         let existing = Ops.list runtime.path in
+         preserve_journal_selection runtime visible_before existing attributes
            (Ops.affected_uuids before normalized.intent)
        | _ -> ());
       refresh_search_affected runtime before normalized.intent operations;
@@ -797,6 +890,7 @@ let review_flashcard runtime uuid rating now operation_id =
          (Ops.Set_properties
             {
               Ops.uuid;
+              updated_at = None;
               changes =
                 [
                   {
@@ -978,11 +1072,13 @@ let search runtime query =
        [])
   | None -> []
 
-let search_page runtime ~offset ~limit query =
+let search_page runtime ?journal_day ~offset ~limit query =
   match runtime.search_index with
-  | None -> [], false
+  | None ->
+    let journal = if offset = 0 && limit > 0 then Option.bind journal_day (Index.journal_search_hit (db runtime)) else None in
+    Option.to_list journal, false
   | Some index ->
     if (state runtime).search_rebuild_failed then
       runtime.state := {!(runtime.state) with search_rebuild_failed = false};
-    try Index.search_hits_page ~offset ~limit index (db runtime) query
+    try Index.search_hits_page ?journal_day ~offset ~limit index (db runtime) query
     with error -> search_error "page" error; [], false

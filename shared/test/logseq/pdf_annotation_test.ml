@@ -144,7 +144,7 @@ let desktop_area_annotations_keep_their_original_data () = with_pdf (fun session
     | _ -> assert false in
   let semantic value = match Pending_ops.semantic_value_from_datascript value with Ok value -> value | Error message -> fail message in
   check_ok (Graph_runtime.stage runtime {Pending_ops.operation_id = "desktop-area"; base_t = 42;
-    state = Pending_ops.Queued; intent = Pending_ops.Set_properties {uuid = highlight_id; changes =
+    state = Pending_ops.Queued; intent = Pending_ops.Set_properties {uuid = highlight_id; updated_at = None; changes =
       [{attr = "logseq.property.pdf/hl-value"; expected = Some (semantic original); value = Some (semantic area)};
        {attr = "logseq.property.pdf/hl-type"; expected = None; value = Some (Pending_ops.Keyword_value "area")}]}});
   let changed = annotations (call session "recolor" ["id", `String highlight_id; "color", `String "blue"]) in
@@ -182,7 +182,8 @@ let shared_asset_actions_open_local_and_remote_pdfs () =
     let projection = match Response_snapshot.decode_response response with
       | Ok value -> value | Error message -> fail message in
     let model = Model.update (Model.initial ()) (Model.ApplyCoreSnapshot projection) in
-    let opened = Model.update model (Model.OpenOutlinerAsset asset) in
+    let row = List.find (fun (row : Model.outline_row) -> row.row_uuid = asset) model.outliner_rows in
+    let opened = Model.update model (Model.OpenOutlinerAsset row) in
     check ~msg:"All PDF asset entry points must open the split workspace" (opened.pdf_workspace <> None);
     check ~msg:"PDFs must not open a generic native file preview"
       (not (List.exists (function Model.PresentAssetEffect _ -> true | _ -> false) opened.pending_effects))

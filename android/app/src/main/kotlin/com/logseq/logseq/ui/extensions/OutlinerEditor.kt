@@ -1,6 +1,15 @@
 package com.logseq.logseq.ui.extensions
 
+import android.net.Uri
+import android.view.KeyEvent
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnectionWrapper
+import android.view.inputmethod.TextAttribute
+import androidx.annotation.RequiresApi
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -18,6 +27,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
@@ -25,10 +35,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent as ComposeKeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.onPreInterceptKeyBeforeSoftKeyboard
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
@@ -41,6 +53,9 @@ import androidx.compose.foundation.text.contextmenu.builder.item
 import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
 import androidx.compose.foundation.text.contextmenu.modifier.filterTextContextMenuComponents
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
+import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
@@ -55,6 +70,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import dev.lui.LuiExtensionContext
+import com.logseq.logseq.AndroidBlockClipboard
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import com.logseq.logseq.runtime.NativeEditorInput
 import kotlinx.coroutines.delay
 
@@ -70,14 +91,24 @@ private sealed interface EditorHandoff {
     data class Paste(val payload: String) : EditorHandoff
 }
 
+private class EditorRef<T>(var value: T)
+
+private operator fun <T> EditorRef<T>.getValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>): T = value
+
+private operator fun <T> EditorRef<T>.setValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>, next: T) {
+    value = next
+}
+
 private class EditorFieldValue(private val state: TextFieldState) {
     var prefix: String = ""
 
     fun read(): TextFieldValue {
         val offset = prefix.length
         fun TextRange.afterPrefix() = TextRange((start - offset).coerceAtLeast(0), (end - offset).coerceAtLeast(0))
+        // An IME can reopen the previous word's composing span during a block split.
+        val composition = state.composition?.takeIf { it.max > offset }?.afterPrefix()
         return TextFieldValue(
-            state.text.drop(offset).toString(), state.selection.afterPrefix(), state.composition?.afterPrefix(),
+            state.text.drop(offset).toString(), state.selection.afterPrefix(), composition,
         )
     }
 
@@ -87,17 +118,29 @@ private class EditorFieldValue(private val state: TextFieldState) {
     operator fun setValue(owner: Any?, property: kotlin.reflect.KProperty<*>, next: TextFieldValue) {
         val text = prefix + next.text
         val selection = TextRange(prefix.length + next.selection.start, prefix.length + next.selection.end)
-        if (state.text.toString() == text && state.selection == selection) return
+        val compositionToCommit = state.composition.takeIf { next.composition == null }
+        val textChanged = state.text.toString() != text
+        if (!textChanged && state.selection == selection && compositionToCommit == null) return
         state.edit {
-            if (asCharSequence().toString() != text) replace(0, length, text)
+            if (textChanged) {
+                replace(0, length, text)
+            } else if (compositionToCommit != null) {
+                // A programmatic edit must touch the buffer to finish an unchanged composing span.
+                val start = compositionToCommit.min
+                val end = compositionToCommit.max
+                replace(start, end, text.substring(start, end))
+            }
             this.selection = selection
         }
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
-internal fun OutlinerEditor(context: LuiExtensionContext) {
+internal fun OutlinerEditor(
+    context: LuiExtensionContext,
+    importPastedImage: (suspend (Uri) -> JSONObject)? = null,
+) {
     val blockId = context.string("block-id") ?: ""
     val modelTitle = context.string("title") ?: ""
     val modelCaret = context.int("caret-utf16-offset") ?: -1
@@ -112,32 +155,45 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
     val fieldState = remember { TextFieldState(modelTitle, TextRange(modelCaret.coerceIn(0, modelTitle.length))) }
     val nativeValue = remember { EditorFieldValue(fieldState) }
     var value: TextFieldValue by nativeValue
-    var observedValue by remember { mutableStateOf(value) }
-    var previousText by remember { mutableStateOf(modelTitle) }
-    var previousSelection by remember { mutableStateOf(value.selection) }
-    var rememberedModelTitle by remember { mutableStateOf(modelTitle) }
-    var rememberedSelectionRevision by remember { mutableIntStateOf(selectionRevision) }
-    var rememberedBlockId by remember { mutableStateOf(blockId) }
-    var awaitingHandoff by remember { mutableStateOf(false) }
-    var retainedReturn by remember { mutableStateOf<EditorHandoff.Return?>(null) }
+    var observedValue: TextFieldValue by remember { EditorRef(nativeValue.read()) }
+    var compositionStartText: String? by remember { EditorRef<String?>(null) }
+    val preImeEnterKeys = remember { mutableSetOf<Key>() }
+    var previousText: String by remember { EditorRef(modelTitle) }
+    var previousSelection: TextRange by remember { EditorRef(observedValue.selection) }
+    var rememberedModelTitle: String by remember { EditorRef(modelTitle) }
+    var rememberedSelectionRevision: Int by remember { EditorRef(selectionRevision) }
+    var rememberedBlockId: String by remember { EditorRef(blockId) }
+    var awaitingHandoff: Boolean by remember { EditorRef(false) }
+    var retainedReturn: EditorHandoff.Return? by remember { EditorRef<EditorHandoff.Return?>(null) }
     // Each segment buffers native edits after a structural edit until acknowledgement.
     val handoffSegments = remember { ArrayDeque<PendingEditorInput>() }
     val queuedHandoffs = remember { ArrayDeque<EditorHandoff>() }
-    var applyingModel by remember { mutableStateOf(false) }
-    var debounceSeq by remember { mutableIntStateOf(0) }
-    var handoffRevision by remember { mutableStateOf<Int?>(null) }
+    var applyingModel: Boolean by remember { EditorRef(false) }
+    var debounceJob: kotlinx.coroutines.Job? by remember { EditorRef<kotlinx.coroutines.Job?>(null) }
+    var handoffRevision: Int? by remember { EditorRef<Int?>(null) }
     val nativeToolbar = LocalTextToolbar.current
     val androidContext = LocalContext.current
     val pasteLabel = stringResource(android.R.string.paste)
     val clipboard = remember(androidContext) {
         androidContext.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
     }
+    val pasteScope = rememberCoroutineScope()
+    val latestBlockId by rememberUpdatedState(blockId)
+    val latestSelectionRevision by rememberUpdatedState(selectionRevision)
+    var importingImages by remember { mutableStateOf(false) }
     val pasteKey = remember { Any() }
-    val publishedTitles = remember { mutableStateListOf<String>() }
-    var handoffEvent by remember { mutableStateOf<EditorHandoff?>(null) }
+    val publishedTitles = remember { mutableListOf<String>() }
+    var publishedInput: Triple<String, Int, Boolean>? by remember { EditorRef<Triple<String, Int, Boolean>?>(null) }
+    var handoffEvent: EditorHandoff? by remember { EditorRef<EditorHandoff?>(null) }
+
+    fun cancelDebounce() {
+        debounceJob?.cancel()
+        debounceJob = null
+    }
 
     fun applyNativeValue(next: TextFieldValue) {
         // Snapshot observers can run during the edit. Mark it before writing.
+        if (next.composition == null) compositionStartText = null
         observedValue = next
         value = next
     }
@@ -153,10 +209,13 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
         observedValue = incoming
     }
 
-    // Reconcile a structural handoff in this composition, so the IME sees the
-    // new text, caret and identity together instead of waiting another frame.
+    // Show an acknowledged block immediately. An active IME must keep its
+    // original buffer until it finishes replacing the composing range.
     val handoffAcknowledged = handoffRevision != null && selectionRevision != handoffRevision
-    if (awaitingHandoff && value.composition == null && (blockId != rememberedBlockId || handoffAcknowledged)) {
+    val canReconcileHandoff = awaitingHandoff && (blockId != rememberedBlockId || handoffAcknowledged)
+    val composingAcrossHandoff = canReconcileHandoff && value.composition != null
+    var needsDebounceAfterReconcile = false
+    if (canReconcileHandoff && !composingAcrossHandoff) {
         val buffered = value
         capturePendingInput(buffered)
         handoffRevision = null
@@ -170,6 +229,7 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
         rememberedModelTitle = modelTitle
         rememberedSelectionRevision = selectionRevision
         publishedTitles.clear()
+        publishedInput = null
         awaitingHandoff = handoffSegments.isNotEmpty()
         retainedReturn = null
         if (awaitingHandoff) {
@@ -189,7 +249,7 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
             }
         } else {
             keepPrefix("", TextFieldValue(merged, selection))
-            if (merged != modelTitle) debounceSeq++
+            if (merged != modelTitle) needsDebounceAfterReconcile = true
         }
     }
     LaunchedEffect(blockId, selectionRevision) {
@@ -216,47 +276,87 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
         if (acknowledged >= 0) {
             repeat(acknowledged + 1) { publishedTitles.removeAt(0) }
         }
-        // An older echo must not replace newer typing or active IME composition.
-        val preserveNativeInput = acknowledged >= 0 &&
-            (!selectionRequested || value.text != modelTitle || value.composition != null)
-        // Caret-only echoes preserve newer native selection; explicit requests change selectionRevision.
-        if (!preserveNativeInput && (blockChanged || selectionRequested || titleChanged)) {
+        val hasNewerInput = selectionRequested && !blockChanged && value.let {
+            it.text != modelTitle || it.composition != null
+        }
+        // A structural acknowledgement can change only the revision after the new block
+        // is already accepting input. A caret request must not replace that text.
+        val preserveNativeInput = acknowledged >= 0 && (!selectionRequested || hasNewerInput)
+        if (!preserveNativeInput && (blockChanged || titleChanged || (selectionRequested && !hasNewerInput))) {
             if (titleChanged) publishedTitles.clear()
+            publishedInput = null
             applyingModel = true
-            debounceSeq++
+            cancelDebounce()
             val offset = modelCaret.coerceIn(0, modelTitle.length)
             applyNativeValue(TextFieldValue(modelTitle, TextRange(offset)))
             applyingModel = false
         }
     }
+    val visibleBlockId = if (composingAcrossHandoff) blockId else rememberedBlockId
 
-    LaunchedEffect(focusEnabled) { if (focusEnabled) focusRequester.requestFocus() }
-    // Debounced text-change emission, cancelled by the next edit.
-    LaunchedEffect(debounceSeq) {
-        if (debounceSeq == 0 || awaitingHandoff || value.composition != null) return@LaunchedEffect
-        delay(80)
-        val title = value.text
-        publishedTitles.add(title)
-        context.emit(
-            "text-change",
-            "title" to title,
-            "caret-utf16-offset" to caretOffset(value, title),
-        )
+    fun publishInput(input: TextFieldValue, composing: Boolean) {
+        val title = input.text
+        val caret = caretOffset(input, title)
+        val published = Triple(title, caret, composing)
+        if (published == publishedInput ||
+            (composing && publishedInput == Triple(title, caret, false)) ||
+            (title == modelTitle && publishedInput == null)
+        ) return
+        if (publishedTitles.lastOrNull() != title) publishedTitles.add(title)
+        publishedInput = published
+        context.emit(if (composing) "composing-text-change" else "text-change",
+            "title" to title, "caret-utf16-offset" to caret)
+    }
+
+    fun scheduleDebounce() {
+        debounceJob?.cancel()
+        if (awaitingHandoff || !focusEnabled) {
+            debounceJob = null
+            return
+        }
+        debounceJob = pasteScope.launch {
+            delay(80)
+            if (awaitingHandoff || !focusEnabled) return@launch
+            val input = value
+            publishInput(input, composing = input.composition != null)
+        }
+    }
+
+    LaunchedEffect(focusEnabled) {
+        if (focusEnabled) focusRequester.requestFocus()
+        else cancelDebounce()
+    }
+    // When the system dismisses the IME while this editor still owns focus,
+    // end the editing session so the editor toolbar doesn't stay orphaned.
+    // Only fire after the IME was actually shown for this editor — with a
+    // hardware keyboard it is never visible.
+    val imeVisible = WindowInsets.isImeVisible
+    var imeWasVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(focusEnabled, imeVisible) {
+        if (imeVisible) {
+            imeWasVisible = true
+            return@LaunchedEffect
+        }
+        if (!focusEnabled || !imeWasVisible) return@LaunchedEffect
+        delay(300)
+        if (imeWasVisible) {
+            imeWasVisible = false
+            context.emit("ime-dismissed")
+        }
     }
     val inputOwner = remember { Any() }
     SideEffect {
+        if (needsDebounceAfterReconcile) scheduleDebounce()
         if (focusEnabled) NativeEditorInput.register(inputOwner) {
-            if (!awaitingHandoff && value.text != modelTitle && value.text != publishedTitles.lastOrNull()) {
-                debounceSeq++
-                publishedTitles.add(value.text)
-                context.emit("text-change", "title" to value.text,
-                    "caret-utf16-offset" to caretOffset(value, value.text))
+            if (!awaitingHandoff) {
+                cancelDebounce()
+                publishInput(value, composing = false)
             }
         } else NativeEditorInput.unregister(inputOwner)
     }
     DisposableEffect(Unit) {
         onDispose {
-            debounceSeq++
+            cancelDebounce()
             NativeEditorInput.unregister(inputOwner)
         }
     }
@@ -272,7 +372,7 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
             handoffSegments.addLast(PendingEditorInput(value.text, value.selection.start))
             return
         }
-        debounceSeq++
+        cancelDebounce()
         publishedTitles.add(title)
         awaitingHandoff = true
         handoffRevision = selectionRevision
@@ -286,6 +386,40 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
         submitReturn(value.text.removeRange(start, end), start)
     }
 
+    fun commitComposition(): Boolean {
+        val current = value
+        if (current.composition == null) return false
+        val committed = current.copy(composition = null)
+        capturePendingInput(committed)
+        applyNativeValue(committed)
+        if (!awaitingHandoff) scheduleDebounce()
+        return true
+    }
+
+    // Gboard can mark an existing word as composing without changing the text.
+    fun hasUnconfirmedComposition(): Boolean {
+        val current = value
+        return current.composition != null && current.text != (compositionStartText ?: observedValue.text)
+    }
+
+    fun handleEnter(event: ComposeKeyEvent): Boolean {
+        if (event.key != Key.Enter && event.key != Key.NumPadEnter) return false
+        if (event.type != KeyEventType.KeyDown) return false
+        if (multiline && !event.isShiftPressed) return false
+        val hasUnconfirmedText = hasUnconfirmedComposition()
+        if (commitComposition() && hasUnconfirmedText) return true
+        if (!event.isShiftPressed || code && multiline) {
+            returnAtSelection()
+        } else {
+            val start = value.selection.min.coerceIn(0, value.text.length)
+            val end = value.selection.max.coerceIn(start, value.text.length)
+            val next = TextFieldValue(value.text.replaceRange(start, end, "\n"), TextRange(start + 1))
+            if (awaitingHandoff) capturePendingInput(next) else scheduleDebounce()
+            applyNativeValue(next)
+        }
+        return true
+    }
+
     fun emitStructuralBackspace() {
         context.emit(
             "backspace",
@@ -297,6 +431,8 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
     fun acceptValue(incoming: TextFieldValue) {
             if (incoming == observedValue) return
             val prior = observedValue
+            if (incoming.composition == null) compositionStartText = null
+            else if (compositionStartText == null) compositionStartText = prior.text
             if (awaitingHandoff) {
                 val priorText = prior.text
                 var prefix = 0
@@ -306,7 +442,7 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
                     priorText[priorText.lastIndex - suffix] == incoming.text[incoming.text.lastIndex - suffix]) suffix++
                 val inserted = incoming.text.substring(prefix, incoming.text.length - suffix)
                 val removed = priorText.length - prefix - suffix
-                if (inserted == "\n" && removed == 0) {
+                if (incoming.composition == null && inserted == "\n" && removed == 0) {
                     submitReturn(priorText, prefix)
                     return
                 }
@@ -333,15 +469,17 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
             observedValue = next
             value = next
 
-            if (!textChanged && next.selection != prior.selection && next.selection.start >= 0) {
-                context.emit(
-                    "caret-change",
-                    "caret-utf16-offset" to next.selection.start,
-                )
-                return
-            }
+            if (!focusEnabled) return
             if (!textChanged) {
-                if (prior.composition != null && next.composition == null) debounceSeq++
+                if (prior.composition != next.composition ||
+                    (next.selection != prior.selection &&
+                        (next.composition != null || next.text != (publishedInput?.first ?: modelTitle)))
+                ) {
+                    scheduleDebounce()
+                } else if (next.selection != prior.selection && next.selection.start >= 0) {
+                    publishedInput = Triple(next.text, next.selection.start, false)
+                    context.emit("caret-change", "caret-utf16-offset" to next.selection.start)
+                }
                 return
             }
 
@@ -362,7 +500,7 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
                         previousSelection.max,
                         "\n",
                     ) == title
-            if (!multiline && (singleInsertion || replacedSelection)) {
+            if (!multiline && next.composition == null && (singleInsertion || replacedSelection)) {
                 val splitAt = if (replacedSelection) previousSelection.min else newline
                 val submitted = title.removeRange(splitAt, splitAt + 1)
                 val submittedCaret = splitAt.coerceIn(0, submitted.length)
@@ -371,13 +509,46 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
                 applyingModel = false
                 submitReturn(submitted, submittedCaret)
             } else {
-                debounceSeq++ // schedule text-change
+                scheduleDebounce() // schedule text-change
             }
     }
 
     fun submitPaste() {
+        val images = AndroidBlockClipboard.imageUris(androidContext, clipboard.primaryClip)
+        if (images.isNotEmpty()) {
+            val importer = importPastedImage ?: return
+            if (importingImages || awaitingHandoff) return
+            importingImages = true
+            pasteScope.launch {
+                val assets = mutableListOf<JSONObject>()
+                var handedOff = false
+                try {
+                    for (uri in images) assets.add(importer(uri))
+                    if (latestBlockId == blockId && latestSelectionRevision == selectionRevision && !awaitingHandoff) {
+                        val payload = JSONObject().put("assets", JSONArray(assets))
+                            .put("targetBlockId", blockId).put("beforeTitle", value.text)
+                            .put("selectionStart", value.selection.min)
+                            .put("selectionLength", value.selection.max - value.selection.min)
+                        cancelDebounce()
+                        handoffRevision = selectionRevision
+                        awaitingHandoff = true
+                        handoffSegments.addLast(PendingEditorInput(value.text, value.selection.start))
+                        context.emit("paste-content", "value" to payload.toString())
+                        handedOff = true
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    LogseqDialogs.notifyError(error.message ?: "The image could not be pasted")
+                } finally {
+                    if (!handedOff) assets.forEach { File(it.getString("localPath")).delete() }
+                    importingImages = false
+                }
+            }
+            return
+        }
         capturePendingInput(value)
-        val payload = com.logseq.logseq.AndroidBlockClipboard.content(androidContext, value.text,
+        val payload = AndroidBlockClipboard.content(androidContext, value.text,
             value.selection.min, value.selection.max - value.selection.min) ?: return
         val plain = org.json.JSONObject(payload).getString("plainText")
             .replace("\r\n", "\n").replace('\r', '\n')
@@ -385,7 +556,7 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
         val end = value.selection.max.coerceIn(start, value.text.length)
         value = TextFieldValue(value.text.replaceRange(start, end, plain), TextRange(start + plain.length))
         observedValue = value
-        debounceSeq++
+        cancelDebounce()
         if (awaitingHandoff) {
             queuedHandoffs.addLast(EditorHandoff.Paste(payload))
             handoffSegments.addLast(PendingEditorInput(value.text, value.selection.start))
@@ -401,13 +572,14 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
         snapshotFlow { nativeValue.read() }
             .collect { onNativeChange(it) }
     }
-    val completionToolbar = remember(nativeToolbar, value, selectionRevision) {
+    val onSubmitPaste by rememberUpdatedState(::submitPaste)
+    val completionToolbar = remember(nativeToolbar) {
         object : TextToolbar {
             override val status get() = nativeToolbar.status
             override fun hide() = nativeToolbar.hide()
             override fun showMenu(rect: Rect, onCopyRequested: (() -> Unit)?, onPasteRequested: (() -> Unit)?,
                 onCutRequested: (() -> Unit)?, onSelectAllRequested: (() -> Unit)?) {
-                nativeToolbar.showMenu(rect, onCopyRequested, onPasteRequested?.let { { submitPaste() } },
+                nativeToolbar.showMenu(rect, onCopyRequested, onPasteRequested?.let { { onSubmitPaste() } },
                     onCutRequested, onSelectAllRequested)
             }
         }
@@ -415,9 +587,13 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
 
     CompositionLocalProvider(LocalTextToolbar provides completionToolbar) {
     Box(if (code) Modifier.background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
-        .padding(12.dp).testTag("outliner.code-editor.$rememberedBlockId") else Modifier) {
-    val highlighted = if (code) rememberHighlightedCode(retainedReturn?.title ?: value.text, codeLanguage) else null
+        .padding(12.dp).testTag("outliner.code-editor.$visibleBlockId") else Modifier) {
+    val highlighted = if (code) {
+        val displayTitle = if (composingAcrossHandoff) value.text else retainedReturn?.title ?: value.text
+        rememberHighlightedCode(displayTitle, codeLanguage)
+    } else null
     val highlightedState = rememberUpdatedState(highlighted)
+    val hideHandoffPrefix = rememberUpdatedState(composingAcrossHandoff)
     val inputTransformation = remember {
         InputTransformation {
             val boundary = nativeValue.prefix.length
@@ -431,10 +607,18 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
     }
     val outputTransformation = remember {
         OutputTransformation {
-            // Buffer edits to the next block while displaying the source row.
-            retainedReturn?.let { source ->
-                if (asCharSequence().toString() != source.title) {
-                    replace(source.caret, length, source.title.drop(source.caret))
+            if (hideHandoffPrefix.value) {
+                // Keep the source prefix in the IME buffer, outside its composing range.
+                replace(0, minOf(nativeValue.prefix.length, length), "")
+            } else {
+                // Buffer edits to the next block while displaying the source row.
+                retainedReturn?.let { source ->
+                    val current = asCharSequence()
+                    if (!current.contentEquals(source.title)) {
+                        // Compose can transform a proposed edit before the input filter rejects it.
+                        val preserved = if (current.startsWith(source.title.take(source.caret))) source.caret else 0
+                        replace(preserved, length, source.title.drop(preserved))
+                    }
                 }
             }
             val styled = highlightedState.value
@@ -443,51 +627,65 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
             }
         }
     }
+    OutlinerTextInput(
+        state = fieldState,
+        multiline = multiline,
+        prefixLength = { nativeValue.prefix.length },
+        prefixHidden = { hideHandoffPrefix.value },
+        onEmptyBlockBackspace = {
+            if (awaitingHandoff) {
+                false
+            } else {
+                emitStructuralBackspace()
+                true
+            }
+        },
+    ) {
     BasicTextField(
         state = fieldState,
+        enabled = focusEnabled,
         inputTransformation = inputTransformation,
         outputTransformation = outputTransformation,
         modifier = Modifier
             .fillMaxWidth()
             .appendTextContextMenuComponents {
                 val clip = clipboard.primaryClip
-                val text = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(androidContext)?.toString() else null
-                if (text != null) item(pasteKey, pasteLabel) {
+                if (clip != null && clip.itemCount > 0 &&
+                    (clip.description.hasMimeType("image/*") || clip.getItemAt(0).coerceToText(androidContext) != null)
+                ) item(pasteKey, pasteLabel) {
                     submitPaste()
                     close()
                 }
             }
             .filterTextContextMenuComponents { it.key != TextContextMenuKeys.PasteKey }
             .focusRequester(focusRequester)
-            .testTag("field.outliner.block.$rememberedBlockId")
+            .testTag("field.outliner.block.$visibleBlockId")
             .semantics { testTagsAsResourceId = true }
+            .onPreInterceptKeyBeforeSoftKeyboard { event ->
+                if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreInterceptKeyBeforeSoftKeyboard false
+                when (event.type) {
+                    KeyEventType.KeyDown -> {
+                        // Give the IME the whole key press when it can confirm a candidate.
+                        val canIntercept = if (event.nativeKeyEvent.repeatCount == 0) {
+                            preImeEnterKeys.remove(event.key)
+                            !hasUnconfirmedComposition()
+                        } else event.key in preImeEnterKeys
+                        (canIntercept && handleEnter(event)).also { handled ->
+                            if (handled) preImeEnterKeys.add(event.key)
+                        }
+                    }
+                    KeyEventType.KeyUp -> preImeEnterKeys.remove(event.key)
+                    else -> false
+                }
+            }
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown &&
                     ((event.key == Key.V && event.isCtrlPressed) || (event.key == Key.Insert && event.isShiftPressed))) {
                     submitPaste()
                     return@onPreviewKeyEvent true
                 }
-                if (event.type == KeyEventType.KeyDown && event.key == Key.Enter && event.isShiftPressed) {
-                    if (code && multiline) {
-                        returnAtSelection()
-                        return@onPreviewKeyEvent true
-                    }
-                    val start = value.selection.min.coerceIn(0, value.text.length)
-                    val end = value.selection.max.coerceIn(start, value.text.length)
-                    val title = value.text.replaceRange(start, end, "\n")
-                    val next = TextFieldValue(title, TextRange(start + 1))
-                    if (awaitingHandoff) {
-                        capturePendingInput(next)
-                    } else {
-                        debounceSeq++
-                    }
-                    applyNativeValue(next)
-                    true
-                } else if (!multiline && event.type == KeyEventType.KeyDown && event.key == Key.Enter) {
-                    // Handle hardware Enter before the IME can batch several keys into pasted text.
-                    returnAtSelection()
-                    true
-                } else if (event.type == KeyEventType.KeyDown &&
+                if (handleEnter(event)) return@onPreviewKeyEvent true
+                if (event.type == KeyEventType.KeyDown &&
                     event.key == Key.Backspace &&
                     value.selection.collapsed &&
                     value.selection.start == 0
@@ -508,10 +706,227 @@ internal fun OutlinerEditor(context: LuiExtensionContext) {
             autoCorrectEnabled = if (code) false else null,
             imeAction = if (multiline) ImeAction.Default else ImeAction.Next,
         ),
-        onKeyboardAction = { returnAtSelection() },
+        onKeyboardAction = {
+            // In an ordinary block, Next submits even if the IME is still composing.
+            if (!multiline || !commitComposition()) returnAtSelection()
+        },
     )
     }
     }
+    }
+}
+
+private class BatchedBackspace(private val text: CharSequence) {
+    var caret = text.length
+        private set
+    var removeEmptyBlock = false
+        private set
+
+    fun deleteBackward(length: Int, codePoints: Boolean) {
+        // A delete that consumes the last character is different from one on an empty block.
+        if (caret == 0) {
+            if (length == 1) removeEmptyBlock = true
+            return
+        }
+        if (codePoints) {
+            repeat(length) {
+                if (caret == 0) return
+                caret -= Character.charCount(Character.codePointBefore(text, caret))
+            }
+        } else {
+            caret = (caret - length).coerceAtLeast(0)
+        }
+    }
+}
+
+private enum class BatchComposition {
+    Unchanged,
+    FinishPending,
+    Edited,
+}
+
+@Composable
+private fun OutlinerTextInput(
+    state: TextFieldState,
+    multiline: Boolean,
+    prefixLength: () -> Int,
+    prefixHidden: () -> Boolean,
+    onEmptyBlockBackspace: () -> Boolean,
+    content: @Composable () -> Unit,
+) {
+    val acceptsNewlines = rememberUpdatedState(multiline)
+    val handoffPrefixLength = rememberUpdatedState(prefixLength)
+    val hidesHandoffPrefix = rememberUpdatedState(prefixHidden)
+    val emptyBlockBackspace = rememberUpdatedState(onEmptyBlockBackspace)
+    val interceptor = remember(state) {
+        PlatformTextInputInterceptor { request, next ->
+            next.startInputMethod(PlatformTextInputMethodRequest { attributes ->
+                val connection = request.createInputConnection(attributes)
+                object : InputConnectionWrapper(connection, false) {
+                    private var batchDepth = 0
+                    private val inBatch get() = batchDepth > 0
+                    private var batchComposition = BatchComposition.Unchanged
+                    private var batchedBackspace: BatchedBackspace? = null
+
+                    override fun beginBatchEdit(): Boolean = super.beginBatchEdit().also { began ->
+                        if (!began) return@also
+                        batchDepth++
+                        if (batchDepth == 1) {
+                            val text = state.text
+                            if (state.selection == TextRange(text.length) && state.composition == null) {
+                                batchedBackspace = BatchedBackspace(text)
+                            }
+                        }
+                    }
+
+                    override fun endBatchEdit(): Boolean {
+                        if (!inBatch) return super.endBatchEdit()
+                        if (batchDepth == 1) beforeCompositionEdit()
+                        val nested = super.endBatchEdit()
+                        batchDepth--
+                        if (!inBatch) {
+                            val shouldRemoveBlock = batchedBackspace?.removeEmptyBlock == true && state.text.isEmpty()
+                            batchComposition = BatchComposition.Unchanged
+                            batchedBackspace = null
+                            if (shouldRemoveBlock) emptyBlockBackspace.value()
+                        }
+                        return nested
+                    }
+
+                    private fun beforeCompositionEdit() {
+                        if (batchComposition == BatchComposition.FinishPending) super.finishComposingText()
+                        if (inBatch) batchComposition = BatchComposition.Edited
+                    }
+
+                    private inline fun otherEdit(action: () -> Boolean): Boolean {
+                        batchedBackspace = null
+                        beforeCompositionEdit()
+                        return action()
+                    }
+
+                    private fun handleBackspace(beforeLength: Int, afterLength: Int, codePoints: Boolean): Boolean {
+                        if (!inBatch) {
+                            return beforeLength == 1 && afterLength == 0 && state.text.isEmpty() &&
+                                emptyBlockBackspace.value()
+                        }
+                        beforeCompositionEdit()
+                        // Track consecutive backward deletes against the buffer at the start of
+                        // the batch. Compose applies the actual text edits when the batch ends.
+                        if (afterLength == 0 && beforeLength >= 0) {
+                            batchedBackspace?.deleteBackward(beforeLength, codePoints)
+                        } else {
+                            batchedBackspace = null
+                        }
+                        return false
+                    }
+
+                    override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
+                        handleBackspace(beforeLength, afterLength, codePoints = false) ||
+                            super.deleteSurroundingText(beforeLength, afterLength)
+
+                    override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
+                        handleBackspace(beforeLength, afterLength, codePoints = true) ||
+                            super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+
+                    // A newline from the IME is another form of the Enter key.
+                    private fun handleCommittedText(text: CharSequence?): Boolean? {
+                        if (text?.contentEquals("\n") != true) return null
+                        if (state.composition != null) return finishComposingText()
+                        if (acceptsNewlines.value) return null
+                        return performEditorAction(EditorInfo.IME_ACTION_NEXT)
+                    }
+
+                    override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean = otherEdit {
+                        handleCommittedText(text) ?: super.commitText(text, newCursorPosition)
+                    }
+
+                    @RequiresApi(33)
+                    override fun commitText(text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?): Boolean = otherEdit {
+                        handleCommittedText(text) ?: super.commitText(text, newCursorPosition, textAttribute)
+                    }
+
+                    override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean = otherEdit {
+                        super.setComposingText(text, newCursorPosition)
+                    }
+
+                    @RequiresApi(33)
+                    override fun setComposingText(text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?): Boolean = otherEdit {
+                        super.setComposingText(text, newCursorPosition, textAttribute)
+                    }
+
+                    override fun finishComposingText(): Boolean {
+                        if (inBatch && batchComposition != BatchComposition.Edited &&
+                            hidesHandoffPrefix.value() && state.composition != null
+                        ) {
+                            // An IME can finish and reopen the same candidate in one transaction.
+                            batchComposition = BatchComposition.FinishPending
+                            return true
+                        }
+                        beforeCompositionEdit()
+                        return super.finishComposingText()
+                    }
+
+                    @RequiresApi(34)
+                    override fun replaceText(
+                        start: Int, end: Int, text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?,
+                    ): Boolean = otherEdit {
+                        super.replaceText(start, end, text, newCursorPosition, textAttribute)
+                    }
+
+                    override fun setSelection(start: Int, end: Int): Boolean {
+                        // The queued deletes have already moved the tracked caret.
+                        if (start != end || start != batchedBackspace?.caret) batchedBackspace = null
+                        return super.setSelection(start, end)
+                    }
+
+                    private fun updateComposingRegion(
+                        start: Int, end: Int, update: (Int, Int) -> Boolean,
+                    ): Boolean {
+                        val offset = handoffPrefixLength.value()
+                        val hidden = hidesHandoffPrefix.value()
+                        val composition = state.composition
+                        // Remapping visible offset zero could expand the existing region over the hidden prefix.
+                        // The current range is usable until an earlier edit can change composition.
+                        if (batchComposition != BatchComposition.Edited && hidden && composition != null &&
+                            composition.min - offset == minOf(start, end) &&
+                            composition.max - offset == maxOf(start, end)
+                        ) {
+                            batchedBackspace = null
+                            // Reopening the same range cancels a deferred finish in this batch.
+                            batchComposition = BatchComposition.Unchanged
+                            return true
+                        }
+                        val boundary = if (hidden) 0 else offset
+                        return otherEdit { update(maxOf(start, boundary), maxOf(end, boundary)) }
+                    }
+
+                    override fun setComposingRegion(start: Int, end: Int): Boolean =
+                        updateComposingRegion(start, end) { boundedStart, boundedEnd ->
+                            super.setComposingRegion(boundedStart, boundedEnd)
+                        }
+
+                    @RequiresApi(33)
+                    override fun setComposingRegion(start: Int, end: Int, textAttribute: TextAttribute?): Boolean =
+                        updateComposingRegion(start, end) { boundedStart, boundedEnd ->
+                            super.setComposingRegion(boundedStart, boundedEnd, textAttribute)
+                        }
+
+                    override fun performEditorAction(editorAction: Int): Boolean = otherEdit {
+                        super.performEditorAction(editorAction)
+                    }
+
+                    override fun performContextMenuAction(id: Int): Boolean = otherEdit {
+                        super.performContextMenuAction(id)
+                    }
+
+                    override fun sendKeyEvent(event: KeyEvent): Boolean = otherEdit {
+                        super.sendKeyEvent(event)
+                    }
+                }
+            })
+        }
+    }
+    InterceptPlatformTextInput(interceptor, content)
 }
 
 private fun caretOffset(value: TextFieldValue, text: String): Int =

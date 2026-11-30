@@ -131,9 +131,21 @@ let native_session_roundtrip_preserves_assets_and_returns_home () =
       app_navigation_path = [ Model.NodeRoute "page-a" ];
       search_navigation_path = [ Model.NodeRoute "block-b" ] }
   in
-  let saved =
-    Native_bridge.encode_ui_session (Model.ui_session original)
-  in
+  let defaults = Model.default_tasks_view in
+  let selected_tab = Model.update original (Model.SetTasksView { defaults with tab = Model.TasksUpcoming }) in
+  Test_util.check_eq ~msg:"switching Tasks tabs is transient" selected_tab.pending_effects [];
+  let preferences = {
+    Model.tab = Model.TasksUpcoming;
+    group_by_page = false; sort_tasks = Model.DeadlineDate; sort_pages = Model.PageCreated;
+    compact = true; show_completed = false; show_past = false;
+    lookback = Journal_task_dates.OneYear;
+  } in
+  let original = Model.update {selected_tab with notifications_recent_only = false}
+    (Model.SetTasksView preferences) in
+  let saved = match original.pending_effects with
+    | [Model.PersistUISessionEffect (_, session);
+       Model.NodePropertyEffect (_, "journal-tasks.refresh", _)] -> Native_bridge.encode_ui_session session
+    | _ -> Alcotest.fail "Changing Tasks display preferences must save them immediately" in
   ignore (Native_bridge.initialize 2 2 3);
   Fun.protect
     ~finally:(fun () -> ignore (Native_bridge.dispose ()))
@@ -141,6 +153,10 @@ let native_session_roundtrip_preserves_assets_and_returns_home () =
        ignore (Native_bridge.apply_response graph_response);
        ignore
          (Native_bridge.apply_host_update "restore-ui-session" saved);
+       let current = App.model (Native_bridge.app ()) in
+       Test_util.check_eq ~msg:"Tasks preferences survive relaunch while the tab is transient"
+         current.tasks_view { preferences with tab = Model.TasksToday };
+       Test_util.check ~msg:"The notification filter survives relaunch" (not current.notifications_recent_only);
        ignore (Native_bridge.apply_host_update "save-ui-session" "null");
        let expected = { (Model.ui_session original) with
          composer_expanded = false; search_open = false; query = "";
@@ -148,6 +164,33 @@ let native_session_roundtrip_preserves_assets_and_returns_home () =
        Test_util.check_eq
          (Json.from_string (Native_bridge.encode_ui_session expected))
          (Json.from_string (persisted_session 8)))
+
+let reaction_picker_preserves_account_recency_and_canonical_ids () =
+  let account id = `Assoc ["account", `String id] in
+  let current = { (Model.initial ()) with selected_graph_id = Some "local";
+    collaboration = account "alice" } in
+  let choose current emoji =
+    Model.update (Model.update current (Model.OpenReactionPicker ("block-a", [])))
+      (Model.ChooseDiscussionReaction ("block-a", emoji)) in
+  let current = choose (choose (choose current "heart") "rocket") "heart" in
+  Test_util.check_eq current.reaction_picker None;
+  Test_util.check_eq (Model.recent_reaction_ids current) ["heart"; "rocket"];
+  let ids entries = List.map (fun (emoji : Reaction_emoji.emoji) -> emoji.id) entries in
+  Test_util.check_eq (ids (Reaction_emoji.quick ~limit:3 (Model.recent_reaction_ids current)))
+    ["heart"; "rocket"; "+1"];
+  Test_util.check_eq (Node_presentation.reaction_emoji "thumbsup") "👍";
+  Test_util.check_eq (Node_presentation.reaction_emoji "rocket") "🚀";
+  Test_util.check_eq ~msg:"search ranks the exact ID before keyword matches"
+    (List.hd (ids (Reaction_emoji.search "rocket"))) "rocket";
+  let session = Model.ui_session current |> Native_bridge.encode_ui_session in
+  ignore (Native_bridge.initialize 2 2 3);
+  Fun.protect ~finally:(fun () -> ignore (Native_bridge.dispose ())) (fun () ->
+    ignore (Native_bridge.apply_response graph_response);
+    ignore (Native_bridge.apply_host_update "restore-ui-session" session);
+    let restored = App.model (Native_bridge.app ()) in
+    Test_util.check_eq (Model.recent_reaction_ids {restored with collaboration = account "alice"})
+      ["heart"; "rocket"];
+    Test_util.check_eq (Model.recent_reaction_ids {restored with collaboration = account "bob"}) [])
 
 let quick_actions_clear_selection_before_opening_native_recorder () =
   List.iter
@@ -216,6 +259,36 @@ let autocomplete_debounces_queries_but_flushes_before_structural_actions () =
     let enter = take_effect () in
     Test_util.check_eq (string_member "kind" enter) (Some "return-outliner-editor"))
 
+let enter_publishes_the_new_editor_with_its_acknowledgement () =
+  ignore (Native_bridge.initialize 3 4 3);
+  Fun.protect ~finally:(fun () -> ignore (Native_bridge.dispose ())) (fun () ->
+    let snapshot editing rows =
+      Printf.sprintf
+        {|{"ok":true,"result":{"selectedGraphId":"local","outlinerRows":%s,"outlinerState":{"editing":{"uuid":"%s","title":"","caretUTF16Offset":0}}}}|}
+        rows editing in
+    let old_row = {|{"block":{"uuid":"old","title":""},"depth":0}|} in
+    let new_row = {|{"block":{"uuid":"new","title":""},"depth":0}|} in
+    ignore (Native_bridge.apply_response (snapshot "old" ("[" ^ old_row ^ "]")));
+    ignore (Native_bridge.flush_action (Model.ReturnOutlinerEditor ("old", "", 0)));
+    let enqueued = (App.model (Native_bridge.app ())).Model.pending_effects in
+    let id = List.find_map (function Model.ReturnOutlinerEditorEffect (id, _, _, _) -> Some id | _ -> None) enqueued
+      |> Option.get in
+    ignore (Native_bridge.flush_action (Model.DequeueEffect id));
+    let patch = Native_bridge.complete_effect_with_response id
+      (snapshot "new" ("[" ^ old_row ^ "," ^ new_row ^ "]")) in
+    let current = App.model (Native_bridge.app ()) in
+    Test_util.check_eq current.Model.outliner_selection_revision 1;
+    Test_util.check_eq (Option.map (fun editing -> editing.Model.editing_uuid) current.outliner_editing) (Some "new");
+    Test_util.check ~msg:"the return is acknowledged" (not (List.exists (fun eff -> Model.effect_id eff = id) current.in_flight_effects));
+    Test_util.check ~msg:"the focus and selection revision are published" (patch <> "");
+    let open Lui_protocol in
+    let patch = Lui_wire.decode_batch patch in
+    Test_util.check ~msg:"the patch sets the editor focus and revision together"
+      (List.exists (function
+        | SetExtensionProp (node, "block-id", StringValue "new") ->
+          List.mem (SetExtensionProp (node, "selection-revision", IntValue 1)) patch.ops
+        | _ -> false) patch.ops))
+
 let viewport_hydration_does_not_bypass_the_query_debounce () =
   ignore (Native_bridge.initialize 2 2 3);
   Fun.protect ~finally:(fun () -> ignore (Native_bridge.dispose ())) (fun () ->
@@ -270,11 +343,15 @@ let cases =
     Test_util.case
       "native session roundtrip preserves assets and returns home"
       native_session_roundtrip_preserves_assets_and_returns_home;
+    Alcotest.test_case "Reaction recency persists per account" `Quick
+      reaction_picker_preserves_account_recency_and_canonical_ids;
     Test_util.case "quick actions clear selection before opening native recorder"
       quick_actions_clear_selection_before_opening_native_recorder;
     Test_util.case "search waits 200ms and dispatches only the latest input"
       search_queries_wait_200ms_and_only_dispatch_the_latest_input;
     Test_util.case "autocomplete debounces queries and flushes before structural actions"
       autocomplete_debounces_queries_but_flushes_before_structural_actions;
+    Test_util.case "enter publishes the new editor with its acknowledgement"
+      enter_publishes_the_new_editor_with_its_acknowledgement;
     Test_util.case "viewport hydration does not bypass the query debounce"
       viewport_hydration_does_not_bypass_the_query_debounce ]

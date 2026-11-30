@@ -29,19 +29,38 @@ let attachment_picker_items item model_source context send =
     ] in
   if Lui_ui.host context = KotlinHost then items else List.rev items
 
-let composer_attachment_button model_source (context : Lui_ui.ui_context) send : t =
+let composer_default_action_foreground = "border"
+
+let uses_ios_composer_controls context =
+  Lui_ui.platform context = IOS && Lui_ui.host context = SwiftUIHost
+
+let composer_action_foreground context =
+  match Lui_ui.host context with
+  | KotlinHost -> "muted-foreground"
+  | SwiftUIHost when Lui_ui.platform context = IOS -> "muted-foreground"
+  | _ -> composer_default_action_foreground
+
+let composer_attachment_control ?(width = 32) ?(height = 44) ?size
+    ?(foreground = composer_default_action_foreground) ?(identifier = "button.attachment")
+    model_source (context : Lui_ui.ui_context) send : t =
   if Lui_ui.host context = KotlinHost then
     let item ~icon ~accessibility_identifier ~text ~on_press children =
       dropdown_menu_item ~icon ~accessibility_identifier ~text ~on_press children in
-    menu_trigger ~icon:(`app "composer-add") ~label:(View_base.tr (Signal.sample model_source) "Add attachment")
-      ~accessibility_identifier:"button.attachment"
+    menu_trigger ~icon:(`app "composer-add") ~foreground
+      ~label:(View_base.tr (Signal.sample model_source) "Add attachment")
+      ~accessibility_identifier:identifier
       (dropdown_menu (attachment_picker_items item model_source context send))
   else
     let item ~icon ~accessibility_identifier ~text ~on_press _ =
       context_menu_item ~icon ~accessibility_identifier ~text ~on_press () in
-    icon_button ~icon:(`app "composer-add") ~variant:`ghost ~width:32 ~height:44
-      ~label:(View_base.tr (Signal.sample model_source) "Add attachment") ~accessibility_identifier:"button.attachment"
+    icon_button ~icon:(`app "composer-add") ~variant:`ghost ~width ~height ~foreground
+      ?size
+      ~label:(View_base.tr (Signal.sample model_source) "Add attachment") ~accessibility_identifier:identifier
       [context_menu (attachment_picker_items item model_source context send)]
+
+let composer_attachment_button model_source context send =
+  composer_attachment_control ~foreground:(composer_action_foreground context)
+    ?size:(if Lui_ui.platform context = IOS then Some `sm else None) model_source context send
 
 let composer_asset_preview (context : Lui_ui.ui_context) asset_source : t =
   let asset = Signal.sample asset_source in
@@ -57,29 +76,36 @@ let composer_asset_preview (context : Lui_ui.ui_context) asset_source : t =
         text ~value:title ~style_class:"caption line-clamp-3" [] ]
 
 let composer_asset_view model_source (context : Lui_ui.ui_context) asset_source send : t =
-  let asset = Signal.sample asset_source in
+  let asset : Model.composer_asset = Signal.sample asset_source in
+  let label = View_base.tr (Signal.sample model_source) "Remove attachment" in
+  let remove () =
+    ignore (send (Model.RemoveComposerAsset (Signal.sample asset_source).uuid)) in
+  let preview = composer_asset_preview context asset_source in
+  let contents =
+    if uses_ios_composer_controls context then [
+      custom (fun context parent ->
+        let node = Lui_ui.extension context "composer-attachment-remove" in
+        Lui_ui.extension_property context node "label" (StringValue label);
+        Lui_ui.on_event context node (function
+          | ExtensionEvent (_, _, "remove", _) -> remove ()
+          | _ -> ());
+        ignore (mount context ~parent:node preview);
+        attach context parent node;
+        node);
+    ] else [
+      preview;
+      column ~width:128 ~height:128 ~padding:4 ~main:`start [
+        row ~main:`end_ ~height:24 [
+          icon_button ~icon:(`app "close") ~variant:`ghost ~size:`sm ~width:24
+            ~height:24 ~corner_radius:12 ~background:"muted-foreground" ~foreground:"white" ~label
+            ~accessibility_identifier:"composer.asset.remove" ~on_press:remove [];
+        ];
+        spacer ~grow:1.0 [];
+      ];
+    ] in
   stack ~width:128 ~height:128
     ~accessibility_identifier:(View_base.composer_asset_identifier asset)
-    [
-      composer_asset_preview context asset_source;
-      column ~width:128 ~height:128 ~padding:4 ~main:`start
-        [
-          row ~main:`end_ ~height:24
-            [
-              icon_button ~icon:(`app "close") ~variant:`ghost ~size:`sm ~width:24
-                ~height:24 ~corner_radius:12 ~background:"muted-foreground"
-                ~foreground:"white" ~label:(View_base.tr (Signal.sample model_source) "Remove attachment")
-                ~accessibility_identifier:"composer.asset.remove"
-                ~on_press:(fun _ ->
-                  ignore
-                    (send
-                       (Model.RemoveComposerAsset
-                          (Signal.sample asset_source).uuid)))
-                [];
-            ];
-          spacer ~grow:1.0 [];
-        ];
-    ]
+    contents
 
 let task_status_row model_source status_source send =
   let status = Signal.sample status_source in
@@ -112,53 +138,54 @@ let task_status_context_row model_source status_source send =
     ~accessibility_identifier:(View_base.task_status_identifier status)
     ~on_press:(fun () -> ignore (send (Model.ChooseTaskStatus (Signal.sample status_source).uuid))) ()
 
-let task_status_picker_items model_source send =
-    [
-      keyed_dropdown_menu_item
-        ~source:(reactive View_base.model_task_statuses model_source)
-        ~key:View_base.task_status_identifier ~cmp:compare
-        ~mount:(fun status_source -> task_status_row model_source status_source send);
-      if_dropdown_menu_item
-        ~test:(reactive View_base.task_status_selected_ model_source)
-        (dropdown_menu_item ~accessibility_identifier:"button.task-status.clear"
-          ~text:(View_base.tr (Signal.sample model_source) "Clear task status")
-          ~on_press:(press send Model.ClearTaskStatus) []);
-    ]
-
-let task_status_context_items model_source send =
-    [
-      keyed_context_menu_item
-        ~source:(reactive View_base.model_task_statuses model_source)
-        ~key:View_base.task_status_identifier ~cmp:compare
-        ~mount:(fun status_source -> task_status_context_row model_source status_source send);
-      if_context_menu_item
-        ~test:(reactive View_base.task_status_selected_ model_source)
-        (context_menu_item ~accessibility_identifier:"button.task-status.clear"
-          ~text:(View_base.tr (Signal.sample model_source) "Clear task status")
-          ~on_press:(press send Model.ClearTaskStatus) ());
-    ]
-
 let composer_task_status_button (context : Lui_ui.ui_context) model_source send : t =
-  let icon (current : Model.logseq_model) =
-    match current.selected_task_status with
-    | Some status ->
-      View_base.icon_of_wire_name (View_base.task_status_icon_name status)
-    | None -> `app "task-todo" in
-  let foreground (current : Model.logseq_model) =
-    match current.selected_task_status with
-    | Some status -> View_base.task_status_foreground status
-    | None -> "border" in
+  let selected =
+    Signal.map (fun (current : Model.logseq_model) -> current.selected_task_status <> None)
+      model_source in
+  let label = View_base.tr (Signal.sample model_source) "Task status" in
   if Lui_ui.host context = KotlinHost then
-    menu_trigger ~icon:(reactive icon model_source)
-      ~foreground:(reactive foreground model_source) ~label:(View_base.tr (Signal.sample model_source) "Task status")
-      ~accessibility_identifier:"button.task-status"
-      (dropdown_menu (task_status_picker_items model_source send))
+    custom (fun context parent ->
+      let node = Lui_ui.extension context "composer-task-toggle" in
+      Lui_ui.extension_property context node "label" (Lui_protocol.StringValue label);
+      Lui_ui.extension_property_signal context node "selected"
+        (Signal.map (fun value -> Lui_protocol.BoolValue value) selected);
+      Lui_ui.on_event context node (function
+        | Lui_protocol.ExtensionEvent (_, _, "press", _) -> ignore (send Model.ToggleComposerTodo)
+        | _ -> ());
+      attach context parent node;
+      node)
   else
-    icon_button ~icon:(reactive icon model_source)
-      ~variant:`ghost ~size:`icon ~width:32 ~height:44
-      ~foreground_signal:(Signal.map foreground model_source) ~label:(View_base.tr (Signal.sample model_source) "Task status")
+    let foreground (current : Model.logseq_model) =
+      match current.selected_task_status with
+      | Some _ when uses_ios_composer_controls context -> "link"
+      | Some status -> View_base.task_status_foreground status
+      | None -> composer_action_foreground context in
+    icon_button ~icon:(`app "toolbar-task") ~variant:`ghost ~width:32 ~height:44
+      ?size:(if Lui_ui.platform context = IOS then Some `sm else None)
+      ~foreground:(reactive foreground model_source) ~selected_signal:selected ~label
       ~accessibility_identifier:"button.task-status"
-      [context_menu (task_status_context_items model_source send)]
+      ~on_press:(press send Model.ToggleComposerTodo) []
+
+let composer_task_date_button (context : Lui_ui.ui_context) model_source send field : t =
+  let icon, label = if field = "scheduled" then "calendar", "Scheduled" else "deadline", "Deadline" in
+  let foreground (current : Model.logseq_model) =
+    if List.mem_assoc field current.composer_task_dates then "foreground"
+    else if uses_ios_composer_controls context && View_base.task_status_selected_ current then "link"
+    else composer_action_foreground context in
+  icon_button ~icon:(`app icon) ~variant:`ghost
+    ?size:(if Lui_ui.platform context = IOS then Some `sm else None)
+    ~width:(if Lui_ui.host context = KotlinHost then 48 else 32) ~height:44
+    ~foreground:(reactive foreground model_source)
+    ~label:(View_base.tr (Signal.sample model_source) label)
+    ~accessibility_identifier:("button.composer." ^ field)
+    ~on_press:(fun _ -> ignore (send (Model.OpenComposerTaskDate field))) []
+
+let composer_task_date_buttons context model_source send : t list =
+  let visible = Signal.map View_base.task_status_selected_ model_source in
+  let buttons = List.map (fun field ->
+    stack [composer_task_date_button context model_source send field]) ["scheduled"; "deadline"] in
+  if uses_ios_composer_controls context then List.map (if_ ~test:visible) buttons
+  else [if_ ~test:visible (row ~gap:8 ~cross:`center buttons)]
 
 let with_press handler (elem : t) : t =
  custom (fun context parent ->
@@ -167,18 +194,19 @@ let with_press handler (elem : t) : t =
   register_press context node handler;
   node)
 
-let composer_send_button model_source context ?send_icon send_disabled on_send : t =
+let composer_send_button model_source context ?send_icon
+    ~identifier ~label send_disabled on_send : t =
+  let label = View_base.tr (Signal.sample model_source) label in
   let android_icon = Option.value send_icon ~default:(`send : icon) in
   let apple_icon = Option.value send_icon ~default:(`arrow_up : icon) in
   if Lui_ui.platform context = Lui_protocol.AndroidOS then
     icon_button ~icon:android_icon ~variant:`primary ~size:`icon ~width:48 ~height:48
-      ~label:(View_base.tr (Signal.sample model_source) "Send")
-      ~accessibility_identifier:"button.send" ?disabled_signal:send_disabled
+      ~label ~accessibility_identifier:identifier ?disabled_signal:send_disabled
       ~on_press:on_send []
   else
     icon_button ~icon:apple_icon ~variant:`ghost ~width:36 ~height:36
-      ~background:"black" ~foreground:"white" ~corner_radius:18 ~label:(View_base.tr (Signal.sample model_source) "Send")
-      ~accessibility_identifier:"button.send" ?disabled_signal:send_disabled
+      ~background:"black" ~foreground:"white" ~corner_radius:18 ~label
+      ~accessibility_identifier:identifier ?disabled_signal:send_disabled
       ~on_press:on_send []
 
 let composer_tag_chips model_source send : t =
@@ -218,7 +246,8 @@ let composer_tag_picker model_source send : t =
               List.filter_map (function `String value -> Some value | _ -> None) values | _ -> [] in
             let selected = List.filter_map (fun uuid -> List.find_opt (fun (tag : Model.sidebar_page) -> tag.uuid = uuid) options)
               (strings "selectedValues") in
-            let created = List.map (fun title -> ({Model.uuid = "new:" ^ Dev_query.Unicode.lowercase title; title} : Model.sidebar_page))
+            let created = List.map (fun title ->
+              {Model.uuid = "new:" ^ Dev_query.Unicode.lowercase title; title; page_journal_day = None})
               (strings "newValues") in
             let seen = Hashtbl.create 8 in
             let tags = List.filter (fun (tag : Model.sidebar_page) ->
@@ -229,7 +258,9 @@ let composer_tag_picker model_source send : t =
 let composer_surface model_source ?key ?accessibility_identifier ?attachments ?tag_strip
     ?attachments_visible_signal ?(actions = []) ~placeholder ?label ?text
     ?text_signal ?(autofocus = false) ?autofocus_signal ?submit_on_enter
-    ?send_icon ?send_disabled_signal ?on_input ?on_submit ?on_send ?on_press ()
+    ?send_icon ?send_disabled_signal ?on_input ?on_submit ?on_send ?on_press
+    ?(field_identifier = "field.composer") ?(send_identifier = "button.send")
+    ?(send_label = "Send") ?(compact = false) ()
     : t =
  custom (fun context parent ->
   (* A tap gesture around the whole capsule competes with its native menus.
@@ -257,7 +288,7 @@ let composer_surface model_source ?key ?accessibility_identifier ?attachments ?t
     textarea ~min_height:36 ~style_class:"composer-input" ~placeholder
       ~label:(match label with Some value -> value | None -> placeholder)
       ?text ?text_signal ~autofocus ?submit_on_enter
-      ~accessibility_identifier:"field.composer" ?on_input ?on_submit []
+      ~accessibility_identifier:field_identifier ?on_input ?on_submit []
   in
   let field =
     match autofocus_signal with
@@ -265,15 +296,15 @@ let composer_surface model_source ?key ?accessibility_identifier ?attachments ?t
     | Some signal_ -> View_base.with_bool_prop_signal Lui_protocol.Autofocus signal_ field
   in
   let field = match tag_strip with None -> field | Some tags -> column ~gap:0 [field; tags] in
-  let send_button =
-    match on_send with
+  let send_button = match on_send with
     | None -> []
     | Some on_send ->
-      [ composer_send_button model_source context ?send_icon send_disabled_signal on_send ]
-  in
+      [composer_send_button model_source context ?send_icon ~identifier:send_identifier
+        ~label:send_label send_disabled_signal on_send] in
+  let grow = if compact then None else Some 1.0 in
   let surface =
     if Lui_ui.host context = KotlinHost then
-      column ?key ?accessibility_identifier ~grow:1.0 ~gap:4 ~padding:8
+      column ?key ?accessibility_identifier ?grow ~gap:4 ~padding:8
         ~background:"surface-container-highest" ~corner_radius:28
         (attachment_strip
          @ [ field;
@@ -285,7 +316,7 @@ let composer_surface model_source ?key ?accessibility_identifier ?attachments ?t
                 @ send_button) ])
     else
     (* Keep the established Apple capsule and its unused-space focus targets. *)
-    column ?key ?accessibility_identifier ~grow:1.0 ~min_height:58 ~main:`end_
+    column ?key ?accessibility_identifier ?grow ~min_height:58 ~main:`end_
       ~gap:0
       ~padding_horizontal:16
       ~padding_vertical:8
@@ -301,13 +332,23 @@ let composer_surface model_source ?key ?accessibility_identifier ?attachments ?t
              ~accessibility_identifier:"row.composer.controls"
              (actions
               @ [
-                  focus_target ~height:44
-                    ~accessibility_identifier:"spacer.composer.controls";
+                  (match on_press with
+                   | None -> spacer ~grow:1.0 ~accessibility_identifier:"spacer.composer.controls" []
+                   | Some _ -> focus_target ~height:44
+                       ~accessibility_identifier:"spacer.composer.controls");
                 ]
               @ send_button);
          ])
   in
   mount context ?parent surface)
+
+let comment_input model_source ~autofocus ~text_signal ~disabled_signal ~on_input ~on_submit =
+  let placeholder = View_base.tr (Signal.sample model_source) "Write a comment" in
+  composer_surface model_source ~placeholder ~autofocus ~text_signal ~on_input
+    ~field_identifier:"field.comment" ~accessibility_identifier:"surface.comment.composer"
+    ~send_identifier:"button.comment.post" ~send_label:"Post comment"
+    ~send_disabled_signal:disabled_signal ~on_send:(fun _ -> on_submit ())
+    ~on_submit:(fun _ -> on_submit ()) ~compact:true ()
 
 let collapsed_composer model_source (context : Lui_ui.ui_context) send : t =
   if Lui_ui.host context = KotlinHost then
@@ -323,22 +364,22 @@ let collapsed_composer model_source (context : Lui_ui.ui_context) send : t =
           ~accessibility_identifier:"button.composer.expand"
           ~on_press:(press send Model.ExpandComposer) [] ]
   else
-  row ~grow:1.0 ~height:58 ~gap:0 ~cross:`center
-    ~background:"glass" ~corner_radius:999
-    ~border_width:(if Lui_ui.host context = KotlinHost then 1 else 0)
-    ~border_color:"border"
+  let native_glass = Lui_ui.platform context = IOS && Lui_ui.host context = SwiftUIHost in
+  let surface =
+    row ~grow:1.0 ~height:58 ~gap:0 ~cross:`center ~corner_radius:999
+    ?background:(if native_glass then None else Some "glass")
     [
       with_press (press send Model.ExpandComposer)
         (box ~width:8 ~height:58 []);
-      icon_button ~icon:(`app "toolbar-camera") ~variant:`ghost ~size:`icon
-        ~width:44 ~height:58 ~foreground:"foreground" ~label:(View_base.tr (Signal.sample model_source) "Camera")
-        ~accessibility_identifier:"button.composer.camera"
-        ~on_press:(press send (Model.ChooseAttachment "camera")) [];
+      composer_attachment_control ~width:44 ~height:58 ~foreground:"foreground"
+        ~identifier:"button.composer.attachment" model_source context send;
       button ~variant:`ghost ~grow:1.0 ~height:58 ~padding_horizontal:0
         ~foreground:"muted-foreground" ~text_alignment:`start ~style_class:"body"
         ~label:(View_base.tr (Signal.sample model_source) "Capture") ~accessibility_identifier:"button.composer.expand"
         ~on_press:(press send Model.ExpandComposer) ~text:(View_base.tr (Signal.sample model_source) "Capture") [];
     ]
+  in
+  View_base.with_liquid_glass "bottom-capture" surface
 
 let composer_view (context : Lui_ui.ui_context) model_source send : t =
   box ~accessibility_identifier:"surface.composer.root" ~grow:1.0
@@ -362,15 +403,18 @@ let composer_view (context : Lui_ui.ui_context) model_source send : t =
              (Signal.map View_base.composer_assets_present_ model_source)
            ~tag_strip:(composer_tag_chips model_source send)
            ~actions:
-             [
+             ([
                stack [composer_attachment_button model_source context send];
                stack [composer_task_status_button context model_source send];
+             ] @ composer_task_date_buttons context model_source send @ [
                stack [icon_button ~icon:(`app "toolbar-tag") ~variant:`ghost
+                 ?size:(if Lui_ui.platform context = IOS then Some `sm else None)
+                 ~foreground:(composer_action_foreground context)
                  ~width:(if Lui_ui.host context = KotlinHost then 48 else 32) ~height:44
                  ~label:(View_base.tr (Signal.sample model_source) "Add tags") ~accessibility_identifier:"button.composer.tags"
                  ~disabled_signal:(Signal.map (fun (model : Model.logseq_model) -> model.composer_tags_loading) model_source)
                  ~on_press:(press send Model.OpenComposerTags) []];
-             ]
+             ])
            ~send_icon:(if Lui_ui.host context = KotlinHost then `send
                        else `app "arrow-up")
            ~send_disabled_signal:

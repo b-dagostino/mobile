@@ -68,8 +68,8 @@ let with_tx db tx = Ds.db_with tx db
 let empty_schema_db () = Ds.empty_db ~schema ()
 let empty_db_with ?(schema = schema) () = Ds.empty_db ~schema ()
 
-let base_db () =
-  with_tx (empty_db_with ())
+let base_db ?(schema = schema) () =
+  with_tx (empty_db_with ~schema ())
     [
       add 1 "block/uuid" (Ds.Uuid "page");
       add 1 "block/title" (Ds.String "Page");
@@ -404,6 +404,7 @@ let flashcard_property_batch_is_atomic () =
     Ops.Set_properties
       {
         Ops.uuid = "block";
+        updated_at = None;
         changes =
           [
             {
@@ -448,9 +449,11 @@ let asset_projection_keeps_upload_metadata_and_built_in_class () =
         asset_type = "png";
         asset_size = 2048;
         asset_checksum = "abc123";
+        image_dimensions = Some (1200, 800);
         transcript = None;
       }
   in
+  check_eq (Ops.intent_of_json (Ops.intent_json intent)) intent;
   let db = apply_intent (base_db ()) intent in
   check (Projection.satisfied db intent);
   check_eq (title db "asset") "photo.png";
@@ -467,6 +470,9 @@ let asset_projection_keeps_upload_metadata_and_built_in_class () =
   check_eq
     (value db "asset" "logseq.property.asset/checksum")
     (Some (Ds.String "abc123"));
+  let image = Node_presentation.decorate db "asset" (`Assoc ["isAsset", `Bool true]) in
+  check_eq (Yojson.Basic.Util.member "imageDimensions" image)
+    (`Assoc ["width", `Int 1200; "height", `Int 800]);
   check
     (match value db "asset" "logseq.property.asset/remote-metadata" with
      | Some (Ds.Map entries) ->
@@ -1356,8 +1362,135 @@ let asset_transcript_survives_persistence_and_projects_atomically () =
   check (Projection.satisfied after restored);
   check_eq (Ds.entid before "block/uuid" (Ds.Uuid "transcript")) None
 
+let discussion_writes_reuse_the_thread_and_preserve_reaction_ownership () =
+  let module C = Collaboration in
+  let schema = [(C.creator, ref_attr); (C.thread_targets, many_ref);
+    (C.reaction_target, ref_attr); (C.reaction_emoji, string_attr)] @ schema in
+  let db = with_tx (base_db ~schema ()) [
+    add 20 "db/ident" (Ds.Keyword C.thread_class);
+    add 21 "db/ident" (Ds.Keyword C.comment_class);
+    add 22 "block/uuid" (Ds.Uuid "owner");
+    add 23 "block/uuid" (Ds.Uuid "member");
+    add 23 "block/title" (Ds.String "Member");
+    add 24 "block/uuid" (Ds.Uuid "next");
+    add 24 "block/title" (Ds.String "Next block");
+    add 24 "block/parent" (Ds.Ref 1);
+    add 24 "block/page" (Ds.Ref 1);
+    add 24 "block/order" (Ds.String "a1");
+    add 10 C.creator (Ds.Ref 22)] in
+  let post uuid thread text = Ops.Add_comment {targets = ["block"]; reply_to = None; uuid; thread; text; created_at = 100} in
+  let first = post "reply1" "thread1" "First" in
+  let second = post "reply2" "thread2" "Second" in
+  let old_pending = `Assoc ["type", `String "add-comment"; "target", `String "block";
+    "uuid", `String "reply1"; "thread", `String "thread1"; "text", `String "First"; "createdAt", `Int 100] in
+  check_eq (Ops.intent_of_json old_pending) first;
+  let db = apply_intent db (Ops.intent_of_json (Ops.intent_json first)) in
+  let db = apply_intent db second in
+  let eid uuid = Option.get (C.entity db uuid) in
+  check_eq (C.threads db (eid "block")) [eid "thread1"];
+  check_eq (C.comments db (eid "thread1")) [eid "reply1"; eid "reply2"];
+  let db = with_tx db [add (eid "reply1") C.creator (Ds.Ref 23); add (eid "reply2") C.creator (Ds.Ref 22)] in
+  let reaction actor uuid active = Ops.Set_reaction {target = "block"; actor; uuid; emoji = "heart"; active; created_at = 200} in
+  let first_reaction = reaction "member" "reaction1" true in
+  let db = apply_intent db (Ops.intent_of_json (Ops.intent_json first_reaction)) in
+  check (Projection.satisfied db first_reaction);
+  let db = apply_intent db (reaction "owner" "reaction2" true) in
+  check_eq (List.length (C.reactions db (eid "block"))) 2;
+  let event_ids db = List.map (fun event -> Yojson.Basic.Util.(event |> member "id" |> to_string)) (C.inbox db ~actor:"owner") in
+  check_eq (event_ids db) ["reaction1"; "reply1"];
+  let db = apply_intent db (reaction "member" "unused" false) in
+  check_eq (event_ids db) ["reply1"];
+  check_eq (List.length (C.own_reactions db ~target:"block" ~actor:"owner" ~emoji:"heart")) 1;
+  let range = Ops.Add_comment {targets = ["block"; "next"]; reply_to = None; thread = "range";
+    uuid = "range-comment"; text = "Across both blocks"; created_at = 300} in
+  let db = apply_intent db (Ops.intent_of_json (Ops.intent_json range)) in
+  let eid uuid = Option.get (C.entity db uuid) in
+  check_eq (List.sort Int.compare (C.targets db (eid "range"))) (List.sort Int.compare [eid "block"; eid "next"]);
+  check_eq (C.refs db (eid "range") "block/parent") [eid "page"];
+  check (C.text db (eid "range") "block/order" > C.text db (eid "next") "block/order");
+  check_eq (List.length (C.comment_threads db ~actor:None (eid "next"))) 1;
+  check_eq (List.length (Graph_read.blocks_for_page (fun title -> Ok title) db "page")) 2;
+  let reply = Ops.Add_comment {targets = ["next"]; reply_to = Some "range"; thread = "unused-range";
+    uuid = "range-reply"; text = "A reply from the other block"; created_at = 400} in
+  let db = apply_intent db reply in
+  check_eq (List.length (C.comments db (eid "range"))) 2;
+  check_eq (C.entity db "unused-range") None;
+  let db = apply_intent db (Ops.Set_reaction {target = "reply2"; actor = "member"; uuid = "comment-reaction";
+    emoji = "heart"; active = true; created_at = 500}) in
+  let open Yojson.Basic.Util in
+  let known = "a0949d34-d5e7-49e4-afa8-1c0eb7862ce3" in
+  let missing = "e7a220c2-aebc-48c8-b6b9-b8b42912e85a" in
+  let db = with_tx db [add 1000 "block/uuid" (Ds.Uuid known); add 1000 "block/title" (Ds.String "Release plan");
+    add (eid "reply2") "block/title" (Ds.String ("**Please review** [[" ^ known ^ "]] and [[" ^ missing ^ "]]"))] in
+  let inbox since = C.inbox db ~actor:"owner" ~since ~preview:(Node_presentation.preview db) in
+  check_eq (inbox 501) [];
+  let activity = List.find (fun event -> member "id" event = `String "comment-reaction") (inbox 500) in
+  check_eq (member "target" activity) (`String "block");
+  check_eq (member "opensDiscussion" activity) (`Bool true);
+  check_eq (activity |> member "preview" |> member "uuid") (`String "block");
+  let comment = member "commentPreview" activity in
+  check_eq (member "uuid" comment) (`String "reply2");
+  check_eq (member "displayTitle" comment) (`String "Please review Release plan and Unavailable reference");
+  let comment_markup = to_list (member "markup" comment) in
+  check (List.exists (fun node -> member "type" node = `String "emphasis") comment_markup);
+  check (List.exists (fun node -> member "type" node = `String "nodeReference" && member "uuid" node = `String known) comment_markup)
+
+let comment_notifications_are_scoped_to_block_owners_and_prior_participants () =
+  let module C = Collaboration in
+  let schema = [(C.creator, ref_attr); (C.thread_targets, many_ref)] @ schema in
+  let db = with_tx (base_db ~schema ()) [
+    add 20 "db/ident" (Ds.Keyword C.thread_class);
+    add 21 "db/ident" (Ds.Keyword C.comment_class);
+    add 22 "block/uuid" (Ds.Uuid "owner");
+    add 23 "block/uuid" (Ds.Uuid "participant");
+    add 24 "block/uuid" (Ds.Uuid "sender");
+    add 25 "block/uuid" (Ds.Uuid "page-owner");
+    add 1 C.creator (Ds.Ref 25);
+    add 10 C.creator (Ds.Ref 22)] in
+  let post db actor uuid created_at =
+    let db = apply_intent db (Ops.Add_comment {targets = ["block"]; reply_to = None;
+      uuid; thread = "thread"; text = uuid; created_at}) in
+    with_tx db [add (Option.get (C.entity db uuid)) C.creator (Ds.Ref actor)] in
+  let db = post db 24 "before" 100 in
+  let db = post db 23 "joined" 400 in
+  let db = post db 24 "after" 300 in
+  let notifications actor = C.inbox db ~actor |> List.map (fun event ->
+    Yojson.Basic.Util.(event |> member "id" |> to_string)) in
+  check_eq (notifications "owner") ["joined"; "after"; "before"];
+  check_eq (notifications "participant") ["after"];
+  check_eq (notifications "sender") ["joined"];
+  check_eq (notifications "page-owner") []
+
+let already_attributed_reaction_refreshes_sender_profile () =
+  let module C = Collaboration in
+  let schema = [(C.creator, ref_attr); (C.reaction_target, ref_attr);
+    (C.reaction_emoji, string_attr); ("logseq.property.user/name", string_attr);
+    ("logseq.property.user/avatar", string_attr)] @ schema in
+  let before = with_tx (base_db ~schema ()) [
+    add 22 "block/uuid" (Ds.Uuid "member");
+    add 22 "logseq.property.user/name" (Ds.String "Old Name");
+  ] in
+  let reaction = Ops.Set_reaction {target = "block"; actor = "member";
+    uuid = "reaction"; emoji = "heart"; active = true; created_at = 200} in
+  let tx = match Projection.compile before reaction with
+    | Ok tx -> tx | Error message -> fail message in
+  let report = Ds.with_tx before tx in
+  let reaction_id = Option.get (C.entity report.db_after "reaction") in
+  check (Graph_read.has_ref report.db_after reaction_id C.creator 22);
+  let identity : Created_by.identity = {uuid = "member"; username = "member";
+    email = ""; full_name = "New Name"; avatar = "https://assets.logseq.com/profile.png"} in
+  let updated = with_tx report.db_after (Created_by.additions identity report) in
+  check_eq (C.text updated 22 "logseq.property.user/name") (Some "New Name");
+  check_eq (C.text updated 22 "logseq.property.user/avatar") (Some identity.avatar);
+  check (Graph_read.has_ref updated reaction_id C.creator 22)
+
 let cases =
-  [ case "task properties follow master tag and clear semantics"
+  [
+    case "attributed reactions refresh the current author profile" already_attributed_reaction_refreshes_sender_profile; case "comment alerts go only to block owners and prior thread participants"
+      comment_notifications_are_scoped_to_block_owners_and_prior_participants;
+    case "discussion writes reuse threads and preserve reaction ownership"
+      discussion_writes_reuse_the_thread_and_preserve_reaction_ownership;
+    case "task properties follow master tag and clear semantics"
       task_properties_follow_master_tag_and_clear_semantics;
     case "built-in tags initialize behavior and render through cache"
       built_in_tags_initialize_behavior_and_render_through_cache;

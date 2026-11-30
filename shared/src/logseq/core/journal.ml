@@ -88,7 +88,7 @@ let weekday_index (y, m, d) =
 
 (* tf/format inverse of date_of_formatter for the tokenized
    journal-title formatters. *)
-let formatter_of_date (fmt : string) (year, month, day : int * int * int)
+let format_tokens tokens (year, month, day : int * int * int)
     : string =
   let pad2 n = Printf.sprintf "%02d" n in
   let b = Buffer.create 32 in
@@ -117,14 +117,45 @@ let formatter_of_date (fmt : string) (year, month, day : int * int * int)
           in
           (* tf/format emits capitalized English weekday names *)
           Buffer.add_string b (String.capitalize_ascii name))
-    (tokens_of_formatter fmt);
+    tokens;
   Buffer.contents b
+
+let formatter_of_date fmt date = format_tokens (tokens_of_formatter fmt) date
 
 (* common-date/int->journal-title *)
 let int_to_journal_title (day : int) (date_formatter : string) : string =
   formatter_of_date
     date_formatter
     (day / 10000, (day / 100) mod 100, day mod 100)
+
+(* Widgets format the local day independently of the app process. Translate
+   the graph's format to ICU, expanding the ordinal token for each day if used. *)
+let widget_date_patterns format =
+  let tokens = tokens_of_formatter format in
+  let pattern day =
+    let result = Buffer.create 32 and literal = Buffer.create 16 in
+    let flush_literal () =
+      let text = Buffer.contents literal in
+      Buffer.clear literal;
+      let quote = String.exists (function 'A' .. 'Z' | 'a' .. 'z' -> true | _ -> false) text in
+      if quote then Buffer.add_char result '\'';
+      String.iter (fun c ->
+        if c = '\'' then Buffer.add_char result c;
+        Buffer.add_char result c) text;
+      if quote then Buffer.add_char result '\'' in
+    let field token = flush_literal (); Buffer.add_string result token in
+    List.iter (function
+      | TokYear width -> field (String.make width 'y')
+      | TokMonthNum -> field "MM"
+      | TokMonthName width -> field (String.make width 'M')
+      | TokDay -> field "dd"
+      | TokDayOrd -> field "d"; Buffer.add_string literal (ordinal_suffix day)
+      | TokWeekday width -> field (String.make width 'E')
+      | TokLit c -> Buffer.add_char literal c) tokens;
+    flush_literal ();
+    Buffer.contents result in
+  if List.mem TokDayOrd tokens then List.init 31 (fun index -> pattern (index + 1))
+  else [pattern 1]
 
 let month_names = Array.to_list month_short
 

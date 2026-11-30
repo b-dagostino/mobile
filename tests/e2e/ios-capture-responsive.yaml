@@ -19,13 +19,20 @@ appId: com.logseq.logseq
     id: "button.sidebar"
 - tapOn:
     id: "button.sidebar.settings"
+- scrollUntilVisible:
+    element:
+      id: "field.base-url"
+    direction: DOWN
+    centerElement: true
 - assertVisible: "Sync server"
 - assertVisible:
     id: "field.base-url"
 - tapOn:
     id: "button.connection.cancel"
 - tapOn:
-    id: "button.sidebar"
+    id: "button.sidebar.dismiss"
+- assertVisible:
+    id: "button.journals.more"
 - assertVisible:
     id: "button.composer.expand"
 - tapOn:

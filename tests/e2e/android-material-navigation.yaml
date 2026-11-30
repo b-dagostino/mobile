@@ -7,13 +7,14 @@ appId: com.logseq.logseq
     timeout: 30000
 - assertVisible:
     id: "pane.journals"
-- assertVisible: "Journals"
 - tapOn:
     id: "button.sidebar"
 - extendedWaitUntil:
     visible:
-      id: "button.graph-switch"
+      id: "sidebar.navigation"
     timeout: 5000
+- assertVisible:
+    id: "link.sidebar.home"
 - assertVisible:
     id: "section.sidebar.favorites"
 - assertVisible:
@@ -22,6 +23,10 @@ appId: com.logseq.logseq
     id: "link.sidebar.flashcards"
 - assertVisible:
     id: "link.sidebar.graphs"
+- scrollUntilVisible:
+    element:
+      text: "E2E Page Target"
+    direction: DOWN
 - tapOn: "E2E Page Target"
 - extendedWaitUntil:
     visible:
@@ -40,7 +45,7 @@ appId: com.logseq.logseq
 - assertVisible:
     id: "section.sidebar.recent"
 - tapOn:
-    id: "link.sidebar.journals"
+    id: "link.sidebar.home"
 - extendedWaitUntil:
     visible:
       id: "pane.journals"

@@ -1,12 +1,17 @@
 package com.logseq.logseq.ui.extensions
 
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.view.WindowManager
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.Image
@@ -14,15 +19,19 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.horizontalDrag
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,18 +39,31 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.DropdownMenuGroup
+import androidx.compose.material3.DropdownMenuPopup
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MenuAnchorPosition
+import androidx.compose.material3.MenuDefaults
+import androidx.compose.material3.SelectableDropdownMenuItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -55,26 +77,43 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
+import androidx.compose.foundation.draganddrop.dragAndDropSource
 import androidx.compose.ui.draganddrop.DragAndDropEvent
 import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.DragAndDropTransferData
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.isOutOfBounds
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -87,11 +126,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.logseq.logseq.AndroidAudioPlayer
+import com.logseq.logseq.runtime.logseqIconResolver
+import kotlin.math.abs
 import com.logseq.logseq.runtime.AndroidLaunchMetrics
 import dev.lui.LuiExtensionContext
 import dev.lui.luiThemeColor
@@ -149,6 +191,28 @@ private fun decodeSampledFile(path: String): android.graphics.Bitmap? {
     })
 }
 
+internal data class OutlinerDragOrigin(val uuid: String, val x: Float)
+
+internal data class OutlinerGesturePolicy(
+    val takesTap: Boolean,
+    val tapEvent: String,
+    val allowsDrag: Boolean,
+    val hasMenu: Boolean,
+)
+
+internal suspend fun AwaitPointerEventScope.awaitOutlinerTap(down: PointerInputChange): PointerInputChange? {
+    val touchSlop = viewConfiguration.touchSlop
+    while (true) {
+        val change = awaitPointerEvent(PointerEventPass.Main).changes.singleOrNull() ?: return null
+        if (change.id != down.id || change.isConsumed || change.isOutOfBounds(size, extendedTouchPadding) ||
+            (change.position - down.position).getDistance() > touchSlop
+        ) return null
+        if (change.changedToUpIgnoreConsumed()) return change
+        if (awaitPointerEvent(PointerEventPass.Final).changes.any { it.isConsumed }) return null
+    }
+}
+
+@Suppress("DEPRECATION") // The gesture overload lets a hold release to the menu or move to lift the block.
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun OutlinerBlockContent(
@@ -164,49 +228,78 @@ internal fun OutlinerBlockContent(
     val completed = context.flag("is-completed")
     val isAsset = context.flag("is-asset")
     val linkOnly = remember(markupJson) { isLinkOnlyMarkup(markupJson) }
+    val actionsJson = context.string("row-actions")
+    val selectionMode = remember(actionsJson) { actionsJson?.contains("\"selectionMode\":true") == true }
+    val interaction = context.string("interaction")
+    val readOnly = interaction != null
+    val allowDrag = remember(readOnly, actionsJson) {
+        !readOnly && actionsJson?.contains("\"allowsDrag\":false") != true
+    }
+    val preview = interaction == "preview"
     val currentContext by rememberUpdatedState(context)
-
-    var rowHeightPx by remember { mutableIntStateOf(0) }
-    var rowPosition by remember { mutableStateOf(Offset.Zero) }
+    val haptics by rememberUpdatedState(LocalHapticFeedback.current)
+    var menuOpen by remember(uuid) { mutableStateOf(false) }
+    val actions = remember(menuOpen, actionsJson) {
+        if (!menuOpen) null else actionsJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+    }
+    val tapEvent = if (selectionMode) "toggle-selection" else "edit"
+    val pressBlock: () -> Unit = { currentContext.emit(tapEvent, "uuid" to uuid) }
+    val hasActions = !actionsJson.isNullOrEmpty()
+    val gesturePolicy by rememberUpdatedState(OutlinerGesturePolicy(
+        takesTap = !isAsset && (!linkOnly || selectionMode),
+        tapEvent = tapEvent,
+        allowsDrag = allowDrag,
+        hasMenu = hasActions,
+    ))
+    fun openBlockMenu() { menuOpen = true }
+    val rowBounds = remember { object { var heightPx = 0; var position = Offset.Zero } }
     val density = LocalDensity.current.density
     var hoverPlacement by remember { mutableStateOf("after") }
     var dragHover by remember { mutableStateOf(false) }
-    val hoverColor by animateColorAsState(
-        if (dragHover) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-        label = "dropHighlight",
-    )
+    val targetHoverColor = when {
+        dragHover -> MaterialTheme.colorScheme.primaryContainer
+        menuOpen && actions?.optBoolean("selectionMember") != true ->
+            (luiThemeColor("link", foreground = true) ?: MaterialTheme.colorScheme.primary).copy(alpha = 0.24f)
+        else -> Color.Transparent
+    }
+    val hoverColor = if (targetHoverColor == Color.Transparent) {
+        Color.Transparent
+    } else {
+        animateColorAsState(targetHoverColor, label = "dropHighlight").value
+    }
 
     val dropTarget = remember(uuid, density) {
         object : DragAndDropTarget {
-            private fun placement(event: DragAndDropEvent): String {
+            private fun placement(event: DragAndDropEvent): String? {
                 val drag = event.toAndroidDragEvent()
+                val origin = drag.localState as? OutlinerDragOrigin ?: return null
+                if (origin.uuid == uuid) return null
                 return outlinerDropPlacement(
-                    (drag.y - rowPosition.y) / density,
-                    rowHeightPx / density,
-                    (drag.x - rowPosition.x) / density,
+                    (drag.y - rowBounds.position.y) / density,
+                    rowBounds.heightPx / density,
+                    (drag.x - rowBounds.position.x) / density,
+                    (drag.x - origin.x) / density,
                 )
             }
             override fun onDrop(event: DragAndDropEvent): Boolean {
                 dragHover = false
-                val clip = event.toAndroidDragEvent().clipData
-                val source = clip?.takeIf { it.itemCount > 0 }
-                    ?.getItemAt(0)?.text?.toString() ?: return false
-                if (source == uuid) return false
-                context.emit(
+                val placement = placement(event) ?: return false
+                currentContext.emit(
                     "drop",
                     "uuid" to uuid,
-                    "placement" to placement(event),
+                    "placement" to placement,
                 )
                 return true
             }
 
             override fun onEntered(event: DragAndDropEvent) {
-                dragHover = true
-                hoverPlacement = placement(event)
+                onMoved(event)
             }
 
             override fun onMoved(event: DragAndDropEvent) {
-                hoverPlacement = placement(event)
+                val placement = placement(event)
+                dragHover = placement != null
+                if (placement != null) hoverPlacement = placement
             }
 
             override fun onExited(event: DragAndDropEvent) {
@@ -223,26 +316,60 @@ internal fun OutlinerBlockContent(
     val rowModifier = Modifier
             .fillMaxWidth()
             .onGloballyPositioned {
-                rowHeightPx = it.size.height
-                rowPosition = it.positionInRoot()
+                rowBounds.heightPx = it.size.height
+                rowBounds.position = it.positionInRoot()
                 // First placed block ≈ first frame with real journal content.
                 AndroidLaunchMetrics.report("journals_ui_ready")
             }
-            .background(hoverColor, RoundedCornerShape(8.dp))
-            .then(if (linkOnly) Modifier else Modifier.pointerInput(uuid) {
-                detectTapGestures(
-                    onTap = {
-                        currentContext.emit("edit", "uuid" to uuid)
-                    },
-                    onLongPress = {
-                        currentContext.emit("drag-start", "uuid" to uuid)
-                    },
-                )
-            })
-            .dragAndDropTarget(
-                shouldStartDragAndDrop = { true },
+            .then(if (hoverColor == Color.Transparent) Modifier else Modifier.background(hoverColor, RoundedCornerShape(8.dp)))
+            .then(if (readOnly || (linkOnly && !selectionMode && actions == null)) Modifier else
+                Modifier.dragAndDropSource(block = {
+                    awaitEachGesture {
+                        val initialDown = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val policy = gesturePolicy
+                        if (policy.takesTap) {
+                            val down = awaitPointerEvent(PointerEventPass.Main).changes
+                                .firstOrNull { it.id == initialDown.id && !it.isConsumed } ?: return@awaitEachGesture
+                            down.consume()
+                        }
+                        val origin = OutlinerDragOrigin(uuid, rowBounds.position.x + initialDown.position.x)
+                        val finished = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                            if (policy.takesTap) {
+                                awaitOutlinerTap(initialDown)?.let { up ->
+                                    up.consume()
+                                    currentContext.emit(policy.tapEvent, "uuid" to uuid)
+                                }
+                            } else {
+                                waitForUpOrCancellation(PointerEventPass.Initial)
+                            }
+                            true
+                        }
+                        if (finished == true) return@awaitEachGesture
+
+                        // A hold confirms immediately. Movement lifts the block, while releasing opens its menu.
+                        if (!policy.hasMenu) currentContext.emit("drag-start", "uuid" to uuid)
+                        else haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val pointer = event.changes.singleOrNull { it.id == initialDown.id } ?: break
+                            if (event.changes.any { it.id != initialDown.id && it.pressed } || pointer.isConsumed) break
+                            pointer.consume()
+                            if (!pointer.pressed) {
+                                if (policy.hasMenu) openBlockMenu()
+                                break
+                            }
+                            if (policy.allowsDrag && (pointer.position - initialDown.position).getDistance() >= viewConfiguration.touchSlop) {
+                                if (policy.hasMenu) currentContext.emit("drag-start", "uuid" to uuid)
+                                startTransfer(DragAndDropTransferData(ClipData.newPlainText("Logseq block", uuid), localState = origin))
+                                break
+                            }
+                        }
+                    }
+                }))
+            .then(if (!allowDrag) Modifier else Modifier.dragAndDropTarget(
+                shouldStartDragAndDrop = { (it.toAndroidDragEvent().localState as? OutlinerDragOrigin)?.uuid?.let { source -> source != uuid } == true },
                 target = dropTarget,
-            )
+            ))
             .testTag("outliner-block-content-$uuid")
     Box(
         modifier = rowModifier,
@@ -255,22 +382,39 @@ internal fun OutlinerBlockContent(
                     title = title,
                     assetType = context.string("asset-type") ?: "",
                     localPath = resolveAssetPath(context.string("local-path") ?: ""),
-                    onPreview = onOpenImage?.let { open ->
+                    preview = preview,
+                    onPreview = if (preview) null else if (selectionMode) ({ _ -> pressBlock() }) else onOpenImage?.let { open ->
                         { path -> open(uuid, path) }
                     },
+                    onBlockMenu = if (readOnly || !hasActions) null else ::openBlockMenu,
+                    blockMenuLabel = actions?.optJSONObject("labels")?.optString("More actions", "More actions") ?: "More actions",
                 )
             } else {
-                CompositionLocalProvider(LocalShowCodeLanguage provides (context.bool("show-code-language") ?: true)) {
+                CompositionLocalProvider(
+                    LocalShowCodeLanguage provides (context.bool("show-code-language") ?: true),
+                    LocalOutlinerBlockActions provides (hasActions || readOnly),
+                    LocalOutlinerSelection provides (selectionMode || preview),
+                    LocalOutlinerInteraction provides interaction,
+                ) {
                     ProjectedMarkup(
                         youtubeStarts = youtubeStarts,
                         encoded = markupJson,
                         fallback = title,
                         completedDecoration = decoration,
                         onOpenNode = { context.emit("open-node", "uuid" to it) },
-                        onTapFallback = { context.emit("edit", "uuid" to uuid) },
+                        onTapFallback = { pressBlock() },
                     )
                 }
             }
+        }
+        if (menuOpen && actions != null) {
+            AndroidBlockActionMenu(actions, canEdit = linkOnly, canCut = !LocalPropertyValue.current,
+                expanded = menuOpen, onDismiss = { menuOpen = false },
+                onAction = { action ->
+                    if (action == "edit") currentContext.emit("edit", "uuid" to uuid)
+                    else currentContext.emit("menu-action", "payload" to action)
+                },
+                onStatus = { index -> currentContext.emit("set-status", "uuid" to uuid, "count" to index) })
         }
         if (dragHover) {
             val indicator = MaterialTheme.colorScheme.primary
@@ -284,19 +428,383 @@ internal fun OutlinerBlockContent(
     }
 }
 
+private fun Modifier.outlinerSelectionSwipe(
+    uuid: String,
+    onStart: () -> Unit,
+    onDrag: (Float) -> Unit,
+    onFinish: (Boolean) -> Unit,
+): Modifier = pointerInput(uuid) {
+    val swipeDistance = 44.dp.toPx()
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        val start = awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
+            val travel = change.position - down.position
+            if (travel.x < -abs(travel.y) * 1.5f) change.consume()
+        } ?: return@awaitEachGesture
+        var distance = down.position.x - start.position.x
+        val leftSwipe = distance > 0
+        if (leftSwipe) onStart()
+        var selected = false
+        try {
+            val released = horizontalDrag(start.id) { change ->
+                distance -= change.positionChange().x
+                if (leftSwipe) onDrag(distance.coerceAtLeast(0f))
+                change.consume()
+            }
+            selected = released && leftSwipe && distance >= swipeDistance
+        } finally {
+            onFinish(selected)
+        }
+    }
+}
+
+@Composable
+internal fun OutlinerRowSwipeSurface(context: LuiExtensionContext) {
+    val blockId = context.string("block-id").orEmpty()
+    val currentContext by rememberUpdatedState(context)
+    OutlinerRowSwipeContainer(
+        blockId = blockId,
+        enabled = context.flag("enabled"),
+        markerInsetDp = context.int("marker-inset") ?: 0,
+        onToggleSelection = { currentContext.emit("toggle-selection", "uuid" to blockId) },
+    ) {
+        context.Children()
+    }
+}
+
+@Composable
+internal fun OutlinerRowSwipeContainer(
+    blockId: String,
+    enabled: Boolean,
+    markerInsetDp: Int,
+    onToggleSelection: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    if (!enabled) {
+        content()
+        return
+    }
+    val currentOnToggle by rememberUpdatedState(onToggleSelection)
+    val rowBounds = remember { object { var coords: androidx.compose.ui.layout.LayoutCoordinates? = null } }
+    val density = LocalDensity.current
+    val markerInset = with(density) { markerInsetDp.dp.toPx() }
+    val maxSwipe = with(density) { 48.dp.toPx() }
+    fun swipeLimit(): Float {
+        val left = rowBounds.coords?.takeIf { it.isAttached }?.positionInWindow()?.x ?: 0f
+        return (left + markerInset).coerceIn(0f, maxSwipe)
+    }
+    var offset by remember(blockId) { mutableFloatStateOf(0f) }
+    var swiping by remember(blockId) { mutableStateOf(false) }
+    val displacement = if (!swiping && offset == 0f) {
+        0f
+    } else {
+        animateFloatAsState(offset, if (swiping) snap() else spring(), label = "blockSwipeOffset").value
+    }
+    val swipe = if (!enabled) Modifier else Modifier.outlinerSelectionSwipe(
+        blockId,
+        onStart = { swiping = true },
+        onDrag = { travel ->
+            val limit = swipeLimit()
+            val resistanceStart = limit * 0.75f
+            val resistedTravel = minOf(travel, resistanceStart) +
+                (travel - resistanceStart).coerceAtLeast(0f) * 0.18f
+            offset = minOf(resistedTravel, limit)
+        },
+        onFinish = { selected ->
+            swiping = false
+            offset = 0f
+            if (selected) currentOnToggle()
+        },
+    )
+    val shiftModifier = if (displacement == 0f) Modifier else Modifier.graphicsLayer {
+        translationX = -minOf(displacement, swipeLimit())
+    }
+    Box(Modifier.fillMaxWidth().onPlaced { rowBounds.coords = it }.then(swipe).then(shiftModifier)) {
+        content()
+    }
+}
+
+internal val LocalOutlinerBlockActions = compositionLocalOf { false }
+internal val LocalOutlinerSelection = compositionLocalOf { false }
+internal val LocalOutlinerInteraction = compositionLocalOf<String?> { null }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun OutlinerMenuPopup(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    DropdownMenuPopup(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        popupPositionProvider = MenuDefaults.rememberDropdownMenuPopupPositionProvider(MenuAnchorPosition.Below),
+        properties = PopupProperties(
+            flags = WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+        ),
+    ) {
+        Column(
+            modifier = modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(MenuDefaults.GroupSpacing),
+            content = content,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun OutlinerMenuGroup(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    DropdownMenuGroup(shapes = MenuDefaults.groupShapes(), modifier = modifier, content = content)
+}
+
+private data class BlockMenuAction(
+    val title: String,
+    val icon: String,
+    val action: String,
+    val submenu: Boolean = false,
+    val destructive: Boolean = false,
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AndroidBlockActionMenu(
+    actions: JSONObject,
+    canEdit: Boolean,
+    canCut: Boolean,
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    onAction: (String) -> Unit,
+    onStatus: (Int) -> Unit,
+) {
+    val labels = actions.optJSONObject("labels")
+    val statuses = actions.optJSONArray("statuses") ?: JSONArray()
+    val reactions = actions.optJSONArray("reactionChoices") ?: JSONArray()
+    var submenu by remember(expanded) { mutableStateOf<String?>(null) }
+    fun label(key: String) = labels?.optString(key, key) ?: key
+    fun perform(action: String) {
+        onDismiss()
+        onAction(action)
+    }
+
+    val hasReactions = actions.optBoolean("discussionsAvailable") && reactions.length() > 0
+    val showsReactions = hasReactions && submenu == null
+    OutlinerMenuPopup(
+        expanded = expanded,
+        onDismiss = onDismiss,
+        modifier = Modifier.testTag("outliner.block.menu").width(if (showsReactions) 320.dp else 256.dp),
+    ) {
+        if (showsReactions) OutlinerMenuGroup(Modifier.fillMaxWidth()) {
+            BlockReactionChoices(reactions, label("Add reaction"), ::perform)
+        }
+        submenu?.let { section ->
+            OutlinerMenuGroup(Modifier.fillMaxWidth()) {
+                DropdownMenuItem(
+                    text = { Text(label("Back")) },
+                    onClick = { submenu = if (section == "status") "task" else null },
+                    shape = MenuDefaults.itemShape(0, 1).shape,
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null) },
+                )
+            }
+        }
+        if (submenu == "status") {
+            OutlinerMenuGroup(Modifier.fillMaxWidth()) {
+                for (index in 0 until statuses.length()) {
+                    val status = statuses.optJSONObject(index) ?: continue
+                    OutlinerMenuChoice(
+                        title = status.optString("title"),
+                        icon = status.optString("icon"),
+                        selected = status.optBoolean("selected"),
+                        index = index,
+                        itemCount = statuses.length(),
+                        tint = luiThemeColor(status.optString("foreground"), foreground = true),
+                    ) {
+                        onDismiss()
+                        onStatus(index)
+                    }
+                }
+            }
+        } else {
+            val groups = when (submenu) {
+                "move" -> listOf(listOf(
+                    BlockMenuAction("Move up", "toolbar-move-up", "moveUp"),
+                    BlockMenuAction("Move down", "toolbar-move-down", "moveDown"),
+                    BlockMenuAction("Outdent", "toolbar-outdent", "outdent"),
+                    BlockMenuAction("Indent", "toolbar-indent", "indent"),
+                ))
+                "task" -> listOf(buildList {
+                    if (statuses.length() > 0) add(BlockMenuAction("Status", "toolbar-task", "status", submenu = true))
+                    add(BlockMenuAction("Scheduled", "calendar", "scheduled"))
+                    add(BlockMenuAction("Deadline", "deadline", "deadline"))
+                })
+                "more" -> listOf(buildList {
+                    if (canCut) add(BlockMenuAction("Cut", "toolbar-cut", "cut"))
+                    add(BlockMenuAction("Copy reference", "toolbar-copy-reference", "copyReference"))
+                    add(BlockMenuAction("Copy URL", "toolbar-copy-url", "copyURL"))
+                })
+                else -> listOf(
+                    buildList {
+                        add(BlockMenuAction("Open block", "external-link", "open"))
+                        if (canEdit) add(BlockMenuAction("Edit", "edit", "edit"))
+                        if (canCut) {
+                            val title = if (actions.optBoolean("selectionMember")) "Unselect" else "Select"
+                            add(BlockMenuAction(title, "selected", "select"))
+                        }
+                        if (actions.optBoolean("discussionsAvailable") && !actions.optBoolean("isComment")) {
+                            add(BlockMenuAction("Add comment", "discussion-comment", "comments"))
+                        }
+                    },
+                    buildList {
+                        if (actions.optBoolean("isTask")) add(BlockMenuAction("Task", "toolbar-task", "task", submenu = true))
+                        add(BlockMenuAction("Copy", "toolbar-copy", "copy"))
+                        add(BlockMenuAction("Move", "toolbar-move-up", "move", submenu = true))
+                        add(BlockMenuAction("More actions", "more-horiz", "more", submenu = true))
+                    },
+                    listOf(BlockMenuAction("Delete", "toolbar-delete", "delete", destructive = true)),
+                )
+            }
+            groups.forEach { group ->
+                OutlinerMenuGroup(Modifier.fillMaxWidth()) {
+                    group.forEachIndexed { index, item ->
+                        BlockActionItem(
+                            title = label(item.title),
+                            icon = item.icon,
+                            index = index,
+                            itemCount = group.size,
+                            submenu = item.submenu,
+                            destructive = item.destructive,
+                        ) {
+                            if (item.submenu) submenu = item.action else perform(item.action)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BlockReactionChoices(reactions: JSONArray, addTitle: String, perform: (String) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        for (index in 0 until reactions.length()) {
+            val choice = reactions.optJSONObject(index) ?: continue
+            val id = choice.getString("id")
+            val active = choice.optBoolean("selected")
+            Surface(
+                onClick = { perform("reaction:" + id) },
+                shape = CircleShape,
+                color = Color.Transparent,
+                modifier = Modifier.size(48.dp).testTag("reaction.quick.$id").semantics {
+                    contentDescription = choice.getString("name")
+                    selected = active
+                },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    val color = if (active) luiThemeColor("task-tab-selected-background", foreground = false)
+                        ?: MaterialTheme.colorScheme.secondaryContainer
+                    else MaterialTheme.colorScheme.surfaceContainerHighest
+                    Box(Modifier.size(44.dp).background(color, CircleShape), contentAlignment = Alignment.Center) {
+                        Text(choice.getString("emoji"), fontSize = 22.sp)
+                    }
+                }
+            }
+        }
+        Surface(
+            onClick = { perform("reaction") },
+            shape = CircleShape,
+            color = Color.Transparent,
+            modifier = Modifier.size(48.dp).testTag("reaction.more"),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                val color = MaterialTheme.colorScheme.surfaceContainerHighest
+                Box(Modifier.size(44.dp).background(color, CircleShape), contentAlignment = Alignment.Center) {
+                    logseqIconResolver.icon("reaction-add")?.let {
+                        Icon(it, contentDescription = addTitle)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun BlockActionItem(
+    title: String,
+    icon: String,
+    index: Int,
+    itemCount: Int,
+    modifier: Modifier = Modifier,
+    submenu: Boolean = false,
+    destructive: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val tint = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+    val image = logseqIconResolver.icon(icon)
+    DropdownMenuItem(
+        text = { Text(title, color = tint) },
+        onClick = onClick,
+        shape = MenuDefaults.itemShape(index, itemCount).shape,
+        modifier = modifier,
+        leadingIcon = image?.let { { Icon(it, contentDescription = null, tint = tint) } },
+        trailingContent = if (submenu) ({
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null,
+                modifier = Modifier.size(MenuDefaults.TrailingIconSize))
+        }) else null,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun OutlinerMenuChoice(
+    title: String,
+    icon: String,
+    selected: Boolean,
+    index: Int,
+    itemCount: Int,
+    modifier: Modifier = Modifier,
+    tint: Color? = null,
+    onClick: () -> Unit,
+) {
+    val image = logseqIconResolver.icon(icon)
+    val leadingIcon: (@Composable () -> Unit)? = image?.let {
+        { Icon(it, contentDescription = null, tint = tint ?: LocalContentColor.current) }
+    }
+    SelectableDropdownMenuItem(
+        selected = selected,
+        onClick = onClick,
+        text = { Text(title) },
+        shapes = MenuDefaults.itemShape(index, itemCount),
+        modifier = modifier,
+        leadingIcon = leadingIcon,
+        selectedLeadingIcon = leadingIcon,
+        trailingContent = {
+            if (selected) Icon(Icons.Filled.Check, contentDescription = null,
+                modifier = Modifier.size(MenuDefaults.TrailingIconSize))
+        },
+    )
+}
+
 internal fun isLinkOnlyMarkup(encoded: String): Boolean = try {
     val values = JSONArray(encoded)
     values.length() == 1 && values.optJSONObject(0)?.optString("type") in
-        setOf("nodeReference", "url", "pageReference")
+        setOf("link", "nodeReference", "url", "pageReference")
 } catch (_: Throwable) {
     false
 }
 
-internal fun outlinerDropPlacement(localY: Float, rowHeight: Float, localX: Float = 0f): String {
+internal fun outlinerDropPlacement(localY: Float, rowHeight: Float, localX: Float, horizontalTravel: Float): String {
     val height = if (rowHeight <= 0) 1f else rowHeight
     return when {
         localY < minOf(16f, height * 0.25f) -> "before"
-        localX > 100f -> "inside"
+        localX >= 22f && horizontalTravel >= 22f -> "inside"
         else -> "after"
     }
 }
@@ -304,7 +812,7 @@ internal fun outlinerDropPlacement(localY: Float, rowHeight: Float, localX: Floa
 // --- markup-json ---
 
 @Composable
-private fun ProjectedMarkup(
+internal fun ProjectedMarkup(
     youtubeStarts: MutableMap<String, Int>,
     encoded: String,
     fallback: String,
@@ -319,6 +827,8 @@ private fun ProjectedMarkup(
             style = outlinerBodyStyle.copy(
                 textDecoration = completedDecoration
             ),
+            maxLines = if (LocalOutlinerInteraction.current == "preview") 5 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis,
         )
         return
     }
@@ -352,7 +862,7 @@ private fun MarkupChunk(
         MarkupInlineText(
             annotated = annotated,
             modifier = Modifier.fillMaxWidth().testTag("block.rich.inline.$index"),
-            inlineContent = inlineMathContent(chunk),
+            mathNodes = chunk,
             onOpenNode = onOpenNode,
             onTapFallback = onTapFallback,
         )
@@ -501,17 +1011,19 @@ private fun inlineMathSources(nodes: List<JSONObject>, result: MutableSet<String
 }
 
 @Composable
-private fun inlineMathContent(nodes: List<JSONObject>): Map<String, InlineTextContent> {
+private fun inlineMathContent(sources: Set<String>, availableWidth: Int): Map<String, InlineTextContent> {
     val density = LocalDensity.current
     val size = with(density) { outlinerBodyStyle.fontSize.toPx() }
     val content = linkedMapOf<String, InlineTextContent>()
-    for (source in inlineMathSources(nodes)) {
-        val bitmap = rememberFormulaBitmap(source, size)
-        val width = with(density) { (bitmap?.width?.toFloat() ?: (size * maxOf(1, source.length) * .55f)).toSp() }
-        val height = with(density) { (bitmap?.height?.toFloat() ?: size).toSp() }
+    for (source in sources) {
+        val bitmap = rememberFormulaBitmap(source, size) ?: continue
+        if (availableWidth <= 1) continue
+        // A placeholder wider than the paragraph can drop the formula altogether.
+        val widthPx = minOf(bitmap.width, availableWidth - 1)
+        val width = with(density) { widthPx.toSp() }
+        val height = with(density) { (bitmap.height * (widthPx.toFloat() / bitmap.width)).toSp() }
         content["math:" + source] = InlineTextContent(Placeholder(width, height, PlaceholderVerticalAlign.TextCenter)) {
-            if (bitmap == null) Text(source, style = outlinerBodyStyle)
-            else Image(bitmap.asImageBitmap(), contentDescription = source, modifier = Modifier.fillMaxSize())
+            Image(bitmap.asImageBitmap(), contentDescription = source, modifier = Modifier.fillMaxSize())
         }
     }
     return content
@@ -524,16 +1036,23 @@ private fun MarkupInlineText(
     onOpenNode: (String) -> Unit,
     onTapFallback: () -> Unit,
     textStyle: TextStyle? = null,
-    inlineContent: Map<String, InlineTextContent> = emptyMap(),
+    mathNodes: List<JSONObject> = emptyList(),
 ) {
     val context = LocalContext.current
     val openNode by rememberUpdatedState(onOpenNode)
     val edit by rememberUpdatedState(onTapFallback)
     val linkColor = luiThemeColor("link", foreground = true) ?: MaterialTheme.colorScheme.primary
-    val linked = remember(annotated, context, linkColor) {
+    val selectionMode = LocalOutlinerSelection.current
+    val usesBlockMenu = LocalOutlinerBlockActions.current
+    val interaction = LocalOutlinerInteraction.current
+    val mathSources = remember(mathNodes) { inlineMathSources(mathNodes) }
+    var paragraphWidth by remember { mutableIntStateOf(0) }
+    val mathLayout = if (mathSources.isEmpty()) Modifier else
+        Modifier.fillMaxWidth().onSizeChanged { paragraphWidth = it.width }
+    val linked = remember(annotated, context, linkColor, selectionMode) {
         val links = annotated.getStringAnnotations(0, annotated.length)
             .filter { it.tag in setOf(TAG_NODE, TAG_URL, TAG_TIMESTAMP) }
-        if (links.isEmpty()) annotated else AnnotatedString.Builder(annotated).apply {
+        if (links.isEmpty() || selectionMode) annotated else AnnotatedString.Builder(annotated).apply {
             for (link in links) {
                 addStyle(SpanStyle(color = linkColor), link.start, link.end)
                 addLink(LinkAnnotation.Clickable(link.tag,
@@ -552,17 +1071,18 @@ private fun MarkupInlineText(
     // every newly composed row, and expose link/edit actions to accessibility.
     Text(
         text = linked,
-        inlineContent = inlineContent,
+        // Until a bitmap is available, Compose lays out its alternate TeX as ordinary text.
+        inlineContent = inlineMathContent(mathSources, paragraphWidth),
         style = textStyle ?: outlinerBodyStyle.copy(
             color = MaterialTheme.colorScheme.onSurface
         ),
         // The row owns fallback gestures; annotated links consume short taps here.
-        modifier = modifier
+        modifier = modifier.then(mathLayout)
             // A link-only block otherwise has no tappable surface that enters
             // editing: Text consumes every short tap to open the URL. Observe
             // a hold before the link handler and turn it into the block's edit
             // action, while leaving ordinary taps to native link semantics.
-            .pointerInput(edit) {
+            .then(if (usesBlockMenu) Modifier else Modifier.pointerInput(edit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(
                         requireUnconsumed = false,
@@ -573,10 +1093,14 @@ private fun MarkupInlineText(
                         edit()
                     }
                 }
-            }
+            })
             .semantics {
-                onClick(label = "Edit block") { onTapFallback(); true }
+                if (interaction == null) {
+                    onClick(label = "Edit block") { onTapFallback(); true }
+                }
             },
+        maxLines = if (interaction == "preview") 5 else Int.MAX_VALUE,
+        overflow = TextOverflow.Ellipsis,
     )
 }
 
@@ -588,6 +1112,9 @@ private fun MarkupRichNode(
     onTapFallback: () -> Unit,
     youtubeStarts: MutableMap<String, Int>,
 ) {
+    val richType = node.optString("type")
+    val selfTagged = richType in setOf("math", "table", "html", "image", "codeBlock", "video", "youtubeTimestamp")
+    Box(modifier = if (selfTagged) Modifier else Modifier.testTag("block.rich.$richType")) {
     when (node.optString("type")) {
         "table" -> MarkupTable(node, completedDecoration, onOpenNode, onTapFallback, youtubeStarts)
         "quote" -> {
@@ -605,7 +1132,7 @@ private fun MarkupRichNode(
             ) {
                 MarkupInlineText(
                     annotated = annotated,
-                    inlineContent = inlineMathContent(listOf(node)),
+                    mathNodes = listOf(node),
                     modifier = Modifier.padding(start = 13.dp),
                     onOpenNode = onOpenNode,
                     onTapFallback = onTapFallback,
@@ -633,7 +1160,10 @@ private fun MarkupRichNode(
                     appendQueryParameter("start", start.toString())
                 }.build().toString()
             }
-            AndroidEmbeddedMedia(url = url, isVideo = true, headers = mediaHeaders(node))
+            val videoTag = "block.rich.video" + (start?.let { ".start.$it" } ?: "")
+            Box(modifier = Modifier.testTag(videoTag)) {
+                AndroidEmbeddedMedia(url = url, isVideo = true, headers = mediaHeaders(node))
+            }
         }
         "iframe" -> AndroidEmbeddedMedia(url = node.optString("embedURL"), isVideo = false, headers = mediaHeaders(node))
         "html" -> AndroidHtml(node.optString("text"))
@@ -641,13 +1171,17 @@ private fun MarkupRichNode(
         "youtubeTimestamp" -> {
             val target = node.optString("url")
             val seconds = node.optInt("seconds", -1)
+            val activeStart = youtubeStarts[target]
+            val timestampTag = "block.rich.youtubeTimestamp" + (activeStart?.let { ".start.$it" } ?: "")
             TextButton(onClick = { youtubeStarts[target] = seconds },
-                enabled = androidEmbeddedMediaUri(target) != null && seconds >= 0) {
+                enabled = androidEmbeddedMediaUri(target) != null && seconds >= 0,
+                modifier = Modifier.testTag(timestampTag)) {
                 Text("◷ " + node.optString("text"))
             }
         }
         "cloze" -> AndroidCloze(node.optString("text"))
         else -> Text(node.optString("text"), style = outlinerBodyStyle)
+    }
     }
 }
 
@@ -757,24 +1291,31 @@ private fun AndroidLinkedImage(url: String, alt: String) {
 }
 
 @Composable
-private fun ProjectedAsset(
+internal fun ProjectedAsset(
     uuid: String, title: String, assetType: String, localPath: String,
     loadImage: (suspend (String, String) -> String)?, onPreview: ((String) -> Unit)?,
+    preview: Boolean,
+    onBlockMenu: (() -> Unit)?, blockMenuLabel: String,
+    onOpenFile: (() -> Unit)? = null,
 ) {
     when {
+        isImageAsset(assetType, localPath) ->
+            GraphImagePreview(uuid, title, assetType, localPath, loadImage, onPreview, onBlockMenu, blockMenuLabel)
+        preview -> AssetFallback(title)
         assetType.lowercase() in listOf("pdf", "application/pdf") || localPath.endsWith(".pdf", ignoreCase = true) ->
             PdfAssetButton(uuid, title, assetType, localPath, loadImage)
-        isImageAsset(assetType, localPath) ->
-            GraphImagePreview(uuid, title, assetType, localPath, loadImage, onPreview)
         localPath.isNotEmpty() && isAudioAsset(assetType, localPath) ->
             AndroidAudioPlaybackRow(title = title, path = localPath)
-        else -> AssetFallback(title)
+        else -> AssetFallback(title, onOpenFile)
     }
 }
 
 @Composable
-private fun AssetFallback(title: String) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+private fun AssetFallback(title: String, onOpen: (() -> Unit)? = null) {
+    Row(
+        modifier = if (onOpen == null) Modifier else Modifier.clickable(onClick = onOpen),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Icon(Icons.Filled.Add, contentDescription = null)
         Text(title, modifier = Modifier.padding(start = 8.dp))
     }
@@ -833,36 +1374,43 @@ private fun AndroidAudioPlaybackRow(title: String, path: String) {
         }
     }
 
+    val togglePlayback: () -> Unit = {
+        scope.launch {
+            if (sessionId < 0) {
+                val result = player.start(path)
+                sessionId = (result["sessionId"] as? Number)?.toInt() ?: -1
+                playing = sessionId >= 0
+            } else if (playing) {
+                player.pause(sessionId)
+                playing = false
+            } else {
+                player.resume(sessionId)
+                playing = true
+            }
+        }
+    }
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(
+                onClickLabel = if (playing) "Pause audio" else "Play audio",
+                onClick = togglePlayback,
+            )
+            .semantics {
+                contentDescription = if (playing) "Pause audio" else "Play audio"
+            }
+            .testTag("player.asset.audio"),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         ) {
-            IconButton(
-                onClick = {
-                    scope.launch {
-                        if (sessionId < 0) {
-                            val result = player.start(path)
-                            sessionId = (result["sessionId"] as? Number)?.toInt() ?: -1
-                            playing = sessionId >= 0
-                        } else if (playing) {
-                            player.pause(sessionId)
-                            playing = false
-                        } else {
-                            player.resume(sessionId)
-                            playing = true
-                        }
-                    }
-                },
-                modifier = Modifier.testTag("button.audio.play"),
-            ) {
+            Box(modifier = Modifier.padding(12.dp).testTag("button.audio.play")) {
                 Icon(
                     if (playing) Icons.Filled.Add else Icons.Filled.PlayArrow,
-                    contentDescription = if (playing) "Pause" else "Play",
+                    contentDescription = null,
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
@@ -949,6 +1497,8 @@ internal fun GraphImagePreview(
     uuid: String, title: String, assetType: String, localPath: String,
     loadImage: (suspend (String, String) -> String)?,
     onPreview: ((String) -> Unit)?,
+    onBlockMenu: (() -> Unit)? = null,
+    blockMenuLabel: String = "More actions",
 ) {
     var retry by remember(uuid, localPath) { mutableIntStateOf(0) }
     var loadedPath by remember(uuid, localPath) { mutableStateOf("") }
@@ -978,6 +1528,9 @@ internal fun GraphImagePreview(
         Image(bitmap = image, contentDescription = title,
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                 .then(if (onPreview != null) Modifier.clickable { onPreview(loadedPath) } else Modifier)
+                .then(if (onBlockMenu != null) Modifier.semantics {
+                    onLongClick(label = blockMenuLabel) { onBlockMenu(); true }
+                } else Modifier)
                 .testTag("asset.preview.image"), contentScale = ContentScale.FillWidth)
     } else if (failed) {
         Row(verticalAlignment = Alignment.CenterVertically) {

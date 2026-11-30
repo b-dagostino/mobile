@@ -26,13 +26,15 @@ let settings_language_choice_radio model_source
       (View_base.settings_language_choice_identifier choice)
     ~on_change:(fun _ ->
       ignore (send (Model.ChooseSettingsLanguage choice.id)))
-    ~text:(View_base.settings_language_choice_title choice) []
+    ~text:(View_base.settings_language_choice_title
+             (Signal.sample model_source) choice) []
 
-let settings_language_choice_menu_item choice_source send : t =
+let settings_language_choice_menu_item model_source choice_source send : t =
   let choice = Signal.sample choice_source in
   menu_item
     ~text_signal:
-      (Signal.map View_base.settings_language_choice_title choice_source)
+      (Signal.map2 View_base.settings_language_choice_title model_source
+         choice_source)
     ~accessibility_identifier:
       (View_base.settings_language_choice_identifier choice)
     ~on_press:(fun _ ->
@@ -71,9 +73,9 @@ let settings_language_control (context : Lui_ui.ui_context) model_source
                    let choice = Signal.sample choice_source in
                    dropdown_menu_item
                      ~text_signal:
-                       (Signal.map
+                       (Signal.map2
                           View_base.settings_language_choice_title
-                          choice_source)
+                          model_source choice_source)
                      ~selected_signal:
                        (Signal.map
                           (fun (model : Model.logseq_model) ->
@@ -166,8 +168,8 @@ let settings_community_link_row (context : Lui_ui.ui_context) model_source
       [
         list_item
           ~text_signal:
-            (Signal.map View_base.settings_community_link_title
-               link_source)
+            (Signal.map2 View_base.settings_community_link_title
+               model_source link_source)
           ~icon:(`app "open-external") ~padding:0
           ~accessibility_identifier:
             (View_base.settings_community_link_identifier link)
@@ -190,8 +192,8 @@ let settings_community_link_row (context : Lui_ui.ui_context) model_source
       [
         list_item
           ~text_signal:
-            (Signal.map View_base.settings_community_link_title
-               link_source)
+            (Signal.map2 View_base.settings_community_link_title
+               model_source link_source)
           ~padding:0
           ~accessibility_identifier:
             (View_base.settings_community_link_identifier link)
@@ -242,198 +244,6 @@ let runtime_log_row record_source : t =
         ~style_class:"caption" [];
       separator [];
     ]
-
-let settings_tab_row (context : Lui_ui.ui_context) model_source tab title
-    send : t =
-  let label_source =
-    Signal.map (fun (current : Model.logseq_model) ->
-        View_base.tab_toggle_label current tab)
-      model_source
-  in
-  let toggle_disabled_source =
-    Signal.map (fun (_ : Model.logseq_model) ->
-        Model.required_sidebar_tab_ tab)
-      model_source
-  in
-  let movement_visible_source =
-    Signal.map (fun (current : Model.logseq_model) ->
-        View_base.tab_movement_visible_ current tab)
-      model_source
-  in
-  let up_disabled_source =
-    Signal.map (fun (current : Model.logseq_model) ->
-        View_base.tab_move_up_disabled_ current tab)
-      model_source
-  in
-  let down_disabled_source =
-    Signal.map (fun (current : Model.logseq_model) ->
-        View_base.tab_move_down_disabled_ current tab)
-      model_source
-  in
-  let selection_glyph_source =
-    Signal.map (fun (current : Model.logseq_model) ->
-        View_base.tab_selection_glyph current tab)
-      model_source
-  in
-  let selection_icon_source =
-    Signal.map (fun (current : Model.logseq_model) ->
-        View_base.tab_selection_icon_name current tab)
-      model_source
-  in
-  if Lui_ui.host context = KotlinHost then
-    row ~cross:`center ~padding:8 ~background:"surface-container-low"
-      ~corner_radius:12
-      ~accessibility_identifier:("row.settings.tab." ^ tab)
-      [
-        row ~grow:1.0 ~cross:`center ~gap:8
-          [
-            View_base.with_label_signal label_source
-              (View_base.with_string_prop_signal InlineIconName
-                 selection_icon_source
-                 (button ~icon_placement:`trailing ~variant:`ghost
-                    ~disabled_signal:toggle_disabled_source
-                    ~accessibility_identifier:
-                      (View_base.tab_toggle_identifier tab)
-                    ~on_press:(fun _ ->
-                      ignore (send (Model.ToggleSidebarTab tab)))
-                    ~text:title []));
-            spacer [];
-            if_ ~test:movement_visible_source
-              (icon_button ~icon:(`app "arrow-up") ~size:`icon
-                 ~disabled_signal:up_disabled_source ~variant:`ghost
-                 ~label:(View_base.tr (Signal.sample model_source) "Move tab up")
-                 ~accessibility_identifier:(View_base.tab_up_identifier tab)
-                 ~on_press:(fun _ ->
-                   ignore (send (Model.MoveSidebarTab (tab, -1))))
-                 []);
-            if_ ~test:movement_visible_source
-              (icon_button ~icon:(`app "arrow-down") ~size:`icon
-                 ~disabled_signal:down_disabled_source ~variant:`ghost
-                 ~label:(View_base.tr (Signal.sample model_source) "Move tab down")
-                 ~accessibility_identifier:
-                   (View_base.tab_down_identifier tab)
-                 ~on_press:(fun _ ->
-                   ignore (send (Model.MoveSidebarTab (tab, 1))))
-                 []);
-          ];
-      ]
-  else
-    list_item
-      ~accessibility_identifier:("row.settings.tab." ^ tab)
-      [
-        row ~grow:1.0 ~cross:`center ~gap:8
-          [
-            View_base.with_label_signal label_source
-              (button ~grow:1.0 ~variant:`ghost
-                 ~disabled_signal:toggle_disabled_source
-                 ~accessibility_identifier:
-                   (View_base.tab_toggle_identifier tab)
-                 ~on_press:(fun _ ->
-                   ignore (send (Model.ToggleSidebarTab tab)))
-                 ~text:title []);
-            text ~value:(reactive selection_glyph_source)
-              ~foreground:"accent" [];
-            if_ ~test:movement_visible_source
-              (button ~disabled_signal:up_disabled_source ~variant:`ghost
-                 ~label:(View_base.tr (Signal.sample model_source) "Move tab up")
-                 ~accessibility_identifier:(View_base.tab_up_identifier tab)
-                 ~on_press:(fun _ ->
-                   ignore (send (Model.MoveSidebarTab (tab, -1))))
-                 ~text:"\xE2\x86\x91" []);
-            if_ ~test:movement_visible_source
-              (button ~disabled_signal:down_disabled_source
-                 ~variant:`ghost ~label:(View_base.tr (Signal.sample model_source) "Move tab down")
-                 ~accessibility_identifier:
-                   (View_base.tab_down_identifier tab)
-                 ~on_press:(fun _ ->
-                   ignore (send (Model.MoveSidebarTab (tab, 1))))
-                 ~text:"\xE2\x86\x93" []);
-          ];
-      ]
-
-let settings_tabs_screen (context : Lui_ui.ui_context) model_source send :
-    t =
-  if Lui_ui.host context = KotlinHost then
-    column ~grow:1.0 ~cross:`stretch ~gap:10 ~padding:16
-      ~accessibility_identifier:"screen.settings.tabs"
-      [
-        text ~style_class:"headline" ~foreground:"muted-foreground"
-          ~value:(View_base.tr (Signal.sample model_source) "Visible tabs") [];
-        list ~grow:1.0 ~gap:8
-          ~accessibility_identifier:"list.settings.tabs"
-          [
-            settings_tab_row context model_source "journals" "Journals"
-              send;
-            if_
-              ~test:
-                (Signal.map View_base.settings_flashcards_before_graphs_
-                   model_source)
-              (settings_tab_row context model_source "flashcards"
-                 "Flashcards" send);
-            settings_tab_row context model_source "graphs" "Graphs" send;
-            if_
-              ~test:
-                (Signal.map View_base.settings_flashcards_after_graphs_
-                   model_source)
-              (settings_tab_row context model_source "flashcards"
-                 "Flashcards" send);
-            text ~style_class:"footnote" ~foreground:"muted-foreground"
-              ~value:
-                "Journals and Graphs are always available. Use the \
-                 arrows to reorder tabs."
-              [];
-            if_
-              ~test:
-                (Signal.map View_base.settings_available_tabs_present_
-                   model_source)
-              (text ~style_class:"headline" ~foreground:"muted-foreground"
-                 ~accessibility_identifier:"text.settings.tabs.available"
-                 ~value:(View_base.tr (Signal.sample model_source) "Available tabs") []);
-            if_
-              ~test:
-                (Signal.map View_base.settings_available_tabs_present_
-                   model_source)
-              (settings_tab_row context model_source "flashcards"
-                 "Flashcards" send);
-          ];
-      ]
-  else
-    list ~accessibility_identifier:"screen.settings.tabs"
-      [
-        heading ~level:`h3 ~value:(View_base.tr (Signal.sample model_source) "Visible tabs") [];
-        settings_tab_row context model_source "journals" "Journals" send;
-        if_
-          ~test:
-            (Signal.map View_base.settings_flashcards_before_graphs_
-               model_source)
-          (settings_tab_row context model_source "flashcards"
-             "Flashcards" send);
-        settings_tab_row context model_source "graphs" "Graphs" send;
-        if_
-          ~test:
-            (Signal.map View_base.settings_flashcards_after_graphs_
-               model_source)
-          (settings_tab_row context model_source "flashcards"
-             "Flashcards" send);
-        text ~style_class:"footnote" ~foreground:"muted-foreground"
-          ~value:
-            "Journals and Graphs are always available. Use the arrows \
-             to reorder tabs."
-          [];
-        if_
-          ~test:
-            (Signal.map View_base.settings_available_tabs_present_
-               model_source)
-          (heading ~level:`h3
-             ~accessibility_identifier:"text.settings.tabs.available"
-             ~value:(View_base.tr (Signal.sample model_source) "Available tabs") []);
-        if_
-          ~test:
-            (Signal.map View_base.settings_available_tabs_present_
-               model_source)
-          (settings_tab_row context model_source "flashcards"
-             "Flashcards" send);
-      ]
 
 let runtime_log_toolbar (context : Lui_ui.ui_context) model_source send : t
     =
@@ -538,39 +348,18 @@ let settings_toggle_spell_check send enabled =
 let settings_toggle_auto_correction send enabled =
   ignore (send (Model.ToggleAutoCorrection enabled))
 
+let android_settings_group ?gap ?padding ?padding_horizontal ?style_class ?accessibility_identifier children =
+  column ?gap ?padding ?padding_horizontal ?style_class ?accessibility_identifier
+    ~cross:`stretch ~background:"settings-group" ~corner_radius:24 children
+
 let settings_general_card (context : Lui_ui.ui_context) model_source send :
     t =
   if Lui_ui.host context = KotlinHost then
-    column ~gap:0 ~cross:`stretch
-      ~accessibility_identifier:"layout.settings.general-card"
+    android_settings_group ~gap:0 ~accessibility_identifier:"layout.settings.general-card"
       [
         settings_appearance_control context model_source send;
         settings_dark_theme_control context model_source send;
         settings_language_control context model_source send;
-        list_item
-          ~accessibility_identifier:"link.settings.tabs"
-          ~on_press:(press send Model.OpenSettingsTabs)
-          [
-            row ~grow:1.0 ~cross:`center ~gap:12
-              [
-                column ~grow:1.0 ~gap:2
-                  ~accessibility_identifier:"layout.settings.tabs-copy"
-                  [
-                    text ~value:(View_base.tr (Signal.sample model_source) "Tabs") [];
-                    text
-                      ~value:
-                        (reactive (Signal.map View_base.settings_tabs_summary
-                           model_source))
-                      ~style_class:"footnote"
-                      ~foreground:"muted-foreground"
-                      ~accessibility_identifier:
-                        "text.settings.tabs.selection" [];
-                  ];
-                icon ~name:(`app "chevron-right") ~width:20 ~height:20
-                  ~foreground:"muted-foreground"
-                  ~accessibility_identifier:"icon.settings.tabs" [];
-              ];
-          ];
       ]
   else
     column ~gap:12 ~padding:16 ~background:"surface" ~corner_radius:14
@@ -596,30 +385,12 @@ let settings_general_card (context : Lui_ui.ui_context) model_source send :
             spacer [];
             settings_language_control context model_source send;
           ];
-        separator [];
-        list_item ~padding:0
-          ~accessibility_identifier:"link.settings.tabs"
-          ~on_press:(press send Model.OpenSettingsTabs)
-          [
-            row ~grow:1.0 ~cross:`center
-              [
-                text ~value:(View_base.tr (Signal.sample model_source) "Tabs") [];
-                spacer [];
-                text
-                  ~value:
-                    (reactive (Signal.map View_base.settings_tabs_summary
-                       model_source))
-                  ~style_class:"single-line" ~foreground:"secondary"
-                  ~accessibility_identifier:"text.settings.tabs.selection"
-                  [];
-              ];
-          ];
       ]
 
 let settings_editor_card model_source (context : Lui_ui.ui_context) spell_check_source
     auto_correction_source send : t =
   if Lui_ui.host context = KotlinHost then
-    column ~gap:0 ~cross:`stretch ~padding_horizontal:16
+    android_settings_group ~gap:0 ~padding_horizontal:16
       [
         switch_ ~min_height:56 ~checked_signal:spell_check_source
           ~accessibility_identifier:"switch.settings.spell-check"
@@ -641,6 +412,32 @@ let settings_editor_card model_source (context : Lui_ui.ui_context) spell_check_
           ~on_toggle:(settings_toggle_auto_correction send)
           ~text:(View_base.tr (Signal.sample model_source) "Auto-correction") [];
       ]
+
+let settings_push_controls context model_source send =
+  let current = Signal.sample model_source in
+  let disabled_signal = Signal.map Model.saving_push_preferences model_source in
+  let setting id label value update =
+    let checked_signal = Signal.map (fun model -> value model.Model.push_preferences) model_source in
+    let on_toggle enabled =
+      let current = (Signal.sample model_source).Model.push_preferences in
+      ignore (send (Model.SetPushPreference (update current enabled))) in
+    let accessibility_identifier = "switch.settings.push." ^ id in
+    let text = View_base.tr current label in
+    if Lui_ui.host context = KotlinHost then
+      switch_ ~min_height:56 ~checked_signal ~disabled_signal ~accessibility_identifier
+        ~on_toggle ~text []
+    else
+      with_native_control_tint "switch" (toggle ~checked_signal ~disabled_signal ~accessibility_identifier
+        ~on_toggle ~text []) in
+  [
+    setting "enabled" "Enable system notifications" (fun p -> p.Model.enabled) (fun p enabled -> {p with Model.enabled});
+    setting "comments" "Comments" (fun p -> p.Model.comments) (fun p comments -> {p with Model.comments});
+    setting "reactions" "Reactions" (fun p -> p.Model.reactions) (fun p reactions -> {p with Model.reactions});
+    if_ ~test:(Signal.map (fun model -> model.Model.push_error <> None) model_source)
+      (text ~value:(reactive (Signal.map (fun model ->
+        Option.fold ~none:"" ~some:(View_base.tr current) model.Model.push_error) model_source))
+        ~foreground:"error-foreground" ~style_class:"caption" []);
+  ]
 
 let settings_export_row model_source (context : Lui_ui.ui_context) send : t =
   if Lui_ui.host context = KotlinHost then
@@ -666,15 +463,15 @@ let settings_runtime_log_row model_source (context : Lui_ui.ui_context) send : t
       ~text:(View_base.tr (Signal.sample model_source) "Check log") []
 
 let settings_sign_out_row model_source (context : Lui_ui.ui_context) send : t =
+  let label = View_base.tr (Signal.sample model_source) "Sign Out" in
+  let id = "button.sign-out" in
+  let on_press = press send Model.RequestSignOut in
   if Lui_ui.host context = KotlinHost then
-    list_item ~icon:(`app "sign-out") ~padding:0
-      ~accessibility_identifier:"button.sign-out"
-      ~on_press:(press send Model.RequestSignOut)
-      ~text:(View_base.tr (Signal.sample model_source) "Sign Out") []
+    list_item ~padding:0 ~accessibility_identifier:id ~on_press
+      [icon ~name:(`app "sign-out") ~width:24 ~height:24 ~foreground:"error-foreground" [];
+       text ~value:label ~foreground:"error-foreground" []]
   else
-    list_item ~padding:0 ~accessibility_identifier:"button.sign-out"
-      ~on_press:(press send Model.RequestSignOut)
-      ~text:(View_base.tr (Signal.sample model_source) "Sign Out") []
+    list_item ~foreground:"red" ~accessibility_identifier:id ~on_press ~text:label []
 
 let sign_in_label ?(centered = false) model_source : t =
   row ~main:(if centered then `center else `start) ~gap:8 ~cross:`center [
@@ -684,15 +481,17 @@ let sign_in_label ?(centered = false) model_source : t =
       if View_base.authentication_signing_in_ current then "Signing in…" else "Sign in") model_source)) [];
   ]
 
-let settings_account_row context model_source send : t =
+let settings_account_row model_source send : t =
   let signed_out = Signal.map View_base.authentication_required_ model_source in
   column ~gap:8 [
     if_ ~test:signed_out
       (list_item ~accessibility_identifier:"button.sign-in"
          ~disabled_signal:(Signal.map View_base.authentication_signing_in_ model_source)
          ~on_press:(press send Model.SignIn) [sign_in_label model_source]);
-    if_ ~test:(Signal.map not signed_out) (settings_sign_out_row model_source context send);
-
+    if_ ~test:(Signal.map not signed_out)
+      (list_item ~padding:0 ~accessibility_identifier:"button.settings.account-profile"
+        ~on_press:(press send Model.OpenAccountProfile)
+        ~text:(View_base.tr (Signal.sample model_source) "Edit Profile") []);
   ]
 
 let sign_out_dialog model_source (context : Lui_ui.ui_context) send : t =
@@ -751,10 +550,17 @@ let sign_out_dialog model_source (context : Lui_ui.ui_context) send : t =
 
 let settings_kotlin_screen (context : Lui_ui.ui_context) model_source
     send : t =
-  let card_bg = "background" in
   column ~gap:24 ~padding_horizontal:8 ~padding_vertical:16 ~cross:`stretch
     ~accessibility_identifier:"screen.settings"
     [
+      column ~gap:8 ~cross:`stretch
+        [
+          text ~style_class:"subheadline semibold" ~padding_horizontal:16 ~foreground:"primary"
+            ~accessibility_identifier:"label.settings.account"
+            ~value:(View_base.tr (Signal.sample model_source) "Account") [];
+          android_settings_group ~padding_horizontal:16
+            [settings_account_row model_source send];
+        ];
       column ~gap:8 ~cross:`stretch
         [
           text ~style_class:"subheadline semibold" ~padding_horizontal:16 ~foreground:"primary"
@@ -775,9 +581,17 @@ let settings_kotlin_screen (context : Lui_ui.ui_context) model_source
       column ~gap:8 ~cross:`stretch
         [
           text ~style_class:"subheadline semibold" ~padding_horizontal:16 ~foreground:"primary"
+            ~accessibility_identifier:"label.settings.push"
+            ~value:(View_base.tr (Signal.sample model_source) "System notifications") [];
+          android_settings_group ~padding_horizontal:16
+            (settings_push_controls context model_source send);
+        ];
+      column ~gap:8 ~cross:`stretch
+        [
+          text ~style_class:"subheadline semibold" ~padding_horizontal:16 ~foreground:"primary"
             ~accessibility_identifier:"label.settings.sync-server"
             ~value:(View_base.tr (Signal.sample model_source) "Sync server") [];
-          column ~gap:8 ~padding:16 ~cross:`stretch ~style_class:"form" ~background:card_bg
+          android_settings_group ~gap:8 ~padding:16 ~style_class:"form"
             [
               text_field
                 ~text_signal:
@@ -791,7 +605,7 @@ let settings_kotlin_screen (context : Lui_ui.ui_context) model_source
                 ~test:
                   (Signal.map View_base.settings_base_url_invalid_
                      model_source)
-                (text ~foreground:"destructive"
+                (text ~foreground:"error-foreground"
                    ~value:(View_base.tr (Signal.sample model_source) "Enter a valid HTTP or HTTPS URL.") []);
             ];
         ];
@@ -802,7 +616,7 @@ let settings_kotlin_screen (context : Lui_ui.ui_context) model_source
              text ~style_class:"subheadline semibold" ~padding_horizontal:16 ~foreground:"primary"
                ~accessibility_identifier:"label.settings.advanced"
                ~value:(View_base.tr (Signal.sample model_source) "Advanced") [];
-             column ~padding:16 ~background:card_bg
+             android_settings_group ~padding:16
                [ settings_export_row model_source context send ];
            ]);
       column ~gap:8 ~cross:`stretch
@@ -810,7 +624,7 @@ let settings_kotlin_screen (context : Lui_ui.ui_context) model_source
           text ~style_class:"subheadline semibold" ~padding_horizontal:16 ~foreground:"primary"
             ~accessibility_identifier:"label.settings.about"
             ~value:(View_base.tr (Signal.sample model_source) "About") [];
-          column ~gap:12 ~padding:16 ~background:card_bg
+          android_settings_group ~gap:12 ~padding:16
             [
               row
                 [
@@ -838,7 +652,7 @@ let settings_kotlin_screen (context : Lui_ui.ui_context) model_source
           text ~style_class:"subheadline semibold" ~padding_horizontal:16 ~foreground:"primary"
             ~accessibility_identifier:"label.settings.community"
             ~value:(View_base.tr (Signal.sample model_source) "Community") [];
-          column ~gap:12 ~padding:16 ~background:card_bg
+          android_settings_group ~gap:12 ~padding:16
             [
               keyed
                 ~source:
@@ -851,9 +665,8 @@ let settings_kotlin_screen (context : Lui_ui.ui_context) model_source
                     link_source send);
             ];
         ];
-      column ~padding:16 ~background:card_bg
+      android_settings_group ~padding:16
         [
-          settings_account_row context model_source send;
           list_item ~icon:(`app "open-external") ~padding:0
             ~accessibility_identifier:"link.settings.account-deletion"
             ~on_press:(press send (Model.OpenExternalURL "https://logseq.com/account-deletion"))
@@ -863,6 +676,8 @@ let settings_kotlin_screen (context : Lui_ui.ui_context) model_source
             ~on_press:(press send (Model.OpenExternalURL "https://logseq.com/privacy-policy"))
             ~text:(View_base.tr (Signal.sample model_source) "Privacy Policy") [];
         ];
+      if_ ~test:(Signal.map (fun current -> not (View_base.authentication_required_ current)) model_source)
+        (android_settings_group ~padding_horizontal:16 [settings_sign_out_row model_source context send]);
     ]
 
 (* Native grouped-settings form: a `form`-styled content column whose
@@ -871,38 +686,26 @@ let settings_kotlin_screen (context : Lui_ui.ui_context) model_source
    separators, Logseq accent toggles). *)
 let settings_form_screen (context : Lui_ui.ui_context) model_source send
     : t =
+  let can_sign_out = Signal.map (fun current -> not (View_base.authentication_required_ current)) model_source in
   let version_row label value_signal identifier : t =
     row ~cross:`center ~accessibility_identifier:identifier
       [
-        text ~value:label [];
+        text ~value:(View_base.tr (Signal.sample model_source) label) [];
         spacer [];
         text ~value:(reactive value_signal) ~foreground:"secondary" [];
       ]
   in
   column ~style_class:"form"
     ~accessibility_identifier:"screen.settings"
-    [
+    ([
+      heading ~value:(View_base.tr (Signal.sample model_source) "Account") ~foreground:"muted-foreground"
+        ~accessibility_identifier:"label.settings.account" [];
+      settings_account_row model_source send;
       heading ~value:(View_base.tr (Signal.sample model_source) "General") ~foreground:"muted-foreground"
         ~accessibility_identifier:"label.settings.general" [];
       settings_appearance_control context model_source send;
       settings_dark_theme_control context model_source send;
       settings_language_control context model_source send;
-      list_item ~accessibility_identifier:"link.settings.tabs"
-        ~on_press:(press send Model.OpenSettingsTabs)
-        [
-          row ~grow:1.0 ~cross:`center
-            [
-              text ~value:(View_base.tr (Signal.sample model_source) "Tabs") [];
-              spacer [];
-              text
-                ~value:
-                  (reactive (Signal.map View_base.settings_tabs_summary
-                     model_source))
-                ~style_class:"single-line" ~foreground:"secondary"
-                ~accessibility_identifier:
-                  "text.settings.tabs.selection" [];
-            ];
-        ];
       heading ~value:(View_base.tr (Signal.sample model_source) "Editor") ~foreground:"muted-foreground"
         ~accessibility_identifier:"label.settings.editor" [];
       with_native_control_tint "switch" (toggle
@@ -917,6 +720,9 @@ let settings_form_screen (context : Lui_ui.ui_context) model_source send
         ~accessibility_identifier:"switch.settings.auto-correction"
         ~on_toggle:(settings_toggle_auto_correction send)
         ~text:(View_base.tr (Signal.sample model_source) "Auto-correction") []);
+      heading ~value:(View_base.tr (Signal.sample model_source) "System notifications") ~foreground:"muted-foreground"
+        ~accessibility_identifier:"label.settings.push" [];
+    ] @ settings_push_controls context model_source send @ [
       heading ~value:(View_base.tr (Signal.sample model_source) "Sync server") ~foreground:"muted-foreground"
         ~accessibility_identifier:"label.settings.sync-server" [];
       text_field
@@ -928,7 +734,7 @@ let settings_form_screen (context : Lui_ui.ui_context) model_source send
       if_
         ~test:
           (Signal.map View_base.settings_base_url_invalid_ model_source)
-        (text ~foreground:"destructive"
+        (text ~foreground:"error-foreground"
            ~value:(View_base.tr (Signal.sample model_source) "Enter a valid HTTP or HTTPS URL.") []);
       if_
         ~test:(Signal.map View_base.selected_graph_local_ model_source)
@@ -960,8 +766,8 @@ let settings_form_screen (context : Lui_ui.ui_context) model_source send
         ~mount:(fun link_source ->
           list_item
             ~text_signal:
-              (Signal.map View_base.settings_community_link_title
-                 link_source)
+              (Signal.map2 View_base.settings_community_link_title
+                 model_source link_source)
             ~accessibility_identifier:
               (View_base.settings_community_link_identifier
                  (Signal.sample link_source))
@@ -973,59 +779,19 @@ let settings_form_screen (context : Lui_ui.ui_context) model_source send
                          : Model.settings_community_link)
                         .url)))
             []);
-      heading ~value:(View_base.tr (Signal.sample model_source) "Account")
-        ~accessibility_identifier:"label.settings.account" [];
-      settings_account_row context model_source send;
-    ]
+      if_ ~test:can_sign_out (heading ~value:"" []);
+      if_ ~test:can_sign_out (settings_sign_out_row model_source context send);
+    ])
 
 let settings_screen (context : Lui_ui.ui_context) model_source send : t =
   if Lui_ui.host context = KotlinHost then
     settings_kotlin_screen context model_source send
   else settings_form_screen context model_source send
 
-let settings_tabs_sheet (context : Lui_ui.ui_context) model_source send :
-    t =
-  if Lui_ui.host context = KotlinHost then
-    View_base.sheet ~model_source ~title:(View_base.tr (Signal.sample model_source) "Tabs") ~style_class:"navigation-content"
-      ~accessibility_identifier:"sheet.settings"
-      ~on_dismiss:(press send Model.BackSettings)
-      [
-        column ~grow:1.0
-          ~accessibility_identifier:"layout.settings.tabs-sheet"
-          [
-            settings_tabs_screen context model_source send;
-            row ~padding_horizontal:16 ~padding_vertical:12
-              ~background:"surface-container-low"
-              ~accessibility_identifier:"toolbar.settings.actions"
-              [
-                button ~variant:`secondary ~grow:1.0
-                  ~accessibility_identifier:"button.connection.cancel"
-                  ~on_press:(press send Model.BackSettings)
-                  ~text:(View_base.tr (Signal.sample model_source) "Back to Settings") [];
-              ];
-          ];
-      ]
-  else
-    View_base.sheet ~model_source ~title:(View_base.tr (Signal.sample model_source) "Tabs") ~style_class:"navigation-list"
-      ~accessibility_identifier:"sheet.settings.tabs"
-      ~on_dismiss:(press send Model.BackSettings)
-      [
-        settings_tabs_screen context model_source send;
-        toolbar ~orientation:`horizontal ~label:(View_base.tr (Signal.sample model_source) "Tabs actions")
-          ~style_class:"navigation-actions"
-          ~accessibility_identifier:"toolbar.settings.actions"
-          [
-            Lui_elements.toolbar_button ~style_class:"cancellation-action navigation-back-action" ~foreground:"foreground"
-              ~accessibility_identifier:"button.connection.cancel"
-              ~on_press:(press send Model.BackSettings)
-              ~text:(View_base.tr (Signal.sample model_source) "Settings") [];
-          ];
-      ]
-
 let runtime_log_actions model_source (context : Lui_ui.ui_context) send : t =
   if Lui_ui.host context = KotlinHost then
     row ~gap:12 ~padding_horizontal:16 ~padding_vertical:12
-      ~background:"surface-container-low"
+      ~background:"background"
       ~accessibility_identifier:"toolbar.settings.actions"
       [
         button ~variant:`secondary ~grow:1.0
@@ -1033,7 +799,7 @@ let runtime_log_actions model_source (context : Lui_ui.ui_context) send : t =
           ~on_press:(press send Model.RefreshRuntimeLog)
           ~text:(View_base.tr (Signal.sample model_source) "Refresh") [];
         button ~variant:`primary ~grow:1.0
-          ~accessibility_identifier:"button.connection.apply"
+          ~accessibility_identifier:"button.log.done"
           ~on_press:(press send Model.DismissRuntimeLog)
           ~text:(View_base.tr (Signal.sample model_source) "Done") [];
       ]
@@ -1047,7 +813,7 @@ let runtime_log_actions model_source (context : Lui_ui.ui_context) send : t =
           ~on_press:(press send Model.RefreshRuntimeLog)
           ~text:(View_base.tr (Signal.sample model_source) "Refresh") [];
         Lui_elements.toolbar_button ~style_class:"confirmation-action" ~foreground:"foreground"
-          ~accessibility_identifier:"button.connection.apply"
+          ~accessibility_identifier:"button.log.done"
           ~on_press:(press send Model.DismissRuntimeLog)
           ~text:(View_base.tr (Signal.sample model_source) "Done") [];
       ]
@@ -1086,7 +852,7 @@ let settings_main_sheet (context : Lui_ui.ui_context) model_source send :
           [
             scroll ~grow:1.0 [ settings_screen context model_source send ];
             row ~gap:12 ~main:`end_ ~padding_horizontal:24 ~padding_vertical:16
-              ~background:"surface-container-low"
+              ~background:"background"
               ~accessibility_identifier:"toolbar.settings.actions"
               [
                 spacer ~grow:1.0 [];
@@ -1111,9 +877,6 @@ let settings_main_sheet (context : Lui_ui.ui_context) model_source send :
       [
         settings_screen context model_source send;
         if_
-          ~test:(Signal.map View_base.settings_tabs_visible_ model_source)
-          (settings_tabs_sheet context model_source send);
-        if_
           ~test:(Signal.map View_base.runtime_log_visible_ model_source)
           (runtime_log_sheet context model_source send);
         toolbar ~orientation:`horizontal ~label:(View_base.tr (Signal.sample model_source) "Settings actions")
@@ -1136,18 +899,16 @@ let settings_main_sheet (context : Lui_ui.ui_context) model_source send :
 
 let settings_sheet (context : Lui_ui.ui_context) model_source send : t =
   if Lui_ui.host context = KotlinHost then
-    stack
-      [
-        if_
-          ~test:(Signal.map View_base.settings_main_visible_ model_source)
+    custom (fun context parent ->
+      let node = Lui_ui.platform_tweak context "settings-material-surface" in
+      ignore (mount context ~parent:node (stack [
+        if_ ~test:(Signal.map View_base.settings_main_visible_ model_source)
           (settings_main_sheet context model_source send);
-        if_
-          ~test:(Signal.map View_base.settings_tabs_visible_ model_source)
-          (settings_tabs_sheet context model_source send);
-        if_
-          ~test:(Signal.map View_base.runtime_log_visible_ model_source)
+        if_ ~test:(Signal.map View_base.runtime_log_visible_ model_source)
           (runtime_log_sheet context model_source send);
-      ]
+      ]));
+      attach context parent node;
+      node)
   else settings_main_sheet context model_source send
 
 let page_delete_dialog model_source (context : Lui_ui.ui_context) send : t =
@@ -1204,12 +965,18 @@ let page_delete_dialog model_source (context : Lui_ui.ui_context) send : t =
       ]
 
 let sync_status_sheet (context : Lui_ui.ui_context) model_source send : t =
+  let sync_now ?variant () =
+    if_ ~test:(Signal.map (fun current -> not (View_base.sync_indicator_synced current)) model_source)
+      (button ?variant ~accessibility_identifier:"button.sync-now"
+         ~on_press:(press send Model.SyncNow)
+         ~text:(View_base.tr (Signal.sample model_source) "Sync now") [])
+  in
   let sync_row identifier label value_signal : t =
     list_item ~accessibility_identifier:identifier
       [
         row ~grow:1.0 ~cross:`center ~main:`space_between
           [
-            text ~value:label [];
+            text ~value:(View_base.tr (Signal.sample model_source) label) [];
             text ~value:(reactive value_signal) ~foreground:"secondary"
               ~text_alignment:`end_ [];
           ];
@@ -1271,10 +1038,7 @@ let sync_status_sheet (context : Lui_ui.ui_context) model_source send : t =
                   ~accessibility_identifier:"button.sync.done"
                   ~on_press:(press send Model.CloseSyncDetails)
                   ~text:(View_base.tr (Signal.sample model_source) "Done") [];
-                button ~variant:`primary
-                  ~accessibility_identifier:"button.sync-now"
-                  ~on_press:(press send Model.SyncNow)
-                  ~text:(View_base.tr (Signal.sample model_source) "Sync now") [];
+                sync_now ~variant:`primary ();
               ];
           ];
       ]
@@ -1319,9 +1083,7 @@ let sync_status_sheet (context : Lui_ui.ui_context) model_source send : t =
             ];
 
 
-          button ~accessibility_identifier:"button.sync-now"
-            ~on_press:(press send Model.SyncNow)
-            ~text:(View_base.tr (Signal.sample model_source) "Sync now") [];
+          sync_now ();
         ];
       toolbar ~orientation:`horizontal ~label:(View_base.tr (Signal.sample model_source) "Sync status actions")
         ~style_class:"navigation-actions"

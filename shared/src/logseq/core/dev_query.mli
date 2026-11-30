@@ -17,10 +17,14 @@ module Unicode : sig
   val lowercase : string -> string
 end
 module Date_time_util : sig
+  val date_at_local_ms : int64 -> int -> int -> int -> int -> int64
+  val journal_day_plus : int -> int -> int option
+  val journal_day_to_local_ms : int -> int64
   val valid_journal_title : ?formatters:string list -> string -> bool
   val journal_title_to_int : ?formatters:string list -> string -> int option
   type period = Days | Weeks | Months | Years | Hours | Minutes
   val time_ms : unit -> int64
+  val plus : period -> int -> int64 -> int64
   val minus : period -> int -> int64 -> int64
 end
 module Ds_wire : sig
@@ -33,6 +37,7 @@ module Edn_util : sig
   val pr_str : Datascript.value -> string
 end
 module Db_query_dsl : sig
+  val canonicalize_entity_refs : (string -> string option) -> string -> string
   type exec_opts = {
     opt_cards : bool;
     opt_block_attrs : string option;

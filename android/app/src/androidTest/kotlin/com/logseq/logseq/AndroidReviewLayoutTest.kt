@@ -5,23 +5,38 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
+import androidx.test.espresso.Espresso.pressBack
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.logseq.logseq.runtime.EffectDispatch
 import com.logseq.logseq.runtime.LogseqNativeBridge
 import com.logseq.logseq.runtime.LuiPatchFilter
 import com.logseq.logseq.runtime.dispatchLuiEvent
@@ -48,7 +63,11 @@ class AndroidReviewLayoutTest {
 
     @After fun closeBridge() { bridge?.let { ui.runOnIdle { it.close() } } }
 
-    private fun app(error: String? = null, projection: JSONObject? = null) {
+    private fun app(
+        error: String? = null,
+        projection: JSONObject? = null,
+        hapticFeedback: HapticFeedback? = null,
+    ): (JSONObject) -> Unit {
         lateinit var native: LogseqNativeBridge
         val backend = LuiBackend(onEvent = { events.add(it); dispatchLuiEvent(it, native) },
             extensions = logseqExtensionRegistry { it }, icons = logseqIconResolver)
@@ -59,13 +78,19 @@ class AndroidReviewLayoutTest {
         val result = JSONObject().put("graphName", "Review graph").put("selectedGraphId", "review-layout")
             .put("isGraphUnlocked", true).put("syncConnected", false).put("outlinerRows", JSONArray())
         if (error != null) result.put("pendingSyncError", error)
-        projection?.keys()?.forEach { result.put(it, projection.get(it)) }
-        filter.applyJson(native.applySnapshot(JSONObject().put("ok", true).put("result", result).toString()))
+        fun applyProjection(update: JSONObject) {
+            update.keys().forEach { result.put(it, update.get(it)) }
+            filter.applyJson(native.applySnapshot(JSONObject().put("ok", true).put("result", result).toString()))
+        }
+        applyProjection(projection ?: JSONObject())
         ui.setContent {
             MaterialExpressiveTheme(colorScheme = LogseqTheme.lightScheme, typography = LogseqTheme.typography) {
-                Box(Modifier.fillMaxSize()) { backend.Content(root) }
+                CompositionLocalProvider(LocalHapticFeedback provides (hapticFeedback ?: LocalHapticFeedback.current)) {
+                    Box(Modifier.fillMaxSize()) { backend.Content(root) }
+                }
             }
         }
+        return ::applyProjection
     }
 
     private fun settings() {
@@ -91,6 +116,49 @@ class AndroidReviewLayoutTest {
         assertEquals("The completion state is centered on the screen", screen.center.x, complete.center.x, 1f)
     }
 
+    @Test fun flashcardGroupControlsUseTheMainHeader() {
+        val groups = JSONArray().put(JSONObject().put("uuid", "project").put("title", "Project cards"))
+        fun projection(selected: Any) = JSONObject().put("flashcardDecks",
+            JSONObject().put("items", groups).put("selectedUuid", selected))
+        val applyProjection = app(projection = projection(JSONObject.NULL))
+        ui.onNodeWithTag("button.sidebar").performClick()
+        ui.onNodeWithTag("link.sidebar.flashcards").performClick()
+
+        val header = ui.onNodeWithTag("header.main").fetchSemanticsNode().boundsInRoot
+        val menu = ui.onNodeWithTag("menu.flashcards.deck")
+        val add = ui.onNodeWithTag("button.flashcards.deck.add")
+        val menuBounds = menu.fetchSemanticsNode().boundsInRoot
+        val addBounds = add.fetchSemanticsNode().boundsInRoot
+        assertEquals(header.center.x, menuBounds.center.x, 1f)
+        assertTrue(addBounds.left > menuBounds.right && addBounds.bottom <= header.bottom)
+        ui.onNodeWithTag("sync.disconnected").assertDoesNotExist()
+        ui.onNodeWithTag("button.journal-calendar").assertDoesNotExist()
+
+        fun assertSelection(selected: Any) = ui.runOnIdle {
+            val native = checkNotNull(bridge)
+            val effect = generateSequence { native.takeEffect().takeIf(String::isNotEmpty) }
+                .map { EffectDispatch.decode(it).effect }
+                .first { it.kind == "flashcard-deck" }
+            val request = JSONObject(effect.text)
+            assertEquals("select", request.getString("action"))
+            assertEquals(selected, request.get("uuid"))
+            applyProjection(projection(selected))
+        }
+
+        menu.performClick()
+        ui.onNodeWithTag("flashcards.deck.select.project").assertIsDisplayed().performClick()
+        assertSelection("project")
+        menu.assertTextEquals("Project cards")
+        menu.performClick()
+        ui.onNodeWithTag("flashcards.deck.select.all").performClick()
+        assertSelection(JSONObject.NULL)
+        menu.assertTextEquals("All cards")
+        add.performClick()
+        ui.onNodeWithTag("field.flashcards.deck.name").assertIsDisplayed()
+        ui.onNodeWithTag("button.flashcards.deck.cancel").performClick()
+        ui.onNodeWithTag("field.flashcards.deck.name").assertDoesNotExist()
+    }
+
     @Test fun graphUnlockFormFillsTheSheetWithEvenInsets() {
         app(projection = JSONObject().put("isGraphEncrypted", true).put("isGraphUnlocked", false))
         val sheet = ui.onNodeWithTag("sheet.graph-unlock").getUnclippedBoundsInRoot()
@@ -113,6 +181,204 @@ class AndroidReviewLayoutTest {
             val second = ui.onNodeWithTag("link.sidebar.page.$prefix-1").getUnclippedBoundsInRoot()
             assertTrue("Adjacent $prefix rows stay compact", second.top - first.top <= 50.dp)
             assertTrue("Page rows retain a 48 dp height", first.bottom - first.top >= 48.dp)
+        }
+    }
+
+    @Test fun sidebarOverlaysTheStationaryPageAndClosesFromTheBackdrop() {
+        val hapticEvents = mutableListOf<HapticFeedbackType>()
+        app(hapticFeedback = object : HapticFeedback {
+            override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                hapticEvents.add(hapticFeedbackType)
+            }
+        })
+        val toolbar = ui.onNodeWithTag("header.main", useUnmergedTree = true)
+        val initial = toolbar.getUnclippedBoundsInRoot()
+        ui.onRoot().performTouchInput {
+            val y = height * 0.55f
+            down(Offset(width * 0.08f, y))
+            moveTo(Offset(width * 0.36f, y), delayMillis = 450)
+        }
+        val homeLabel = ui.onNodeWithText("Home", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue("The sidebar label becomes visible before the gesture reaches its opening threshold", homeLabel.right > 0.dp)
+        ui.onRoot().performTouchInput {
+            advanceEventTime(200)
+            up()
+        }
+        ui.onNodeWithTag("button.sidebar").assertIsDisplayed()
+        ui.runOnIdle { assertTrue("A cancelled swipe is silent", hapticEvents.isEmpty()) }
+        ui.onRoot().performTouchInput {
+            swipeRight(startX = width * 0.08f, endX = width * 0.78f, durationMillis = 350)
+        }
+        ui.onNodeWithTag("link.sidebar.home").assertIsDisplayed()
+        assertEquals(initial, toolbar.getUnclippedBoundsInRoot())
+        ui.onRoot().performTouchInput { click(Offset(width * 0.94f, height * 0.60f)) }
+        ui.runOnIdle {
+            assertEquals(listOf("open", "close"), events.filterIsInstance<LuiEvent.Extension>()
+                .filter { it.identifier == "sidebar-overlay" }.map { it.name })
+            assertEquals(listOf(HapticFeedbackType.SegmentTick, HapticFeedbackType.SegmentTick), hapticEvents)
+        }
+        ui.onNodeWithTag("button.sidebar").assertIsDisplayed().performTouchInput { click(center) }
+        ui.onNodeWithTag("link.sidebar.home").assertIsDisplayed()
+        assertEquals(initial, toolbar.getUnclippedBoundsInRoot())
+        val shell = ui.onNodeWithTag("application.shell").getUnclippedBoundsInRoot()
+        val settings = ui.onNodeWithTag("button.sidebar.settings").assertIsDisplayed()
+        val gear = settings.getUnclippedBoundsInRoot()
+        assertTrue("Settings is in the bottom-right corner", shell.right - gear.right <= 24.dp &&
+            shell.bottom - gear.bottom <= 24.dp)
+        settings.performTouchInput { click(center) }
+        ui.onNodeWithTag("screen.settings").assertIsDisplayed()
+    }
+
+    @Test fun sidebarScrollsAndDismissesFromThePanelAndBackdrop() {
+        val recent = JSONArray().apply {
+            repeat(40) { put(JSONObject().put("uuid", "recent-$it").put("title", "Recent page $it")) }
+        }
+        app(projection = JSONObject().put("recentPages", recent))
+        ui.onRoot().performTouchInput {
+            swipeRight(startX = width * 0.08f, endX = width * 0.78f, durationMillis = 350)
+        }
+        val backdrop = ui.onNodeWithTag("button.sidebar.dismiss").assertIsDisplayed()
+        val home = ui.onNodeWithTag("link.sidebar.home")
+        val settings = ui.onNodeWithTag("button.sidebar.settings")
+        val row = ui.onNodeWithTag("link.sidebar.page.recent-0")
+        val initialTop = row.getUnclippedBoundsInRoot().top
+        val initialHomeTop = home.getUnclippedBoundsInRoot().top
+        val initialSettings = settings.getUnclippedBoundsInRoot()
+        backdrop.performTouchInput {
+            swipe(Offset(centerX, height * 0.70f), Offset(centerX, height * 0.35f), durationMillis = 450)
+        }
+        val scrolledTop = row.getUnclippedBoundsInRoot().top
+        assertTrue("Dragging on the backdrop scrolls the sidebar pages", scrolledTop < initialTop - 48.dp)
+        val homeTravel = home.getUnclippedBoundsInRoot().top - initialHomeTop
+        assertTrue("Destinations and pages scroll together",
+            (homeTravel - (scrolledTop - initialTop)) in (-1).dp..1.dp)
+        assertEquals(initialSettings, settings.getUnclippedBoundsInRoot())
+        val panelRight = backdrop.fetchSemanticsNode().boundsInRoot.left
+        val panelEdge = panelRight - 2f
+        ui.onRoot().performTouchInput {
+            swipe(Offset(panelEdge, height * 0.30f), Offset(panelEdge, height * 0.65f), durationMillis = 450)
+        }
+        assertTrue("The panel's right edge also scrolls the sidebar pages",
+            row.getUnclippedBoundsInRoot().top > scrolledTop + 48.dp)
+        backdrop.performTouchInput {
+            swipe(Offset(width * 0.90f, centerY), Offset(width * 0.15f, centerY), durationMillis = 300)
+        }
+        backdrop.assertIsDisplayed()
+        ui.onRoot().performTouchInput {
+            swipe(Offset(panelEdge, centerY), Offset(panelRight * 0.15f, centerY), durationMillis = 300)
+        }
+        backdrop.assertDoesNotExist()
+        ui.onNodeWithTag("button.sidebar").assertIsDisplayed().performClick()
+        backdrop.assertIsDisplayed()
+        ui.onRoot().performTouchInput {
+            down(Offset(width * 0.96f, centerY))
+            moveTo(Offset(width * 0.52f, centerY), delayMillis = 80)
+            advanceEventTime(110)
+            moveTo(Offset(width * 0.53f, centerY), delayMillis = 8)
+            moveTo(Offset(width * 0.54f, centerY), delayMillis = 8)
+            up()
+        }
+        backdrop.assertDoesNotExist()
+        ui.onNodeWithTag("button.sidebar").assertIsDisplayed().performClick()
+        backdrop.performTouchInput { click(center) }
+        backdrop.assertDoesNotExist()
+        ui.onNodeWithTag("button.sidebar").assertIsDisplayed()
+    }
+
+    @Test fun sidebarStaysClosedAfterAReleasePositionReversal() {
+        app()
+        ui.onNodeWithTag("button.sidebar").performClick()
+        val backdrop = ui.onNodeWithTag("button.sidebar.dismiss").assertIsDisplayed()
+        val panelWidth = backdrop.fetchSemanticsNode().boundsInRoot.left
+        ui.onRoot().performTouchInput {
+            val start = width * 0.96f
+            val halfway = start - panelWidth / 2
+            down(Offset(start, centerY))
+            moveTo(Offset(halfway - 3f, centerY), delayMillis = 80)
+            moveTo(Offset(halfway + 1f, centerY), delayMillis = 12)
+            up()
+        }
+        backdrop.assertDoesNotExist()
+        ui.onNodeWithTag("button.sidebar").assertIsDisplayed().performClick()
+        backdrop.assertIsDisplayed()
+        ui.onRoot().performTouchInput {
+            val start = width * 0.96f
+            down(Offset(start, centerY))
+            moveTo(Offset(start - panelWidth * 0.65f, centerY), delayMillis = 80)
+            moveTo(Offset(start - panelWidth * 0.30f, centerY), delayMillis = 140)
+            up()
+        }
+        backdrop.assertIsDisplayed()
+    }
+
+    @Test fun sidebarKeepsClosingWhenATouchInterruptsTheSwipePastHalfway() {
+        app()
+        ui.onNodeWithTag("button.sidebar").performClick()
+        val backdrop = ui.onNodeWithTag("button.sidebar.dismiss").assertIsDisplayed()
+        ui.onRoot().performTouchInput {
+            down(Offset(width * 0.96f, centerY))
+            moveTo(Offset(width * 0.48f, centerY), delayMillis = 80)
+            down(1, Offset(width * 0.75f, centerY))
+            up(1)
+            up()
+        }
+        backdrop.assertDoesNotExist()
+        ui.onNodeWithTag("button.sidebar").assertIsDisplayed().performClick()
+        backdrop.assertIsDisplayed()
+        ui.onRoot().performTouchInput {
+            down(Offset(width * 0.96f, centerY))
+            moveTo(Offset(width * 0.06f, centerY), delayMillis = 80)
+        }
+        backdrop.assertDoesNotExist()
+        ui.onRoot().performTouchInput { cancel() }
+        backdrop.assertDoesNotExist()
+        ui.onNodeWithTag("button.sidebar").assertIsDisplayed()
+    }
+
+    @Test fun graphSwitchIsOnlyInTheJournalsHeader() {
+        val graphs = JSONArray()
+            .put(JSONObject().put("id", "review-layout").put("name", "Review graph").put("isReady", true))
+            .put(JSONObject().put("id", "preparing").put("name", "Preparing graph").put("isReady", false))
+        app(projection = JSONObject().put("graphs", graphs))
+        val graphSwitch = hasTestTag("button.graph-switch")
+        ui.onNode(graphSwitch and hasAnyAncestor(hasTestTag("header.main")))
+            .assertIsDisplayed().performTouchInput { click(center) }
+        ui.onNodeWithTag("menu.graph.review-layout").assertIsDisplayed()
+        ui.onNodeWithTag("menu.graph.preparing").assertIsNotEnabled()
+        pressBack()
+        ui.onNodeWithTag("button.sidebar").performClick()
+        ui.onNode(graphSwitch and hasAnyAncestor(hasTestTag("sidebar.navigation"))).assertDoesNotExist()
+        val home = ui.onNodeWithTag("link.sidebar.home")
+        val graphsRow = ui.onNodeWithTag("link.sidebar.graphs")
+        val flashcards = ui.onNodeWithTag("link.sidebar.flashcards")
+        assertTrue(home.getUnclippedBoundsInRoot().top < graphsRow.getUnclippedBoundsInRoot().top)
+        assertTrue(graphsRow.getUnclippedBoundsInRoot().top < flashcards.getUnclippedBoundsInRoot().top)
+        graphsRow.performClick()
+        ui.onNodeWithTag("button.graph-switch").assertDoesNotExist()
+        ui.onNodeWithTag("button.sidebar").performClick()
+        home.performTouchInput { click(center) }
+        ui.onNodeWithTag("pane.journals").assertIsDisplayed()
+        ui.onNodeWithTag("button.sidebar.dismiss").assertDoesNotExist()
+    }
+
+    @Test fun sidebarSettingsAndRowsSlideTogether() {
+        app()
+        val home = ui.onNodeWithTag("link.sidebar.home")
+        val settings = ui.onNodeWithTag("button.sidebar.settings")
+        ui.mainClock.autoAdvance = false
+        try {
+            ui.onNodeWithTag("button.sidebar").performClick()
+            ui.mainClock.advanceTimeBy(96)
+            val movingHome = home.getUnclippedBoundsInRoot().left
+            val movingSettings = settings.getUnclippedBoundsInRoot().left
+            ui.mainClock.advanceTimeBy(700)
+            val homeTravel = home.getUnclippedBoundsInRoot().left - movingHome
+            val settingsTravel = settings.getUnclippedBoundsInRoot().left - movingSettings
+            assertTrue("The sidebar was in motion when sampled", homeTravel > 1.dp)
+            val travelDifference = homeTravel - settingsTravel
+            assertTrue("Settings and the sidebar rows travel together", travelDifference >= (-1).dp && travelDifference <= 1.dp)
+        } finally {
+            ui.mainClock.autoAdvance = true
         }
     }
 

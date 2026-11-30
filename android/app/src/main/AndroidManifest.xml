@@ -17,7 +17,15 @@
         android:label="Logseq"
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/LaunchTheme">
+        <profileable android:shell="true" />
         <meta-data android:name="io.sentry.auto-init" android:value="false" />
+        <meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false" />
+        <meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" android:value="discussions" />
+        <service android:name=".DiscussionMessagingService" android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
@@ -43,6 +51,8 @@
                 <data
                     android:host="capture"
                     android:scheme="logseq" />
+                <data android:host="task" android:scheme="logseq" />
+                <data android:host="camera" android:scheme="logseq" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -68,6 +78,13 @@
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
         </activity>
+        <activity
+            android:name=".WidgetStatusMenuActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity="${applicationId}.widgetStatus"
+            android:theme="@style/WidgetStatusMenuTheme" />
         <receiver
             android:name=".TodayJournalWidgetProvider"
             android:exported="false"
@@ -89,6 +106,28 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/capture_widget_info" />
+        </receiver>
+        <receiver
+            android:name=".TaskListWidgetProvider"
+            android:exported="false"
+            android:label="@string/widget_tasks">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/task_list_widget_info" />
+        </receiver>
+        <receiver
+            android:name=".RandomBlocksWidgetProvider"
+            android:exported="false"
+            android:label="@string/widget_random_blocks">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/random_blocks_widget_info" />
         </receiver>
         <service
             android:name=".AudioRecordingService"

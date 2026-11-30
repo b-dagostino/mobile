@@ -19,6 +19,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
@@ -53,20 +54,21 @@ class AndroidOutlinerToolbarTest {
 
     @After fun closeBridge() { bridge?.let { ui.runOnIdle { it.close() } } }
 
-    private fun snapshot(editing: Boolean, caret: Int = title.length): String {
+    private fun snapshot(editing: Boolean, caret: Int = title.length, taskSelected: Boolean = false): String {
         val state = if (editing) JSONObject().put("editing", JSONObject().put("uuid", "toolbar-block")
             .put("title", title).put("caretUTF16Offset", caret))
         else JSONObject().put("selectedBlockIds", org.json.JSONArray().put("toolbar-block"))
+        if (taskSelected) state.put("selectedTaskBlockIds", org.json.JSONArray().put("toolbar-block"))
         return JSONObject().put("ok", true).put("result", JSONObject()
             .put("graphName", "Toolbar test").put("selectedGraphId", "toolbar-test")
             .put("isGraphUnlocked", true).put("outlinerState", state)
             .put("outlinerRows", org.json.JSONArray().put(JSONObject().put("depth", 0)
                 .put("hasChildren", false).put("block", JSONObject().put("uuid", "toolbar-block")
-                    .put("title", title).put("pageId", "toolbar-journal")
+                    .put("title", title).put("isTask", taskSelected).put("pageId", "toolbar-journal")
                     .put("journalTitle", "Oct 22nd, 2026").put("journalDay", 20261022))))).toString()
     }
 
-    private fun toolbar(editing: Boolean = true) {
+    private fun toolbar(editing: Boolean = true, taskSelected: Boolean = false) {
         lateinit var native: LogseqNativeBridge
         val backend = LuiBackend(onEvent = {
             events.add(it)
@@ -76,7 +78,7 @@ class AndroidOutlinerToolbarTest {
         native = LogseqNativeBridge(onPatch = { filter.applyJson(it) })
         bridge = native
         val root = native.initialize(authenticationCode = 3)
-        filter.applyJson(native.applySnapshot(snapshot(editing)))
+        filter.applyJson(native.applySnapshot(snapshot(editing, taskSelected = taskSelected)))
         ui.setContent {
             MaterialExpressiveTheme(colorScheme = LogseqTheme.lightScheme, typography = LogseqTheme.typography) {
                 Box(Modifier.fillMaxSize()) { backend.Content(root) }
@@ -107,26 +109,25 @@ class AndroidOutlinerToolbarTest {
         }
     }
 
-    @Test fun editorOverflowKeepsHideKeyboardReachableAndEmitsOneAction() {
+    @Test fun editorOverflowKeepsHideKeyboardReachableAndEmitsEachActionOnce() {
         toolbar()
         val hide = ui.onNodeWithTag("button.outliner.editor.hideKeyboard")
         hide.assertIsDisplayed()
         val before = hide.fetchSemanticsNode().boundsInRoot
-        val reference = ui.onNodeWithTag("button.outliner.editor.pageReference")
-        repeat(2) {
-            ui.onNodeWithTag("toolbar.outliner.editor").performTouchInput {
-                swipeLeft(startX = width * 0.7f, endX = width * 0.15f, durationMillis = 400)
-            }
+        val more = ui.onNodeWithTag("button.outliner.editor.more").assertIsDisplayed()
+        more.performClick()
+        for (action in listOf("camera", "audio", "attachment", "pageReference")) {
+            ui.onNodeWithTag("button.outliner.editor.$action").assertIsDisplayed()
         }
         capture("editor-overflow")
-        reference.assertIsDisplayed()
-        ui.onNode(
-            hasContentDescription("Page reference") and
-                hasAnyAncestor(hasTestTag("button.outliner.editor.pageReference")),
-            useUnmergedTree = true,
-        ).assertHeightIsEqualTo(24.dp)
-        assertEquals(before, hide.fetchSemanticsNode().boundsInRoot)
         ui.runOnIdle { events.clear() }
+        ui.onNodeWithTag("button.outliner.editor.pageReference").performClick()
+        ui.onNodeWithTag("button.outliner.editor.pageReference").assertDoesNotExist()
+        assertEquals(before, hide.fetchSemanticsNode().boundsInRoot)
+        ui.runOnIdle {
+            assertEquals(listOf("pageReference"), pendingToolbarActions())
+            events.clear()
+        }
         hide.performClick()
         ui.runOnIdle {
             assertEquals(1, events.filterIsInstance<LuiEvent.Press>().size)
@@ -134,18 +135,32 @@ class AndroidOutlinerToolbarTest {
         }
     }
 
-    @Test fun selectionOverflowKeepsUnselectReachableAndEmitsOneAction() {
-        toolbar(editing = false)
-        val unselect = ui.onNodeWithTag("button.outliner.selection.unselect")
-        unselect.assertIsDisplayed()
-        val before = unselect.fetchSemanticsNode().boundsInRoot
-        ui.onNodeWithTag("toolbar.outliner.selection").performTouchInput {
-            swipeLeft(startX = width * 0.7f, endX = width * 0.15f, durationMillis = 400)
+    @Test fun selectionMenuAndHeaderDoneStayReachable() {
+        toolbar(editing = false, taskSelected = true)
+        val done = ui.onNodeWithTag("button.outliner.selection.done").assertIsDisplayed()
+        ui.onNodeWithTag("button.outliner.selection.status").assertIsDisplayed()
+        for (direction in listOf("outdent", "indent", "moveUp", "moveDown")) {
+            ui.onNodeWithTag("button.outliner.selection.$direction").assertIsDisplayed()
         }
-        ui.onNodeWithTag("button.outliner.selection.copyURL").assertIsDisplayed()
-        assertEquals(before, unselect.fetchSemanticsNode().boundsInRoot)
-        ui.runOnIdle { events.clear() }
-        unselect.performClick()
+        ui.onNodeWithTag("button.outliner.select.toolbar-block").assertDoesNotExist()
+        val more = ui.onNodeWithTag("button.outliner.selection.more").assertIsDisplayed()
+        val moreBounds = more.fetchSemanticsNode().boundsInRoot
+        ui.onNodeWithTag("toolbar.outliner.selection").performTouchInput {
+            swipeLeft(startX = width * 0.8f, endX = width * 0.15f, durationMillis = 400)
+        }
+        ui.onNodeWithTag("button.outliner.selection.copy").assertIsDisplayed()
+        ui.onNodeWithTag("button.outliner.selection.tag").assertIsDisplayed()
+        ui.onNodeWithTag("button.outliner.selection.scheduled").assertIsDisplayed()
+        ui.onNodeWithTag("button.outliner.selection.deadline").assertIsDisplayed()
+        assertEquals(moreBounds.left, more.fetchSemanticsNode().boundsInRoot.left)
+        more.assertIsDisplayed()
+        more.performClick()
+        ui.onNodeWithText("Copy URL").assertIsDisplayed().performClick()
+        ui.runOnIdle {
+            assertEquals(listOf("copyURL"), pendingToolbarActions())
+            events.clear()
+        }
+        done.performClick()
         ui.runOnIdle {
             assertEquals(1, events.filterIsInstance<LuiEvent.Press>().size)
             assertEquals(listOf("unselect"), pendingToolbarActions())

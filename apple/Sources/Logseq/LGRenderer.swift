@@ -72,10 +72,24 @@ enum LGIconPolicy {
             "deadline": .assetName("deadline"),
             "add": .assetName("plus"),
             "composer-add": .systemName("plus"),
+            "capture-circle": .systemName("plus.circle.fill"),
+            "bottom-search": .systemName("magnifyingglass"),
+            "tab-home": .systemName("house"),
+            "tab-home-selected": .systemName("house.fill"),
+            "tab-notifications": .systemName("bell"),
+            "tab-notifications-selected": .systemName("bell.fill"),
+            "discussion-comment": .systemName("bubble.left"),
+            "reaction-add": .systemName("face.smiling"),
+            "comment-send": .systemName("arrow.up"),
+            "tab-tasks": .systemName("checkmark.square"),
+            "tab-tasks-selected": .systemName("checkmark.square.fill"),
+            "tasks-today": .systemName("sun.max"),
+            "tasks-all": .systemName("checklist"),
             "composer-file": .systemName("doc"),
             "arrow-up": .systemName("arrow.up"),
             "close": .assetName("close"),
             "chevron-down": .assetName("chevron_down"),
+            "chevron-right": .systemName("chevron.right"),
             "chevron-up": .assetName("chevron_up"),
             "document": .assetName("document"),
             "disclosure-down": .systemName("arrowtriangle.down.fill"),
@@ -90,6 +104,7 @@ enum LGIconPolicy {
             "history": .assetName("history"),
             "more-horiz": .assetName("more_horiz"),
             "search": .assetName("search"),
+            "selection-done": .systemName("checkmark"),
             "sidebar-toggle": .assetName("sidebar_toggle"),
             "settings": .systemName("gearshape"),
             "star": .assetName("star"),
@@ -110,6 +125,7 @@ enum LGIconPolicy {
             "toolbar-camera": .assetName("camera"),
             "composer-photo": .systemName("photo.on.rectangle.angled"),
             "toolbar-copy": .systemName("doc.on.doc"),
+            "toolbar-cut": .systemName("scissors"),
             "toolbar-copy-reference": .systemName("r.square"),
             "toolbar-copy-url": .systemName("link"),
             "view-list": .systemName("list.bullet"),
@@ -117,9 +133,12 @@ enum LGIconPolicy {
             "view-gallery": .systemName("square.grid.2x2"),
             "view-filter": .systemName("line.3.horizontal.decrease"),
             "view-sort": .systemName("arrow.up.arrow.down"),
+            "view-group": .systemName("square.stack"),
+            "view-display": .systemName("rectangle.split.1x2"),
             "toolbar-delete": .systemName("trash"),
             "toolbar-hide-keyboard": .assetName("toolbar_hide_keyboard"),
             "toolbar-indent": .assetName("toolbar_indent"),
+            "toolbar-line-break": .systemName("return"),
             "toolbar-move-down": .systemName("arrow.down"),
             "toolbar-move-up": .systemName("arrow.up"),
             "toolbar-outdent": .assetName("toolbar_outdent"),
@@ -143,6 +162,7 @@ enum LGIconPolicy {
         result["toolbar-camera"] = .systemName("camera")
         result["toolbar-hide-keyboard"] = .systemName("keyboard.chevron.compact.down")
         result["toolbar-indent"] = .systemName("arrow.right")
+        result["toolbar-line-break"] = .systemName("return")
         result["toolbar-move-down"] = .systemName("arrow.down")
         result["toolbar-move-up"] = .systemName("arrow.up")
         result["toolbar-outdent"] = .systemName("arrow.left")

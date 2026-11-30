@@ -4,11 +4,25 @@ type sync_state =
   | SyncedState
   | FailedState of string
 
+let sync_error_is_offline detail =
+  (* The pending pump can combine transport and asset errors. A server
+     rejection still takes precedence over a lost connection. *)
+  let reasons = String.split_on_char '\n' detail |> List.map String.trim
+    |> List.filter (fun line -> line <> "") in
+  let offline line =
+    match String.split_on_char ':' line with
+    | ["network_unavailable"] -> true
+    | [label; " network_unavailable"] -> not (String.starts_with ~prefix:"Sync server " label)
+    | _ -> false in
+  reasons <> [] && List.for_all offline reasons
+
 type navigation_route =
   | NodeRoute of string
 
 type primary_destination =
   | JournalsDestination
+  | TasksDestination
+  | NotificationsDestination
   | FlashcardsDestination
   | GraphsDestination
 
@@ -30,9 +44,31 @@ type asset_preview =
 type sidebar_page =
   { uuid : string
   ; title : string
+  ; page_journal_day : int option
   }
 
 type node_deletion = PageToDelete of sidebar_page | BlockToDelete of sidebar_page
+
+type tasks_tab = TasksToday | TasksUpcoming | TasksAll
+type push_preferences = { enabled : bool; comments : bool; reactions : bool }
+type task_sort = ScheduledDate | DeadlineDate | PageOrder
+type task_page_sort = PageName | PageUpdated | PageCreated
+
+type tasks_view =
+  { tab : tasks_tab
+  ; group_by_page : bool
+  ; sort_tasks : task_sort
+  ; sort_pages : task_page_sort
+  ; compact : bool
+  ; show_completed : bool
+  ; show_past : bool
+  ; lookback : Journal_task_dates.lookback
+  }
+
+let default_tasks_view =
+  {tab = TasksToday; group_by_page = true; sort_tasks = ScheduledDate;
+   sort_pages = PageUpdated; compact = false; show_completed = true; show_past = true;
+   lookback = Journal_task_dates.OneWeek}
 
 type ui_session =
   { graph_id : string option
@@ -47,6 +83,10 @@ type ui_session =
   ; selected_page_id : string option
   ; settings_open : bool
   ; recent_graph_ids : string list
+  ; notifications_recent_only : bool
+  ; read_notifications : (string * string list) list
+  ; recent_reactions : (string * string list) list
+  ; tasks_view : tasks_view option
   }
 
 type graph =
@@ -116,6 +156,7 @@ type flashcard =
 type search_hit =
   { hit_uuid : string
   ; hit_title : string
+  ; hit_journal_day : int option
   ; breadcrumb : string
   ; breadcrumbs : sidebar_page list
   ; is_page : bool
@@ -158,6 +199,7 @@ type sidebar_projection =
   { favorites : sidebar_page list
   ; recent_pages : sidebar_page list
   ; selected_page : sidebar_page option
+  ; selected_page_journal_day : int option
   ; selected_page_is_tag : bool
   ; selected_page_is_property : bool
   ; result_views_json : string
@@ -178,6 +220,7 @@ type journal_section_marker =
 type outliner_editing =
   { editing_uuid : string
   ; editing_title : string
+  ; editing_is_task : bool option
   ; caret_utf16_offset : int
   }
 
@@ -204,6 +247,7 @@ type outliner_autocomplete_candidate =
 type node_projection =
   { node_uuid : string
   ; node_page_uuid : string
+  ; node_journal_day : int option
   ; node_title : string
   ; node_breadcrumbs : sidebar_page list
   ; node_scroll_target : string option
@@ -219,6 +263,7 @@ type node_projection =
   ; node_outliner_autocomplete_candidates :
       outliner_autocomplete_candidate list
   ; node_outliner_selected_block_ids : string list
+  ; node_outliner_selected_task_block_ids : string list
   }
 
 type outline_row_splice =
@@ -231,6 +276,7 @@ type outline_row_splice =
 
 type core_projection =
   { tag_choices_update : sidebar_page list option
+  ; reference_candidates_update : (string * outliner_autocomplete_candidate list) option
   ; graph_name : string option
   ; selected_graph_id : string option
   ; journal_title_format : string option
@@ -251,23 +297,29 @@ type core_projection =
   ; is_pending_sync_patch : bool
   ; is_pending_sync_projection : bool
   ; is_graph_catalog_patch : bool
+  ; is_graph_snapshot_recovery : bool
   ; projection_search_query : string
   ; search_offset : int
   ; search_has_more : bool
   ; search_results : search_hit list
   ; reference_update : (string * outline_row list) option
+  ; collaboration_update : Yojson.Basic.t option
+  ; is_collaboration_patch : bool
   ; pdf_update : string option
   ; is_pdf_patch : bool
+  ; widget_block_uuid : string option
   ; query_update : (string * string) option
   ; pending_reference_uuid : string option
   ; node_routes : node_projection list
   ; empty_journals : (sidebar_page * int) list
+  ; journal_tasks : Yojson.Basic.t
   ; journal_outliner_rows : outline_row list
   ; projection_outliner_editing : outliner_editing option
   ; projection_outliner_autocomplete : outliner_autocomplete option
   ; projection_outliner_autocomplete_candidates :
       outliner_autocomplete_candidate list
   ; projection_outliner_selected_block_ids : string list
+  ; projection_outliner_selected_task_block_ids : string list
   ; outliner_rows : outline_row list
   ; has_older_journals : bool
   ; is_outliner_patch : bool
@@ -282,9 +334,13 @@ type composer_submission =
   ; capture_status : task_status option
   ; capture_tags : sidebar_page list
   ; capture_graph_id : string option
+  ; capture_dates : (string * int) list
   }
 
 type logseq_effect =
+  | PresentAccountProfileEffect of int
+  | PushPreferenceEffect of int * push_preferences
+  | CollaborationEffect of int * string
   | PdfAnnotationEffect of int * string
   | ResultViewEffect of int * string * string
   | NodePropertyEffect of int * string * string
@@ -292,6 +348,7 @@ type logseq_effect =
   | LoadResultRowsEffect of int * string * string
   | SetJournalTitleFormatEffect of int * string
   | LoadComposerTagsEffect of int * string option
+  | LoadComposerReferencesEffect of int * string
   | SendTaggedCaptureEffect of int * composer_submission
   | SendCaptureEffect of int * string
   | SendAssetEffect of int * composer_asset * sidebar_page list * string option
@@ -318,6 +375,7 @@ type logseq_effect =
   | EditorOutlinerEventEffect of int * string
   | PasteOutlinerTextEffect of int * string * string * int
   | ChangeOutlinerTextEffect of int * string * string * int
+  | ComposeOutlinerTextEffect of int * string * string * int
   | ReturnOutlinerEditorEffect of int * string * string * int
   | BackspaceOutlinerEditorEffect of int * string * string * int
   | MoveOutlinerCaretEffect of int * string * int
@@ -355,6 +413,14 @@ type logseq_effect =
   | SignInEffect of int * string
   | SignOutEffect of int
 
+type task_date_editor =
+  { task_date_key : string
+  ; task_date_graph : string
+  ; task_date_targets : string list
+  ; task_date_editing : string option
+  ; task_date_field : string
+  }
+
 type logseq_model =
   { selected_graph : string option
   ; selected_graph_id : string option
@@ -379,12 +445,16 @@ type logseq_model =
   ; pending_sync_error : string option
   ; sync_details_open : bool
   ; destination : primary_destination
+  ; home_scroll_request : int
+  ; tasks_view : tasks_view
+  ; tasks_selection_mode : bool
   ; sidebar_open : bool
   ; viewport_width : int
   ; graph_menu_open : bool
   ; favorites : sidebar_page list
   ; recent_pages : sidebar_page list
   ; selected_page : sidebar_page option
+  ; selected_page_journal_day : int option
   ; selected_page_is_tag : bool
   ; selected_page_is_property : bool
   ; selected_page_ready : bool
@@ -395,6 +465,7 @@ type logseq_model =
   ; task_statuses : task_status list
   ; task_priorities : task_status list
   ; selected_task_status : task_status option
+  ; composer_task_defaulted : bool
   ; flashcards : flashcard list
   ; flashcard_decks_json : string
   ; flashcard_cloze_revealed : bool
@@ -410,7 +481,6 @@ type logseq_model =
   ; pending_sign_out : bool
   ; connection_menu_open : bool
   ; settings_open : bool
-  ; settings_tabs_open : bool
   ; runtime_log_open : bool
   ; appearance : string
   ; dark_theme : string
@@ -423,7 +493,6 @@ type logseq_model =
   ; community_links : settings_community_link list
   ; spell_check : bool
   ; auto_correction : bool
-  ; sidebar_tabs : string list
   ; base_url : string
   ; base_url_draft : string
   ; version : string
@@ -443,11 +512,15 @@ type logseq_model =
   ; node_routes : node_projection list
   ; navigation_root_rows : outline_row list
   ; empty_journals : (sidebar_page * int) list
+  ; journal_tasks : Yojson.Basic.t
+  ; journal_task_disclosures : (int * string list) Lui_protocol.String_map.t
+  ; task_date_editor : task_date_editor option
   ; journal_outliner_rows : outline_row list
   ; outliner_rows : outline_row list
   ; outliner_selected_block_ids : string list
+  ; outliner_selected_task_block_ids : string list
   ; outliner_editing : outliner_editing option
-  ; outliner_edit_scope : string option
+  ; outliner_edit_scope : (string * string) option
   ; outliner_selection_revision : int
   ; outliner_autocomplete : outliner_autocomplete option
   ; outliner_autocomplete_candidates : outliner_autocomplete_candidate list
@@ -461,6 +534,11 @@ type logseq_model =
   ; composer_tags_loading : bool
   ; composer_assets : composer_asset list
   ; composer_autofocus : bool
+  ; composer_task_dates : (string * int) list
+  ; composer_task_date_field : string option
+  ; composer_reference_query : string option
+  ; composer_reference_candidates : outliner_autocomplete_candidate list
+  ; composer_reference_caret : int option
   ; capture_confirmation : int option
   ; pending_effects : logseq_effect list
   ; in_flight_effects : logseq_effect list
@@ -475,6 +553,20 @@ type logseq_model =
   ; app_navigation_previews : node_projection list
   ; app_navigation_path : navigation_route list
   ; search_navigation_path : navigation_route list
+  ; collaboration : Yojson.Basic.t
+  ; push_preferences : push_preferences
+  ; push_error : string option
+  ; pending_push_route : (string * string) option
+  ; reaction_picker : (string * string list) option
+  ; discussion_target : string option
+  ; discussion_composition : (string list * string option) option
+  ; expanded_discussions : string list
+  ; discussion_draft : string
+  ; saved_discussion_drafts : ((string list * string option) * string) list
+  ; discussion_error : string option
+  ; notifications_recent_only : bool
+  ; read_notifications : (string * string list) list
+  ; recent_reactions : (string * string list) list
   ; pdf_workspace : string option
   ; asset_preview : asset_preview option
   }
@@ -484,6 +576,11 @@ type logseq_action =
   | PdfWorkspaceEvent of string
   | SubmitResultView of string * string
   | SubmitNodeProperty of string * string
+  | RetryJournalTasks
+  | ToggleJournalTaskSection of string
+  | OpenSelectedTaskDate of string
+  | OpenBlockTaskDate of string * string
+  | CloseTaskDates
   | LoadPropertyValues of string * string
   | ReceivePropertyValues of string * string
   | LoadResultRows of string * string
@@ -505,18 +602,21 @@ type logseq_action =
   | PasteOutlinerContent of string * string
   | PasteOutlinerText of string * string * int
   | ChangeOutlinerText of string * string * int
+  | ComposeOutlinerText of string * string * int
   | ReturnOutlinerEditor of string * string * int
   | BackspaceOutlinerEditor of string * string * int
   | MoveOutlinerCaret of string * int
   | ToggleOutlinerCollapsed of string
   | ToggleReferenceCollapsed of string * bool
   | LongPressOutlinerBlock of string
+  | ToggleOutlinerSelection of string
+  | PerformOutlinerBlockAction of string * string
   | BeginOutlinerDrag of string
   | DropOutlinerBlocks of string * string
   | ConfirmOutlinerDelete
   | PerformOutlinerToolbarAction of string
   | ChooseOutlinerAutocomplete of string
-  | OpenOutlinerAsset of string
+  | OpenOutlinerAsset of outline_row
   | DismissAssetPreview
   | DismissCaptureConfirmation of int
   | CloseSearch
@@ -544,6 +644,12 @@ type logseq_action =
   | OpenTaskStatusPicker
   | CloseTaskStatusPicker
   | ChooseTaskStatus of string
+  | ToggleComposerTodo
+  | OpenComposerTaskDate of string
+  | CloseComposerTaskDate
+  | SetComposerTaskDate of string * int option
+  | ChooseComposerReference of string
+  | DismissComposerReference
   | ClearTaskStatus
   | RequestAppNode of string
   | ResolveAppNode of string * bool
@@ -563,6 +669,27 @@ type logseq_action =
   | SelectSidebarPage of string
   | OpenQuickAction of string
   | ShowJournals
+  | ScrollHomeToTop
+  | ShowTasks
+  | SetTasksView of tasks_view
+  | SelectTasks
+  | ShowNotifications
+  | ToggleRecentNotifications
+  | SetPushPreference of push_preferences
+  | ApplyPushPreference of push_preferences
+  | OpenPushedDiscussion of string * string
+  | OpenDiscussion of string
+  | ComposeDiscussion of string list * string option
+  | ToggleInlineComments of string
+  | CloseDiscussion
+  | EditDiscussionDraft of string
+  | PostDiscussionComment
+  | OpenReactionPicker of string * string list
+  | CloseReactionPicker
+  | ChooseDiscussionReaction of string * string
+  | ToggleDiscussionReaction of string * string
+  | ReadNotification of string
+  | ReadAllNotifications
   | ShowFlashcards
   | FlashcardDeckAction of string
   | ShowGraphs
@@ -598,12 +725,12 @@ type logseq_action =
   | CloseSyncDetails
   | SyncNow
   | SetOutlinerTaskStatus of string * string
+  | SetSelectedOutlinerTaskStatus of string
   | SetOutlinerTaskPriority of string * string
   | OpenJournalCalendar
   | OpenSettings
+  | ResumeSettings
   | DismissSettings
-  | OpenSettingsTabs
-  | BackSettings
   | OpenSettingsAppearanceMenu
   | CloseSettingsAppearanceMenu
   | ChangeAppearance of string
@@ -616,8 +743,6 @@ type logseq_action =
   | ChooseJournalTitleFormat of string
   | ToggleSpellCheck of bool
   | ToggleAutoCorrection of bool
-  | ToggleSidebarTab of string
-  | MoveSidebarTab of string * int
   | ChangeBaseURL of string
   | ApplySettings
   | ExportGraphDatabase
@@ -630,6 +755,7 @@ type logseq_action =
   | ApplyRuntimeLog of runtime_log_record list * runtime_log_record option
   | RefreshRuntimeLog
   | CopyRuntimeLog
+  | OpenAccountProfile
   | RequestSignOut
   | CancelSignOut
   | SignOut
@@ -750,12 +876,16 @@ let initial () =
     pending_sync_error = None;
     sync_details_open = false;
     destination = JournalsDestination;
+    home_scroll_request = 0;
+    tasks_view = default_tasks_view;
+    tasks_selection_mode = false;
     sidebar_open = false;
     viewport_width = 0;
     graph_menu_open = false;
     favorites = [];
     recent_pages = [];
     selected_page = None;
+    selected_page_journal_day = None;
     selected_page_is_tag = false;
     selected_page_is_property = false;
     selected_page_ready = true;
@@ -766,6 +896,7 @@ let initial () =
     task_statuses = built_in_task_statuses ();
     task_priorities = [];
     selected_task_status = None;
+    composer_task_defaulted = false;
     flashcards = [];
     flashcard_decks_json = "";
     flashcard_cloze_revealed = false;
@@ -781,7 +912,6 @@ let initial () =
     pending_sign_out = false;
     connection_menu_open = false;
     settings_open = false;
-    settings_tabs_open = false;
     runtime_log_open = false;
     appearance = "system";
     dark_theme = "black";
@@ -794,7 +924,6 @@ let initial () =
     community_links = settings_community_links ();
     spell_check = true;
     auto_correction = true;
-    sidebar_tabs = [ "journals"; "flashcards"; "graphs" ];
     base_url = "https://api.logseq.io";
     base_url_draft = "https://api.logseq.io";
     version = "Development";
@@ -814,9 +943,13 @@ let initial () =
     node_routes = [];
     navigation_root_rows = [];
     empty_journals = [];
+    journal_tasks = `Null;
+    journal_task_disclosures = Lui_protocol.String_map.empty;
+    task_date_editor = None;
     journal_outliner_rows = [];
     outliner_rows = [];
     outliner_selected_block_ids = [];
+    outliner_selected_task_block_ids = [];
     outliner_editing = None;
     outliner_edit_scope = None;
     outliner_selection_revision = 0;
@@ -832,6 +965,11 @@ let initial () =
     composer_tags_loading = false;
     composer_assets = [];
     composer_autofocus = false;
+    composer_task_dates = [];
+    composer_task_date_field = None;
+    composer_reference_query = None;
+    composer_reference_candidates = [];
+    composer_reference_caret = None;
     capture_confirmation = None;
     result_view_feedback = [];
     property_value_catalogs = [];
@@ -844,6 +982,19 @@ let initial () =
     attachment_picker_open = false;
     task_status_picker_open = false;
     asset_preview = None;
+    collaboration = `Null;
+    push_preferences = {enabled = false; comments = true; reactions = true};
+    push_error = None; pending_push_route = None;
+    reaction_picker = None;
+    discussion_target = None;
+    discussion_composition = None;
+    expanded_discussions = [];
+    discussion_draft = "";
+    saved_discussion_drafts = [];
+    discussion_error = None;
+    notifications_recent_only = true;
+    read_notifications = [];
+    recent_reactions = [];
     pdf_workspace = None;
     app_navigation_previews = [];
     app_navigation_path = [];
@@ -882,9 +1033,13 @@ let navigation_route_uuid route =
 
 let effect_id eff =
   match eff with
+  | PresentAccountProfileEffect id
+  | PushPreferenceEffect (id, _)
+  | CollaborationEffect (id, _)
   | PdfAnnotationEffect (id, _)
   | LoadResultRowsEffect (id, _, _) | LoadPropertyValuesEffect (id, _, _) | ResultViewEffect (id, _, _) | NodePropertyEffect (id, _, _) | SetJournalTitleFormatEffect (id, _) -> id
   | LoadComposerTagsEffect (id, _) -> id
+  | LoadComposerReferencesEffect (id, _) -> id
   | SendTaggedCaptureEffect (id, _) -> id
   | SendCaptureEffect (id, _) -> id
   | SendAssetEffect (id, _, _, _) -> id
@@ -908,6 +1063,7 @@ let effect_id eff =
   | PasteOutlinerTextEffect (id, _, _, _) -> id
   | EditorOutlinerEventEffect (id, _) -> id
   | ChangeOutlinerTextEffect (id, _, _, _) -> id
+  | ComposeOutlinerTextEffect (id, _, _, _) -> id
   | ReturnOutlinerEditorEffect (id, _, _, _) -> id
   | BackspaceOutlinerEditorEffect (id, _, _, _) -> id
   | MoveOutlinerCaretEffect (id, _, _) -> id
@@ -1001,6 +1157,56 @@ let graph_effect_active_ (current : logseq_model) key =
   contains_graph_effect_ current.pending_effects key
   || contains_graph_effect_ current.in_flight_effects key
 
+let journal_task_field key = function
+  | `Assoc fields -> Option.value ~default:`Null (List.assoc_opt key fields)
+  | _ -> `Null
+
+let journal_task_retry_available_ (current : logseq_model) =
+  current.destination = TasksDestination && current.app_navigation_path = []
+  && journal_task_field "error" current.journal_tasks = `Bool true
+
+let outliner_task_selection_ (current : logseq_model) =
+  current.outliner_selected_task_block_ids <> []
+
+let journal_task_disclosed_groups (current : logseq_model) =
+  match current.selected_graph_id, journal_task_field "day" current.journal_tasks with
+  | Some graph, `Int day ->
+    (match Lui_protocol.String_map.find_opt graph current.journal_task_disclosures with
+     | Some (saved_day, sections) when saved_day = day -> sections
+     | _ -> [])
+  | _ -> []
+
+let set_journal_task_disclosed_groups (current : logseq_model) sections =
+  match current.selected_graph_id, journal_task_field "day" current.journal_tasks with
+  | Some graph, `Int day ->
+    {current with journal_task_disclosures =
+      if sections = [] then Lui_protocol.String_map.remove graph current.journal_task_disclosures
+      else Lui_protocol.String_map.add graph (day, sections) current.journal_task_disclosures}
+  | _ -> current
+
+let tasks_view_section = function
+  | TasksToday -> "today"
+  | TasksUpcoming -> "upcoming"
+  | TasksAll -> "all"
+
+let tasks_selection_active current =
+  let selecting = function
+    | LongPressOutlinerBlockEffect _ -> true
+    | EditorOutlinerEventEffect (_, payload) ->
+      (match Yojson.Basic.from_string payload with
+       | `Assoc fields -> List.assoc_opt "type" fields = Some (`String "toggleBlockSelection")
+       | _ | exception Yojson.Json_error _ -> false)
+    | _ -> false in
+  current.destination = TasksDestination
+  && (current.tasks_selection_mode || current.outliner_selected_block_ids <> []
+      || List.exists selecting current.pending_effects || List.exists selecting current.in_flight_effects)
+
+let task_group_toggle_allowed current group =
+  not (tasks_selection_active current)
+  || (current.tasks_view.tab = TasksAll
+      && String.starts_with ~prefix:(Journal_task_dates.task_group_key "all" "") group
+      && not (List.mem group (journal_task_disclosed_groups current)))
+
 let graph_refresh_active_ current = graph_effect_active_ current "refresh"
 let graph_create_active_ current = graph_effect_active_ current "create"
 let graph_unlock_active_ current = graph_effect_active_ current "unlock"
@@ -1015,7 +1221,8 @@ let sign_in_active_ (current : logseq_model) =
 let change_outliner_text_effect_for_ eff uuid =
   match eff with
   | PasteOutlinerTextEffect (_, effect_uuid, _, _)
-  | ChangeOutlinerTextEffect (_, effect_uuid, _, _) -> effect_uuid = uuid
+  | ChangeOutlinerTextEffect (_, effect_uuid, _, _)
+  | ComposeOutlinerTextEffect (_, effect_uuid, _, _) -> effect_uuid = uuid
   | _ -> false
 
 let contains_change_outliner_text_effect_ effects uuid =
@@ -1025,6 +1232,14 @@ let contains_change_outliner_text_effect_ effects uuid =
 let remove_trailing_outliner_inputs effects uuid =
   let rec drop = function
     | ChangeOutlinerTextEffect (_, id, _, _) :: rest
+    | ComposeOutlinerTextEffect (_, id, _, _) :: rest
+    | MoveOutlinerCaretEffect (_, id, _) :: rest when id = uuid -> drop rest
+    | rest -> rest
+  in
+  List.rev (drop (List.rev effects))
+
+let remove_trailing_outliner_caret effects uuid =
+  let rec drop = function
     | MoveOutlinerCaretEffect (_, id, _) :: rest when id = uuid -> drop rest
     | rest -> rest
   in
@@ -1138,17 +1353,18 @@ let journal_preview_route (current : logseq_model) uuid =
       markers
   with
   | Some section ->
+    let rows = sub_list section.start_index section.end_index rows in
     Some
       {
         node_uuid = uuid;
         node_page_uuid = uuid;
+        node_journal_day = Option.bind (List.nth_opt rows 0) (fun row -> row.journal_day);
         node_title = section.section_title;
         node_breadcrumbs = [];
         node_scroll_target = None;
         node_is_tag = false;
         node_is_property = false;
-        node_outliner_rows =
-          sub_list section.start_index section.end_index rows;
+        node_outliner_rows = rows;
         node_result_views_json = "";
         node_properties_json = "";
         node_related_rows = [];
@@ -1157,6 +1373,7 @@ let journal_preview_route (current : logseq_model) uuid =
         node_outliner_autocomplete = None;
         node_outliner_autocomplete_candidates = [];
         node_outliner_selected_block_ids = [];
+        node_outliner_selected_task_block_ids = [];
       }
   | None -> None
 
@@ -1188,6 +1405,7 @@ let outliner_preview_route (current : logseq_model) uuid =
       {
         node_uuid = uuid;
         node_page_uuid = row.page_id;
+        node_journal_day = None;
         node_title = row.row_title;
         node_breadcrumbs = row.row_breadcrumbs;
         node_scroll_target = None;
@@ -1202,6 +1420,7 @@ let outliner_preview_route (current : logseq_model) uuid =
         node_outliner_autocomplete = None;
         node_outliner_autocomplete_candidates = [];
         node_outliner_selected_block_ids = [];
+        node_outliner_selected_task_block_ids = [];
       }
   | None -> None
 
@@ -1279,6 +1498,7 @@ let preview_sidebar_page (current : logseq_model) uuid =
     {
       current with
       selected_page = Some page;
+      selected_page_journal_day = page.page_journal_day;
       selected_page_ready = rows <> [];
       selected_page_is_tag = false;
       selected_page_is_property = false;
@@ -1301,6 +1521,23 @@ let available_task_statuses = function
   | [] -> built_in_task_statuses ()
   | catalog -> catalog
 
+let default_task_status statuses =
+  let statuses = available_task_statuses statuses in
+  match List.find_opt (fun (status : task_status) ->
+    status.ident = Some "logseq.property/status.todo") statuses with
+  | Some _ as todo -> todo
+  | None -> List.nth_opt statuses 0
+
+let clear_task_status (current : logseq_model) =
+  {
+    current with
+    selected_task_status = None;
+    composer_task_defaulted = false;
+    task_status_picker_open = false;
+    composer_task_dates = [];
+    composer_task_date_field = None;
+  }
+
 let string_vector_contains_ values target = List.mem target values
 
 let graph_local_ (current : logseq_model) graph_id =
@@ -1308,50 +1545,6 @@ let graph_local_ (current : logseq_model) graph_id =
 
 let remove_string values target =
   List.filter (fun value -> value <> target) values
-
-let required_sidebar_tab_ tab = tab = "journals" || tab = "graphs"
-
-let valid_sidebar_tab_ tab =
-  tab = "journals" || tab = "flashcards" || tab = "graphs"
-
-let normalize_sidebar_tabs tabs =
-  match tabs with
-  | [] -> [ "journals"; "flashcards"; "graphs" ]
-  | _ ->
-    let normalized =
-      List.fold_left
-        (fun result tab ->
-          if
-            valid_sidebar_tab_ tab
-            && tab <> "journals"
-            && not (string_vector_contains_ result tab)
-          then result @ [ tab ]
-          else result)
-        [ "journals" ] tabs
-    in
-    if string_vector_contains_ normalized "graphs" then normalized
-    else normalized @ [ "graphs" ]
-
-let toggle_sidebar_tab tabs tab =
-  if tab <> "flashcards" then tabs
-  else if string_vector_contains_ tabs tab then remove_string tabs tab
-  else tabs @ [ tab ]
-
-let move_sidebar_tab tabs tab offset =
-  if tab = "journals" then tabs
-  else begin
-    let without = remove_string tabs tab in
-    let rec loop index =
-      if index = List.length tabs then tabs
-      else if List.nth tabs index = tab then
-        let target =
-          min (max (index + offset) 0) (List.length without)
-        in
-        sub_list 0 target without @ (tab :: sub_list target (List.length without) without)
-      else loop (index + 1)
-    in
-    loop 0
-  end
 
 let bounded_url_delimiter index fallback = if index < 0 then fallback else index
 
@@ -1395,6 +1588,7 @@ let valid_base_url_ value =
 
 let valid_attachment_kind_ kind =
   kind = "files" || kind = "camera" || kind = "photos" || kind = "audio"
+  || kind = "quick-photos"
 
 let indexed_outliner_autocomplete_candidates candidates =
   List.mapi
@@ -1438,26 +1632,23 @@ let current_settings (current : logseq_model) =
     system_language = Some current.system_language;
     spell_check = current.spell_check;
     auto_correction = current.auto_correction;
-    sidebar_tabs = current.sidebar_tabs;
+    (* Preserve the legacy preference field for native settings round trips. *)
+    sidebar_tabs = [ "journals"; "graphs"; "flashcards" ];
     base_url = String.trim current.base_url;
     version = current.version;
     revision = current.revision;
   }
 
 let active_page (current : logseq_model) =
-  if current.destination <> JournalsDestination && not current.search_open then None
-  else begin
-    let routes = if current.search_open then
-      app_node_routes_from current current.search_navigation_path 0
-      else app_node_routes current in
-    match routes with
-    | [] -> current.selected_page
-    | _ ->
-      (match last_opt routes with
-       | Some route ->
-         Some { uuid = route.node_page_uuid; title = route.node_title }
-       | None -> None)
-  end
+  let routes = if current.search_open then
+    app_node_routes_from current current.search_navigation_path 0
+    else app_node_routes current in
+  match last_opt routes with
+  | Some route ->
+    Some { uuid = route.node_page_uuid; title = route.node_title; page_journal_day = route.node_journal_day }
+  | None when current.destination = JournalsDestination || current.search_open ->
+    current.selected_page
+  | None -> None
 
 let node_permission (current : logseq_model) uuid permission =
   let raw = match List.find_opt (fun (route : node_projection) -> route.node_uuid = uuid) current.node_routes with
@@ -1479,7 +1670,7 @@ let active_delete_target (current : logseq_model) =
     (* The displayed stack can lag behind a new route request. *)
     match last_opt (app_node_routes_from current path 0) with
     | Some route when route.node_uuid = uuid && node_permission current uuid "canDelete" ->
-      let node = { uuid; title = route.node_title } in
+      let node = { uuid; title = route.node_title; page_journal_day = route.node_journal_day } in
       if uuid = route.node_page_uuid then Some (PageToDelete node)
       else if current.applied_server_t <> None then Some (BlockToDelete node)
       else None
@@ -1518,7 +1709,7 @@ let cancels_outliner_autosave = function
     (* Movement and media actions retain the draft without committing it. *)
     List.mem action [ "hideKeyboard"; "tag"; "pageReference"; "delete" ]
   | PasteOutlinerTextEffect _ | EditorOutlinerEventEffect _
-  | ChangeOutlinerTextEffect _ | ReturnOutlinerEditorEffect _
+  | ChangeOutlinerTextEffect _ | ComposeOutlinerTextEffect _ | ReturnOutlinerEditorEffect _
   | BackspaceOutlinerEditorEffect _ | TapOutlinerBlockEffect _
   | ToggleOutlinerCollapsedEffect _ | LongPressOutlinerBlockEffect _
   | DropOutlinerBlocksEffect _
@@ -1544,6 +1735,19 @@ let enqueue_effect (current : logseq_model) eff =
     effect_error = None;
   }
 
+let open_task_date_editor current targets editing field =
+  match current.selected_graph_id, targets with
+  | Some graph, owner :: _ ->
+    let key = "task-dates." ^ string_of_int current.next_effect_id in
+    let payload = Yojson.Basic.to_string (`Assoc ["key", `String key; "mode", `String "taskDates";
+      "graphId", `String graph; "ownerUuid", `String owner; "attr", `String "logseq.property/scheduled";
+      "targets", `List (List.map (fun uuid -> `String uuid) targets)]) in
+    let editor = {task_date_key = key; task_date_graph = graph; task_date_targets = targets;
+      task_date_editing = editing; task_date_field = field} in
+    enqueue_effect {current with task_date_editor = Some editor}
+      (LoadPropertyValuesEffect (current.next_effect_id, key, payload))
+  | _ -> current
+
 let cancel_outliner_editing (current : logseq_model) =
   let current = { (cancel_outliner_autosave current) with outliner_edit_scope = None } in
   match current.outliner_editing with
@@ -1565,6 +1769,24 @@ let cancel_outliner_editing (current : logseq_model) =
     }
   | None -> current
 
+let settle_hidden_task_editor ?(remount = false) current =
+  let options = current.tasks_view in
+  match current.destination, current.outliner_edit_scope with
+  | TasksDestination, Some (scope, uuid) when scope = "journal-task." ^ uuid ->
+    let visible = Journal_task_dates.task_is_visible current.journal_tasks
+      ~section:(tasks_view_section options.tab) ~disclosed_groups:(journal_task_disclosed_groups current)
+      ~group_by_page:options.group_by_page ~show_completed:options.show_completed
+      ~show_past:options.show_past uuid in
+    if remount || not visible then begin
+      let updated = { (cancel_outliner_editing current) with task_date_editor = None } in
+      (* An edit tap may still be queued when its row is removed from the Tasks list. *)
+      if current.outliner_editing = None then
+        enqueue_effect updated (CancelOutlinerEditingEffect updated.next_effect_id)
+      else updated
+    end
+    else current
+  | _ -> current
+
 let back_app_navigation (current : logseq_model) requested =
   if requested = 0 then
     (* System back below the last pushed route: settle transient state
@@ -1579,7 +1801,8 @@ let back_app_navigation (current : logseq_model) requested =
       {
         (cancel_outliner_editing current) with
         outliner_selected_block_ids = [];
-        destination = JournalsDestination;
+        outliner_selected_task_block_ids = [];
+        destination = (if current.app_navigation_path = [] then JournalsDestination else current.destination);
       }
   else
     let rec loop remaining updated =
@@ -1676,7 +1899,8 @@ let rollback_navigation_effect (current : logseq_model) eff =
 let composer_for_graph (current : logseq_model) graph_id =
   if current.selected_graph_id = graph_id then current
   else {current with composer_tags = []; composer_tag_choices = [];
-    composer_tags_open = false; composer_tags_loading = false}
+    composer_tags_open = false; composer_tags_loading = false;
+    composer_reference_query = None; composer_reference_candidates = []}
 
 let resolve_failed_effect (current : logseq_model) eff message =
   match eff with
@@ -1695,7 +1919,9 @@ let resolve_failed_effect (current : logseq_model) eff message =
     if capture.capture_graph_id <> current.selected_graph_id then current
     else {current with capture_confirmation = None;
       composer_draft = (if current.composer_draft = "" then capture.capture_text else current.composer_draft);
-      composer_tags = (if current.composer_tags = [] then capture.capture_tags else current.composer_tags)}
+      composer_tags = (if current.composer_tags = [] then capture.capture_tags else current.composer_tags);
+      composer_task_dates = (if current.composer_draft = "" && current.composer_task_dates = [] then capture.capture_dates
+        else current.composer_task_dates)}
   | SendCaptureEffect _ | SendTaskEffect _ ->
     { current with capture_confirmation = None }
   | SendAssetEffect (_, asset, tags, graph_id) ->
@@ -1755,6 +1981,7 @@ let resolve_successful_effect (current : logseq_model) eff message =
          graph_loading = false;
          selected_graph_id = Some graph_id;
          selected_graph = Some selected.name;
+         journal_tasks = (if current.selected_graph_id = Some graph_id then current.journal_tasks else `Null);
          recent_graph_ids = graph_id :: remove_string current.recent_graph_ids graph_id;
             }
      | None ->
@@ -1779,12 +2006,13 @@ let resolve_successful_effect (current : logseq_model) eff message =
     in
     {
       current with
-      pending_graph_deletion = None;
       local_graph_ids = remove_string current.local_graph_ids graph_id;
       selected_graph_id =
         (if deleting_selected then None else current.selected_graph_id);
       selected_graph =
         (if deleting_selected then None else current.selected_graph);
+      journal_tasks = (if deleting_selected then `Null else current.journal_tasks);
+      journal_task_disclosures = Lui_protocol.String_map.remove graph_id current.journal_task_disclosures;
     }
   | SignOutEffect _ ->
     {
@@ -1792,8 +2020,11 @@ let resolve_successful_effect (current : logseq_model) eff message =
       authentication_state = "signedOut";
       authentication_error = None;
       settings_open = false;
-      settings_tabs_open = false;
       runtime_log_open = false;
+      graphs =
+        List.filter
+          (fun (entry : graph) -> graph_local_ current entry.id)
+          current.graphs;
     }
   | _ -> current
 
@@ -1829,7 +2060,7 @@ let update_editing (current : logseq_model) uuid title caret =
       {
         current with
         outliner_editing =
-          Some { editing_uuid = uuid; editing_title = title; caret_utf16_offset = caret };
+          Some { editing with editing_title = title; caret_utf16_offset = caret };
       }
     else current
   | None -> current
@@ -1893,6 +2124,32 @@ let remove_search_effects effects =
       | _ -> true)
     effects
 
+let composer_edit_caret previous next =
+  let previous_length = String.length previous and next_length = String.length next in
+  let rec common_prefix index =
+    if index < previous_length && index < next_length && previous.[index] = next.[index]
+    then common_prefix (index + 1) else index in
+  let prefix = common_prefix 0 in
+  let rec common_suffix index =
+    if index < previous_length - prefix && index < next_length - prefix
+       && previous.[previous_length - 1 - index] = next.[next_length - 1 - index]
+    then common_suffix (index + 1) else index in
+  let rec char_boundary index =
+    if index < next_length && Char.code next.[index] land 0xC0 = 0x80
+    then char_boundary (index + 1) else index in
+  let caret = char_boundary (next_length - common_suffix 0) in
+  prefix, Outliner_state.utf16_length (String.sub next 0 caret)
+
+let composer_reference_request active previous draft =
+  let edit_start, caret = composer_edit_caret previous draft in
+  match Outliner_state.autocomplete_for draft caret with
+  | Some { Outliner_state.kind = Node; query } ->
+    let caret_byte = Outliner_state.byte_index_of_utf16 draft caret in
+    let typed = Option.exists (fun start -> start + 2 > edit_start)
+      (Outliner_state.last_substring (String.sub draft 0 caret_byte) "[[") in
+    if active = None && not typed then None else Some (query, caret)
+  | _ -> None
+
 let remove_composer_draft_effects effects =
   List.filter
     (fun eff ->
@@ -1941,9 +2198,19 @@ let ui_session (current : logseq_model) =
        | Some page -> Some page.uuid
        | None -> None);
     settings_open = current.settings_open;
+    tasks_view = Some current.tasks_view;
+    notifications_recent_only = current.notifications_recent_only;
+    read_notifications = current.read_notifications;
+    recent_reactions = current.recent_reactions;
   }
 
 let restore_ui_session (current : logseq_model) (session : ui_session) =
+  let current = {current with notifications_recent_only = session.notifications_recent_only;
+    read_notifications = session.read_notifications;
+    recent_reactions = session.recent_reactions; reaction_picker = None} in
+  let current = match session.tasks_view with
+    | None -> current
+    | Some preferences -> { current with tasks_view = { preferences with tab = current.tasks_view.tab } } in
   if session.graph_id = None || session.graph_id <> current.selected_graph_id then current
   else
     { current with
@@ -1952,6 +2219,7 @@ let restore_ui_session (current : logseq_model) (session : ui_session) =
       composer_tags = session.composer_tags;
       destination = JournalsDestination;
       selected_page = None;
+      selected_page_journal_day = None;
       selected_page_is_tag = false;
       selected_page_is_property = false;
       composer_expanded = false;
@@ -1966,6 +2234,7 @@ let restore_ui_session (current : logseq_model) (session : ui_session) =
       settings_open = false }
 
 let hydrate_rows content rows =
+  if content = [] then rows else
   let by_id = Hashtbl.create (List.length content) in
   List.iter (fun (row : outline_row) -> Hashtbl.replace by_id row.row_uuid row) content;
   List.map (fun (row : outline_row) ->
@@ -2014,6 +2283,76 @@ let pdf_request current fields =
 let pdf_merge workspace fields =
   Yojson.Basic.to_string (`Assoc (fields @ List.filter
     (fun (key, _) -> not (List.mem_assoc key fields)) (pdf_fields workspace)))
+
+let collaboration_field key = function
+  | `Assoc fields -> Option.value ~default:`Null (List.assoc_opt key fields)
+  | _ -> `Null
+
+let collaboration_string key json = match collaboration_field key json with
+  | `String value -> value | _ -> ""
+
+let recent_reaction_ids (current : logseq_model) =
+  let account = collaboration_string "account" current.collaboration in
+  Option.value ~default:[] (List.assoc_opt account current.recent_reactions)
+
+let all_notification_items (current : logseq_model) =
+  match collaboration_field "inbox" current.collaboration with
+  | `List values -> values
+  | _ -> []
+
+let notification_items current =
+  let months = if current.notifications_recent_only then 1 else Collaboration.inbox_max_months in
+  let since = Collaboration.inbox_cutoff months in
+  List.filter (fun item -> match collaboration_field "createdAt" item with
+    | `Int time -> time >= since | _ -> false) (all_notification_items current)
+
+let notification_scope (current : logseq_model) =
+  match collaboration_field "account" current.collaboration, current.selected_graph_id with
+  | `String actor, Some graph -> Some (actor ^ "/" ^ graph)
+  | _ -> None
+
+let notification_read (current : logseq_model) id =
+  match notification_scope current with
+  | Some scope -> List.mem id (Option.value ~default:[] (List.assoc_opt scope current.read_notifications))
+  | None -> false
+
+module Notification_ids = Set.Make (String)
+
+let notification_count current =
+  let read = match notification_scope current with
+    | Some scope -> Option.value ~default:[] (List.assoc_opt scope current.read_notifications)
+    | None -> [] in
+  let read = Notification_ids.of_list read in
+  List.fold_left (fun count item ->
+    if Notification_ids.mem (collaboration_string "id" item) read then count else count + 1)
+    0 (notification_items current)
+
+let mark_notifications current ids =
+  match notification_scope current with
+  | Some scope ->
+    let existing = Option.value ~default:[] (List.assoc_opt scope current.read_notifications) in
+    let live = Notification_ids.of_list (List.map (collaboration_string "id") (all_notification_items current)) in
+    let values = Notification_ids.inter live (Notification_ids.of_list (ids @ existing))
+      |> Notification_ids.elements in
+    {current with read_notifications = (scope, values) :: List.take 29 (List.remove_assoc scope current.read_notifications)}
+  | None -> current
+
+let collaboration_request current target action fields =
+  match current.selected_graph_id with
+  | Some graph when target <> "" && notification_scope current <> None ->
+    let payload = Yojson.Basic.to_string (`Assoc (["graphId", `String graph;
+      "target", `String target; "action", `String action] @ fields)) in
+    enqueue_effect current (CollaborationEffect (current.next_effect_id, payload))
+  | _ -> current
+
+let posting_comment current =
+  List.exists (function
+    | CollaborationEffect (_, payload) -> pdf_string (pdf_fields payload) "action" = "comment"
+    | _ -> false) (current.pending_effects @ current.in_flight_effects)
+
+let saving_push_preferences current =
+  List.exists (function PushPreferenceEffect _ -> true | _ -> false)
+    (current.pending_effects @ current.in_flight_effects)
 
 let rec update (current : logseq_model) action =
   match action with
@@ -2075,6 +2414,34 @@ let rec update (current : logseq_model) action =
       ((key, values) :: List.remove_assoc key current.property_value_catalogs)}
   | LoadPropertyValues (key, payload) ->
     enqueue_effect current (LoadPropertyValuesEffect (current.next_effect_id, key, payload))
+  | CloseTaskDates -> {current with task_date_editor = None}
+  | OpenSelectedTaskDate field ->
+    if outliner_task_selection_ current && (field = "scheduled" || field = "deadline") then
+      open_task_date_editor current current.outliner_selected_task_block_ids None field
+    else current
+  | OpenBlockTaskDate (uuid, field) ->
+    let editing = match current.outliner_editing with
+      | Some editing when editing.editing_uuid = uuid -> Some uuid
+      | _ -> None in
+    if field = "scheduled" || field = "deadline" then open_task_date_editor current [uuid] editing field
+    else current
+  | ToggleJournalTaskSection group when not (task_group_toggle_allowed current group) -> current
+  | ToggleJournalTaskSection section ->
+    let groups = journal_task_disclosed_groups current in
+    let updated = set_journal_task_disclosed_groups current
+      (if List.mem section groups then List.filter ((<>) section) groups
+       else section :: groups) in
+    settle_hidden_task_editor updated
+  | RetryJournalTasks ->
+    let key = "journal-tasks.refresh" in
+    let running = List.exists (function NodePropertyEffect (_, id, _) -> id = key | _ -> false)
+      (current.pending_effects @ current.in_flight_effects) in
+    (match current.selected_graph_id with
+     | Some graph when not running && journal_task_retry_available_ current ->
+       let payload = Yojson.Basic.to_string (`Assoc ["action", `String "refreshJournalTasks";
+         "graphId", `String graph; "day", journal_task_field "day" current.journal_tasks]) in
+       update current (SubmitNodeProperty (key, payload))
+     | _ -> current)
   | SubmitNodeProperty (uuid, payload) ->
     enqueue_effect {current with result_view_feedback = List.filter (fun (view, _, _) -> view <> uuid) current.result_view_feedback}
       (NodePropertyEffect (current.next_effect_id, uuid, payload))
@@ -2140,7 +2507,91 @@ let rec update (current : logseq_model) action =
       { current with search_result_pages = [results]; search_result_count = List.length results; search_loading = false; search_loading_more = false; search_has_more = false }
     else current
   | ApplyCoreSnapshot projection ->
-    let applied = if projection.is_pdf_patch then current else apply_core_snapshot current projection in
+    let current = match projection.widget_block_uuid with
+      | Some uuid when current.app_navigation_path <> [NodeRoute uuid]
+          || current.search_open || current.destination <> JournalsDestination ->
+        { (cancel_outliner_autosave current) with
+          destination = JournalsDestination;
+          app_navigation_path = [NodeRoute uuid];
+          app_navigation_previews = [];
+          search_open = false;
+          search_navigation_path = [];
+          settings_open = false;
+          sidebar_open = false;
+          graph_menu_open = false;
+          pdf_workspace = None;
+          asset_preview = None;
+          outliner_editing = None;
+          outliner_edit_scope = None;
+          composer_expanded = false;
+          composer_autofocus = false }
+      | _ -> current in
+    let applied = if projection.is_pdf_patch || projection.is_collaboration_patch then current
+      else apply_core_snapshot current projection in
+    let graph_changed = applied.selected_graph_id <> current.selected_graph_id in
+    let applied =
+      match applied.destination, applied.tasks_view.tab, applied.selected_graph_id,
+            Journal_task_dates.delta_base projection.journal_tasks,
+            Journal_task_dates.projection_revision projection.journal_tasks with
+      | TasksDestination, TasksAll, Some graph, Some _, Some incoming
+        when not graph_changed && journal_task_field "graphId" projection.journal_tasks = `String graph
+          && Option.fold ~none:true ~some:(fun revision -> revision < incoming)
+               (Journal_task_dates.projection_revision applied.journal_tasks) ->
+        let key = "journal-tasks.refresh" in
+        let scheduled = List.exists (function NodePropertyEffect (_, name, _) -> name = key | _ -> false)
+          applied.pending_effects in
+        if scheduled then applied else
+          let request = `Assoc ["action", `String "refreshJournalTasks"; "graphId", `String graph;
+            "day", journal_task_field "day" projection.journal_tasks] in
+          update applied (SubmitNodeProperty (key, Yojson.Basic.to_string request))
+      | _ -> applied in
+    let applied =
+      let lookback model = journal_task_field "lookback" model.journal_tasks in
+      if not graph_changed && lookback applied <> lookback current
+        && journal_task_field "success" applied.journal_tasks = `Bool true then
+        settle_hidden_task_editor applied
+      else applied in
+    let applied = if graph_changed then {applied with collaboration = `Null; reaction_picker = None; discussion_target = None;
+      discussion_composition = None; expanded_discussions = [];
+      discussion_draft = ""; saved_discussion_drafts = []; discussion_error = None} else applied in
+    let applied = match projection.collaboration_update with
+      | Some `Null -> {applied with collaboration = `Null; reaction_picker = None; discussion_target = None; discussion_composition = None;
+          expanded_discussions = []; saved_discussion_drafts = []}
+      | Some data when Option.map (fun graph -> `String graph) applied.selected_graph_id
+           = Some (collaboration_field "graphId" data) ->
+        let collaboration =
+          match data, collaboration_field "inbox" applied.collaboration with
+          | `Assoc fields, (`List _ as inbox) when not (List.mem_assoc "inbox" fields)
+            && collaboration_field "graphId" applied.collaboration = collaboration_field "graphId" data
+            && collaboration_field "account" applied.collaboration = collaboration_field "account" data ->
+            `Assoc (("inbox", inbox) :: fields)
+          | _ -> data in
+        {applied with collaboration}
+      | _ -> applied in
+    let applied = match applied.pending_push_route with
+      | Some (graph, id) when applied.selected_graph_id = Some graph
+                             && List.exists (fun item -> collaboration_string "id" item = id)
+                               (all_notification_items applied) ->
+        update {applied with pending_push_route = None} (ReadNotification id)
+      | Some (graph, _) when applied.selected_graph_id <> Some graph && current.graph_loading
+                             && not applied.graph_loading ->
+        {applied with pending_push_route = None}
+      | _ -> applied in
+    let editing_uuid model = Option.map (fun editing -> editing.editing_uuid) model.outliner_editing in
+    let applied =
+      if editing_uuid current <> editing_uuid applied
+         && not (Option.exists (fun (_, uuid) -> editing_uuid applied = Some uuid) applied.outliner_edit_scope) then
+        {applied with outliner_edit_scope = None}
+      else applied in
+    let applied =
+      match editing_uuid applied, applied.outliner_autocomplete with
+      | Some uuid, Some {autocomplete_kind = PickerAutocomplete ("scheduled" | "deadline" as field); _} ->
+        let applied = {applied with outliner_autocomplete = None; outliner_autocomplete_candidates = []} in
+        if applied.task_date_editor <> None then applied
+        else
+          let applied = update applied (EditorCompletion ("dismissAutocomplete", "")) in
+          open_task_date_editor applied [uuid] (Some uuid) field
+      | _ -> applied in
     (* The block editor takes ownership of keyboard focus. Retaining an expanded
        composer here would remount its autofocus field when editing ends. *)
     let applied = if applied.outliner_editing <> None
@@ -2160,9 +2611,30 @@ let rec update (current : logseq_model) action =
       | _ -> applied in
     let applied =
       if applied == current then current
-      else { applied with node_icons = Lui_protocol.String_map.union (fun _ _ newer -> Some newer)
-        (if applied.selected_graph_id = current.selected_graph_id then current.node_icons else Lui_protocol.String_map.empty)
-        projection.node_icons } in
+      else
+        let same_graph = applied.selected_graph_id = current.selected_graph_id in
+        let base_icons =
+          if same_graph then current.node_icons else Lui_protocol.String_map.empty
+        in
+        let unchanged =
+          same_graph
+          && Lui_protocol.String_map.for_all
+               (fun key value ->
+                 Option.value ~default:""
+                   (Lui_protocol.String_map.find_opt key base_icons)
+                 = value)
+               projection.node_icons
+        in
+        if unchanged then applied
+        else
+          let next_icons =
+            Lui_protocol.String_map.fold
+              (fun key value acc ->
+                if value = "" then Lui_protocol.String_map.remove key acc
+                else Lui_protocol.String_map.add key value acc)
+              projection.node_icons base_icons
+          in
+          { applied with node_icons = next_icons } in
     (* Uploads need the existing subscription to receive acknowledgements. *)
     let updated =
       if not projection.is_pending_sync_patch && not projection.is_pending_sync_projection
@@ -2188,7 +2660,7 @@ let rec update (current : logseq_model) action =
     let action = match caret with
       | Some offset -> BeginOutlinerEditAt (uuid, offset)
       | None -> BeginOutlinerEdit uuid in
-    { (update current action) with outliner_edit_scope = Some scope }
+    { (update current action) with outliner_edit_scope = Some (scope, uuid) }
   | EditorCompletion (kind, value) ->
     let fields = if kind = "searchAutocomplete" then ["query", `String value]
       else if kind = "submitAutocomplete" then ["value", `String value] else [] in
@@ -2210,7 +2682,7 @@ let rec update (current : logseq_model) action =
     let updated = {updated with outliner_autocomplete = None; outliner_autocomplete_candidates = [];
       sync_state = editing_sync_state current} in
     enqueue_effect updated (PasteOutlinerTextEffect (updated.next_effect_id, uuid, title, caret))
-  | ChangeOutlinerText (uuid, title, caret) ->
+  | (ChangeOutlinerText (uuid, title, caret) | ComposeOutlinerText (uuid, title, caret)) as input ->
     let updated =
       {
         (update_editing current uuid title caret) with
@@ -2222,11 +2694,14 @@ let rec update (current : logseq_model) action =
     let id = updated.next_effect_id in
     enqueue_effect { updated with pending_effects =
       remove_trailing_outliner_inputs updated.pending_effects uuid }
-      (ChangeOutlinerTextEffect (id, uuid, title, caret))
+      (match input with
+       | ComposeOutlinerText _ -> ComposeOutlinerTextEffect (id, uuid, title, caret)
+       | _ -> ChangeOutlinerTextEffect (id, uuid, title, caret))
   | ReturnOutlinerEditor (uuid, title, caret) ->
     let updated = update_editing current uuid title caret in
     let id = updated.next_effect_id in
-    enqueue_effect updated
+    let pending = remove_trailing_outliner_caret updated.pending_effects uuid in
+    enqueue_effect { updated with pending_effects = pending }
       (ReturnOutlinerEditorEffect (id, uuid, title, caret))
   | BackspaceOutlinerEditor (uuid, title, selection_length) ->
     let id = current.next_effect_id in
@@ -2241,14 +2716,16 @@ let rec update (current : logseq_model) action =
     let updated = update_editing current uuid title caret in
     let id = updated.next_effect_id in
     let pending = remove_trailing_outliner_inputs updated.pending_effects uuid in
-    let has_pending_text = List.exists
+    let pending_text = List.find_opt
       (fun eff -> change_outliner_text_effect_for_ eff uuid)
-      (sub_list (List.length pending) (List.length updated.pending_effects) updated.pending_effects) in
+      (List.rev (sub_list (List.length pending) (List.length updated.pending_effects) updated.pending_effects)) in
     enqueue_effect { updated with pending_effects = pending;
       outliner_autocomplete_candidates =
         reference_autocomplete_candidates current }
-      (if has_pending_text then ChangeOutlinerTextEffect (id, uuid, title, caret)
-       else MoveOutlinerCaretEffect (id, uuid, caret))
+      (match pending_text with
+       | Some (ComposeOutlinerTextEffect _) -> ComposeOutlinerTextEffect (id, uuid, title, caret)
+       | Some _ -> ChangeOutlinerTextEffect (id, uuid, title, caret)
+       | None -> MoveOutlinerCaretEffect (id, uuid, caret))
   | ToggleOutlinerCollapsed uuid ->
     let id = current.next_effect_id in
     enqueue_effect current (ToggleOutlinerCollapsedEffect (id, uuid))
@@ -2259,6 +2736,12 @@ let rec update (current : logseq_model) action =
   | LongPressOutlinerBlock uuid ->
     let id = current.next_effect_id in
     enqueue_effect current (LongPressOutlinerBlockEffect (id, uuid))
+  | ToggleOutlinerSelection uuid ->
+    enqueue_effect current (EditorOutlinerEventEffect (current.next_effect_id,
+      Yojson.Basic.to_string (`Assoc ["type", `String "toggleBlockSelection"; "uuid", `String uuid])))
+  | PerformOutlinerBlockAction (uuid, action) ->
+    enqueue_effect current (EditorOutlinerEventEffect (current.next_effect_id,
+      Yojson.Basic.to_string (`Assoc ["type", `String "blockToolbar"; "uuid", `String uuid; "action", `String action])))
   | BeginOutlinerDrag uuid ->
     if string_vector_contains_ current.outliner_selected_block_ids uuid then
       current
@@ -2278,6 +2761,7 @@ let rec update (current : logseq_model) action =
     let updated =
       if action = "task" then
         { current with sync_state = editing_sync_state current }
+      else if action = "unselect" then { current with tasks_selection_mode = false }
       else current
     in
     let id = updated.next_effect_id in
@@ -2289,27 +2773,19 @@ let rec update (current : logseq_model) action =
        enqueue_effect current
          (ChooseOutlinerAutocompleteEffect (id, value))
      | None -> current)
-  | OpenOutlinerAsset uuid ->
-    (match row_index current.outliner_rows uuid with
-     | Some index ->
-       let row = List.nth current.outliner_rows index in
-       if row.is_asset then
-         let pdf = List.mem (String.lowercase_ascii (Option.value ~default:"" row.asset_type)) ["pdf"; "application/pdf"]
-           || String.ends_with ~suffix:".pdf" (String.lowercase_ascii row.row_title) in
-         if pdf then update current (OpenPdf (uuid, row.row_title, Option.value ~default:"" row.local_path))
-         else match row.local_path with
-         | Some path ->
-           let id = current.next_effect_id in
-           let asset_type =
-             match row.asset_type with
-             | Some value -> value
-             | None -> "application/octet-stream"
-           in
-           enqueue_effect current
-             (PresentAssetEffect (id, row.row_title, asset_type, path))
-         | None -> current
-       else current
-     | None -> current)
+  | OpenOutlinerAsset row ->
+    if not row.is_asset then current
+    else
+      let asset_type = Option.value ~default:"application/octet-stream" row.asset_type in
+      let pdf = List.mem (String.lowercase_ascii asset_type) ["pdf"; "application/pdf"]
+        || String.ends_with ~suffix:".pdf" (String.lowercase_ascii row.row_title) in
+      if pdf then
+        update current (OpenPdf (row.row_uuid, row.row_title, Option.value ~default:"" row.local_path))
+      else
+        (match row.local_path with
+        | Some path -> enqueue_effect current
+            (PresentAssetEffect (current.next_effect_id, row.row_title, asset_type, path))
+        | None -> current)
   | ResolveAssetPreview (title, path) ->
     {
       current with
@@ -2349,7 +2825,10 @@ let rec update (current : logseq_model) action =
   | RemoveComposerTag uuid ->
     {current with composer_tags = List.filter (fun (tag : sidebar_page) -> tag.uuid <> uuid) current.composer_tags}
   | ExpandComposer ->
-    { current with composer_expanded = true; composer_autofocus = true }
+    let opened = { current with composer_expanded = true; composer_autofocus = true } in
+    if current.destination = TasksDestination && current.selected_task_status = None then
+      { opened with selected_task_status = default_task_status current.task_statuses; composer_task_defaulted = true }
+    else opened
   | FocusComposer ->
     (* autofocus is an edge-triggered focus request: toggling guarantees a
        prop diff (and therefore a refocus edge) even when the flag already
@@ -2357,19 +2836,52 @@ let rec update (current : logseq_model) action =
     { current with composer_autofocus = not current.composer_autofocus }
   | ApplyComposerDraft draft -> { current with composer_draft = draft }
   | ChangeComposerDraft draft ->
+    let request = composer_reference_request current.composer_reference_query
+      current.composer_draft draft in
+    let query = Option.map fst request in
     let updated =
       {
         current with
         composer_draft = draft;
         composer_autofocus = false;
+        composer_reference_query = query;
+        composer_reference_caret = Option.map snd request;
+        composer_reference_candidates =
+          (if query = None then [] else current.composer_reference_candidates);
         pending_effects =
           remove_composer_draft_effects current.pending_effects;
       }
     in
     let id = updated.next_effect_id in
-    enqueue_effect updated (PersistComposerDraftEffect (id, draft))
+    let persisted = enqueue_effect updated (PersistComposerDraftEffect (id, draft)) in
+    (match query with
+     | Some query when query <> Option.value ~default:"" current.composer_reference_query
+                       || current.composer_reference_query = None ->
+       let pending = List.filter (function
+         | LoadComposerReferencesEffect _ -> false | _ -> true) persisted.pending_effects in
+       enqueue_effect {persisted with pending_effects = pending}
+         (LoadComposerReferencesEffect (persisted.next_effect_id, query))
+     | _ -> persisted)
+  | ChooseComposerReference value ->
+    let caret = Option.bind current.composer_reference_query
+      (fun _ -> current.composer_reference_caret) in
+    (match Option.bind caret (fun caret ->
+       Outliner_state.complete_node_text current.composer_draft caret value) with
+     | Some (draft, _) ->
+       let updated = {current with composer_draft = draft; composer_autofocus = not current.composer_autofocus;
+         composer_reference_query = None; composer_reference_candidates = [];
+         pending_effects = remove_composer_draft_effects current.pending_effects} in
+       enqueue_effect updated (PersistComposerDraftEffect (updated.next_effect_id, draft))
+     | None -> {current with composer_reference_query = None; composer_reference_candidates = []})
+  | DismissComposerReference ->
+    {current with composer_reference_query = None; composer_reference_candidates = []}
+  | DismissComposer when current.discussion_composition <> None -> update current CloseDiscussion
   | DismissComposer ->
-    { current with composer_expanded = false; composer_autofocus = false }
+    let closed = { current with composer_expanded = false; composer_autofocus = false } in
+    if current.composer_task_defaulted && String_kit.is_blank current.composer_draft
+       && current.composer_assets = [] && current.composer_tags = [] && current.composer_task_dates = []
+    then clear_task_status closed
+    else closed
   | StageComposerAsset asset ->
     {
       current with
@@ -2397,6 +2909,7 @@ let rec update (current : logseq_model) action =
           | _ -> asset.payload with _ -> asset.payload in
         {asset with payload}) current.composer_assets in
       let submission = String.trim current.composer_draft in
+      let task_dates = if current.selected_task_status = None then [] else current.composer_task_dates in
       let current = { current with composer_assets = [];
         composer_tags = (if submission = "" && assets = [] then tags else []);
         capture_confirmation =
@@ -2410,6 +2923,9 @@ let rec update (current : logseq_model) action =
               composer_expanded = true;
               composer_draft = "";
               composer_autofocus = true;
+              composer_task_dates = [];
+              composer_reference_query = None;
+              composer_reference_candidates = [];
               pending_effects =
                 remove_composer_draft_effects current.pending_effects;
             }
@@ -2419,9 +2935,9 @@ let rec update (current : logseq_model) action =
               (PersistComposerDraftEffect (cleared.next_effect_id, ""))
           in
           enqueue_effect persisted
-            (if tags <> [] then SendTaggedCaptureEffect (persisted.next_effect_id,
+            (if tags <> [] || task_dates <> [] then SendTaggedCaptureEffect (persisted.next_effect_id,
                {capture_text = submission; capture_status = current.selected_task_status;
-                capture_tags = tags; capture_graph_id = graph_id})
+                capture_tags = tags; capture_graph_id = graph_id; capture_dates = task_dates})
              else match current.selected_task_status with
              | Some status ->
                SendTaskEffect (persisted.next_effect_id, submission, status)
@@ -2437,6 +2953,7 @@ let rec update (current : logseq_model) action =
     end
   | RequestSearchIndexMaintenance graph_id ->
     if current.selected_graph_id <> Some graph_id
+       || (current.outliner_editing <> None && not current.search_open)
        || current.pending_effects <> [] || current.in_flight_effects <> [] then current
     else enqueue_effect current (MaintainSearchIndexEffect (current.next_effect_id, graph_id))
   | DequeueEffect id ->
@@ -2460,6 +2977,38 @@ let rec update (current : logseq_model) action =
          else resolve_failed_effect current eff message
        in
        let resolved_current = match eff with
+         | PushPreferenceEffect (_, preferences) ->
+           if succeeded then {resolved_current with push_preferences = preferences; push_error = None}
+           else {resolved_current with push_error = Some message}
+         | CollaborationEffect (_, payload) ->
+           let fields = pdf_fields payload in
+           if current.selected_graph_id <> Some (pdf_string fields "graphId") then resolved_current
+           else if not succeeded then
+             if current.discussion_target = Some (pdf_string fields "target") then
+               {resolved_current with discussion_error = Some message}
+             else resolved_current
+           else if pdf_string fields "action" = "comment" then
+             let text = pdf_string fields "text" in
+             let composition = match List.assoc_opt "targets" fields with
+               | Some (`List ids) ->
+                 let ids = List.filter_map (function `String id -> Some id | _ -> None) ids in
+                 let reply = match List.assoc_opt "replyTo" fields with Some (`String id) -> Some id | _ -> None in
+                 Some (ids, reply)
+               | _ -> None in
+             let saved_discussion_drafts = List.filter (fun (key, saved) ->
+               Some key <> composition || saved <> text) resolved_current.saved_discussion_drafts in
+             let resolved_current = {resolved_current with saved_discussion_drafts} in
+             (match current.discussion_target with
+              | Some target when target = pdf_string fields "target"
+                 && current.discussion_draft = text && current.discussion_composition = composition ->
+                let updated = {resolved_current with discussion_draft = ""; discussion_error = None} in
+                if composition = None then updated else
+                  let expanded_discussions = target :: List.filter ((<>) target) updated.expanded_discussions in
+                  let next = update {updated with expanded_discussions} CloseDiscussion in
+                  if next.outliner_selected_block_ids = [] then next
+                  else update next (PerformOutlinerToolbarAction "unselect")
+              | _ -> resolved_current)
+           else resolved_current
          | PdfAnnotationEffect (_, payload) when not succeeded ->
            (match resolved_current.pdf_workspace with
             | Some workspace when pdf_string (pdf_fields workspace) "graphId" = pdf_string (pdf_fields payload) "graphId"
@@ -2471,6 +3020,22 @@ let rec update (current : logseq_model) action =
          | LoadSearchPageEffect (_, query, _) when not succeeded && query = current.search_query ->
            { resolved_current with search_loading_more = false }
          | _ -> resolved_current in
+       let matching_task_refresh = match eff with
+         | NodePropertyEffect (_, "journal-tasks.refresh", payload) ->
+           let request = Yojson.Basic.from_string payload in
+           let graph = Option.fold ~none:`Null ~some:(fun id -> `String id) resolved_current.selected_graph_id in
+           journal_task_field "graphId" request = graph
+           && (journal_task_field "day" request = `Null
+               || journal_task_field "day" request = journal_task_field "day" resolved_current.journal_tasks)
+         | _ -> false in
+       let journal_tasks =
+         match resolved_current.journal_tasks with
+         | `Assoc fields when matching_task_refresh && not succeeded ->
+           let retained = journal_task_field "success" resolved_current.journal_tasks = `Bool true
+               || journal_task_field "retained" resolved_current.journal_tasks = `Bool true in
+           `Assoc (["error", `Bool true; "retained", `Bool retained] @
+             List.filter (fun (key, _) -> key <> "error" && key <> "retained") fields)
+         | tasks -> tasks in
        let resolved = {
          resolved_current with
          in_flight_effects = remove_effect current.in_flight_effects id;
@@ -2483,6 +3048,10 @@ let rec update (current : logseq_model) action =
               when (try match Yojson.Basic.from_string payload with `Assoc fields -> List.assoc_opt "type" fields = Some (`String "pasteContent") | _ -> false with _ -> false) -> current.outliner_selection_revision + 1
             | true, (ChooseOutlinerAutocompleteEffect _ | EditorOutlinerEventEffect _) -> current.outliner_selection_revision + 1
             | _ -> current.outliner_selection_revision);
+         task_date_editor = (match eff, resolved_current.task_date_editor with
+           | NodePropertyEffect (_, key, _), Some editor when key = editor.task_date_key && succeeded -> None
+           | _ -> resolved_current.task_date_editor);
+         journal_tasks;
          result_view_feedback = (match eff with
            | LoadResultRowsEffect (_, key, _) | LoadPropertyValuesEffect (_, key, _) ->
              let previous = List.filter (fun (view, _, _) -> view <> key) current.result_view_feedback in
@@ -2491,7 +3060,12 @@ let rec update (current : logseq_model) action =
                :: List.filter (fun (view, _, _) -> view <> uuid) current.result_view_feedback
            | _ -> resolved_current.result_view_feedback);
          effect_error =
-           (if succeeded || (match eff with SignInEffect _ | LoadResultRowsEffect _ | LoadPropertyValuesEffect _ | ResultViewEffect _ | NodePropertyEffect _ -> true | _ -> false) || (match eff with
+           (if succeeded || (match eff with
+             | SignInEffect _ | PushPreferenceEffect _ | LoadResultRowsEffect _ | LoadPropertyValuesEffect _
+             | ResultViewEffect _ | NodePropertyEffect _ -> true
+             | CollaborationEffect (_, payload) ->
+               current.discussion_target = Some (pdf_string (pdf_fields payload) "target")
+             | _ -> false) || (match eff with
               | CreateGraphEffect _ -> String.ends_with ~suffix:E2ee_keyring.password_required_message message
               | _ -> false)
             then None else Some message);
@@ -2509,7 +3083,8 @@ let rec update (current : logseq_model) action =
          | _ -> resolved in
        let edited_uuid = match eff with
          | PasteOutlinerTextEffect (_, uuid, _, _) | ChangeOutlinerTextEffect (_, uuid, _, _) -> Some uuid
-         | EditorOutlinerEventEffect _ -> Option.map (fun editing -> editing.editing_uuid) resolved.outliner_editing
+         | EditorOutlinerEventEffect _ | OutlinerToolbarEffect (_, "lineBreak") ->
+           Option.map (fun editing -> editing.editing_uuid) resolved.outliner_editing
          | BackspaceOutlinerEditorEffect (_, uuid, _, _) -> Some uuid
          | ChooseOutlinerAutocompleteEffect _ -> Option.map (fun editing -> editing.editing_uuid) resolved.outliner_editing
          | _ -> None in
@@ -2547,15 +3122,25 @@ let rec update (current : logseq_model) action =
        {
          current with
          selected_task_status = Some status;
+         composer_task_defaulted = false;
          task_status_picker_open = false;
        }
      | None -> current)
-  | ClearTaskStatus ->
-    {
-      current with
-      selected_task_status = None;
-      task_status_picker_open = false;
-    }
+  | ToggleComposerTodo ->
+    (match current.selected_task_status with
+     | Some _ -> clear_task_status current
+     | None ->
+       {current with selected_task_status = default_task_status current.task_statuses})
+  | ClearTaskStatus -> clear_task_status current
+  | OpenComposerTaskDate field ->
+    if current.selected_task_status <> None && (field = "scheduled" || field = "deadline") then
+      {current with composer_task_date_field = Some field; composer_autofocus = false}
+    else current
+  | CloseComposerTaskDate -> {current with composer_task_date_field = None}
+  | SetComposerTaskDate (field, value) ->
+    let dates = List.remove_assoc field current.composer_task_dates in
+    {current with composer_task_date_field = None;
+      composer_task_dates = (match value with Some value -> dates @ [field, value] | None -> dates)}
   | RequestAppNode uuid ->
     let path = current.app_navigation_path in
     let requested = request_route path (NodeRoute uuid) in
@@ -2629,18 +3214,24 @@ let rec update (current : logseq_model) action =
       enqueue_effect current (LoadOlderJournalsEffect id)
     end
   | ApplyViewportWidth width -> { current with viewport_width = max 0 width }
-  | OpenSidebar -> { current with sidebar_open = true }
+  | OpenSidebar ->
+    let updated = { (update current DismissComposer) with sidebar_open = true } in
+    if current.sidebar_open || current.outliner_editing = None then updated
+    else
+      (* Keep the editor mounted until the core commits pending input. *)
+      enqueue_effect updated (CancelOutlinerEditingEffect updated.next_effect_id)
   | CloseSidebar ->
     { current with sidebar_open = false; graph_menu_open = false }
   | OpenGraphMenu -> { current with graph_menu_open = true }
   | DismissGraphMenu -> { current with graph_menu_open = false }
+  | SelectSidebarGraph _ when current.outliner_selected_block_ids <> [] -> current
   | SelectSidebarGraph graph_id ->
     (match graph_by_id current.graphs graph_id with
      | Some graph ->
        if graph.is_ready then begin
          let updated =
            {
-             (cancel_outliner_editing (return_to_app_root current)) with
+             (cancel_outliner_editing (update (return_to_app_root current) DismissComposer)) with
              sidebar_open = sidebar_after_navigation current;
              graph_menu_open = false;
            }
@@ -2675,7 +3266,7 @@ let rec update (current : logseq_model) action =
     if reusable then updated
     else enqueue_effect updated (SelectSidebarPageEffect (updated.next_effect_id, uuid))
   | OpenQuickAction kind ->
-    if not (kind = "capture" || kind = "audio" || kind = "journal") then
+    if not (List.mem kind ["capture"; "audio"; "camera"; "journal"; "task"]) then
       current
     else begin
       let updated =
@@ -2686,35 +3277,153 @@ let rec update (current : logseq_model) action =
           app_navigation_path = [];
           app_navigation_previews = [];
           settings_open = false;
-          settings_tabs_open = false;
           runtime_log_open = false;
           sidebar_open = false;
           graph_menu_open = false;
           destination = JournalsDestination;
           composer_expanded = kind <> "journal";
-          composer_autofocus = kind = "capture";
+          composer_autofocus = kind = "capture" || kind = "task";
+          selected_task_status =
+            (if kind = "task" then default_task_status current.task_statuses
+             else current.selected_task_status);
+          composer_task_defaulted = kind <> "task" && current.composer_task_defaulted;
         }
       in
       let cleared =
         enqueue_effect updated
           (ClearSelectedPageEffect updated.next_effect_id)
       in
-      if kind = "audio" then
+      if kind = "audio" || kind = "camera" then
         enqueue_effect cleared
-          (PresentAttachmentEffect (cleared.next_effect_id, "audio"))
+          (PresentAttachmentEffect (cleared.next_effect_id, kind))
       else cleared
     end
-  | ShowJournals ->
+  | ScrollHomeToTop ->
+    let current =
+      if current.destination <> JournalsDestination || current.app_navigation_path <> []
+         || current.selected_page <> None then update current ShowJournals
+      else current
+    in
+    { current with home_scroll_request = current.home_scroll_request + 1 }
+  | ApplyPushPreference preferences -> {current with push_preferences = preferences; push_error = None}
+  | SetPushPreference preferences ->
+    if preferences = current.push_preferences || saving_push_preferences current then current
+    else enqueue_effect {current with push_error = None}
+      (PushPreferenceEffect (current.next_effect_id, preferences))
+  | ToggleRecentNotifications ->
+    update {current with notifications_recent_only = not current.notifications_recent_only} SaveUISession
+  | OpenPushedDiscussion (graph, id) ->
+    if not (Ref_text.is_uuid graph && Ref_text.is_uuid id) then current else
+    let viewing = update current ShowNotifications in
+    if viewing.selected_graph_id = Some graph && List.exists (fun item -> collaboration_string "id" item = id)
+        (all_notification_items viewing) then update viewing (ReadNotification id)
+    else if viewing.selected_graph_id = Some graph then
+      enqueue_effect {viewing with pending_push_route = Some (graph, id)} (SyncNowEffect viewing.next_effect_id)
+    else if List.exists (fun (candidate : graph) -> candidate.id = graph) viewing.graphs then
+      update {viewing with pending_push_route = Some (graph, id)} (RequestOpenGraph graph)
+    else {viewing with push_error = Some "This activity is unavailable"}
+  | OpenDiscussion target when notification_scope current <> None && target <> "" ->
+    let next = update current DismissComposer in
+    collaboration_request {next with discussion_target = Some target; discussion_composition = None; discussion_draft = "";
+      discussion_error = None; sidebar_open = false} target "open" []
+  | OpenDiscussion _ -> current
+  | ComposeDiscussion (targets, reply_to) ->
+    (match List.rev targets with
+     | target :: _ when notification_scope current <> None ->
+       let next = if current.discussion_target <> None then update current CloseDiscussion
+         else update current DismissComposer in
+       let composition = targets, reply_to in
+       let draft = Option.value ~default:"" (List.assoc_opt composition next.saved_discussion_drafts) in
+       {next with discussion_target = Some target; discussion_composition = Some composition;
+         discussion_draft = draft; discussion_error = None; sidebar_open = false}
+     | _ -> current)
+  | ToggleInlineComments target ->
+    let remaining = List.filter ((<>) target) current.expanded_discussions in
+    let expanded_discussions = if List.mem target current.expanded_discussions then remaining else target :: remaining in
+    {current with expanded_discussions}
+  | CloseDiscussion ->
+    let next = {current with reaction_picker = None; discussion_target = None; discussion_composition = None;
+      discussion_draft = ""; discussion_error = None} in
+    (match current.discussion_composition with
+     | Some composition ->
+       let remaining = List.remove_assoc composition current.saved_discussion_drafts in
+       let saved_discussion_drafts = if String.trim current.discussion_draft = "" then remaining
+         else (composition, current.discussion_draft) :: remaining in
+       {next with saved_discussion_drafts}
+     | None ->
+       Option.fold ~none:next ~some:(fun target -> collaboration_request next target "close" []) current.discussion_target)
+  | EditDiscussionDraft draft -> {current with discussion_draft = draft; discussion_error = None}
+  | PostDiscussionComment when String.trim current.discussion_draft = "" || posting_comment current -> current
+  | PostDiscussionComment ->
+    let fields = match current.discussion_composition with
+      | None -> []
+      | Some (targets, reply) ->
+        ["targets", `List (List.map (fun uuid -> `String uuid) targets);
+         "replyTo", (match reply with Some thread -> `String thread | None -> `Null)] in
+    Option.fold ~none:current ~some:(fun target -> collaboration_request current target "comment"
+      (("text", `String current.discussion_draft) :: fields)) current.discussion_target
+  | OpenReactionPicker (target, owned) ->
+    if target <> "" && notification_scope current <> None then
+      {current with reaction_picker = Some (target, owned)}
+    else current
+  | CloseReactionPicker -> {current with reaction_picker = None}
+  | ChooseDiscussionReaction (_, emoji) when Reaction_emoji.find emoji = None -> current
+  | ChooseDiscussionReaction (target, emoji) ->
+    let next = update {current with reaction_picker = None} (ToggleDiscussionReaction (target, emoji)) in
+    if next.next_effect_id = current.next_effect_id then next else
+      let account = collaboration_string "account" current.collaboration in
+      let previous = recent_reaction_ids current in
+      let recent = emoji :: List.take (Reaction_emoji.recent_limit - 1) (List.filter ((<>) emoji) previous) in
+      if account = "" || recent = previous then next
+      else update {next with recent_reactions =
+        (account, recent) :: List.remove_assoc account current.recent_reactions} SaveUISession
+  | ToggleDiscussionReaction (target, emoji) ->
+    collaboration_request {current with discussion_error = None}
+      target "reaction" ["emoji", `String emoji]
+  | ReadAllNotifications ->
+    update (mark_notifications current (List.map (collaboration_string "id") (notification_items current))) SaveUISession
+  | ReadNotification id ->
+    (match List.find_opt (fun item -> collaboration_string "id" item = id) (all_notification_items current) with
+     | None -> current
+     | Some item ->
+       let next = update (mark_notifications current [id]) SaveUISession in
+       let target = collaboration_string "target" item in
+       let next = if (collaboration_field "opensDiscussion" item = `Bool true
+          || collaboration_string "kind" item = "comment")
+          && collaboration_field "isPage" item <> `Bool true then
+         {next with expanded_discussions = target :: List.filter ((<>) target) next.expanded_discussions}
+       else next in
+       update next (RequestAppNode target))
+  | ShowJournals | ShowTasks | ShowNotifications ->
+    let destination = match action with ShowTasks -> TasksDestination
+      | ShowNotifications -> NotificationsDestination | _ -> JournalsDestination in
     let updated =
       {
         (cancel_outliner_editing (return_to_app_root current)) with
         sidebar_open = sidebar_after_navigation current;
         graph_menu_open = false;
-        destination = JournalsDestination;
+        tasks_selection_mode = false;
+        pending_push_route = None;
+        destination;
       }
     in
     let id = updated.next_effect_id in
     enqueue_effect updated (ClearSelectedPageEffect id)
+  | SetTasksView _ when tasks_selection_active current -> current
+  | SetTasksView tasks_view ->
+    let updated = settle_hidden_task_editor ~remount:(current.tasks_view.tab <> tasks_view.tab)
+      { current with tasks_view } in
+    let updated =
+      if { current.tasks_view with tab = tasks_view.tab } = tasks_view then updated
+      else update updated SaveUISession in
+    (match updated.selected_graph_id with
+     | Some graph when current.tasks_view.lookback <> tasks_view.lookback
+         || (tasks_view.tab = TasksAll && current.tasks_view.tab <> TasksAll) ->
+       let payload = Yojson.Basic.to_string (`Assoc ["action", `String "refreshJournalTasks"; "graphId", `String graph]) in
+       update updated (SubmitNodeProperty ("journal-tasks.refresh", payload))
+     | _ -> updated)
+  | SelectTasks ->
+    { (cancel_outliner_editing current) with tasks_selection_mode = true }
   | ShowFlashcards ->
     let updated =
       {
@@ -2728,8 +3437,10 @@ let rec update (current : logseq_model) action =
     let cleared =
       enqueue_effect updated (ClearSelectedPageEffect clear_id)
     in
-    let load_id = cleared.next_effect_id in
-    enqueue_effect cleared (LoadFlashcardsEffect load_id)
+    let loading = List.exists (function LoadFlashcardsEffect _ -> true | _ -> false)
+      (current.pending_effects @ current.in_flight_effects) in
+    if loading then cleared
+    else enqueue_effect cleared (LoadFlashcardsEffect cleared.next_effect_id)
   | ShowGraphs ->
     {
       (cancel_outliner_editing (return_to_app_root current)) with
@@ -2754,7 +3465,7 @@ let rec update (current : logseq_model) action =
        else current
      | None -> current)
   | ChangeGraphPassword password ->
-    { current with graph_password = password }
+    { current with graph_password = password; effect_error = None }
   | SubmitGraphPassword ->
     if
       String_kit.is_blank current.graph_password
@@ -2853,7 +3564,6 @@ let rec update (current : logseq_model) action =
       system_language = Option.value ~default:current.system_language settings.system_language;
       spell_check = settings.spell_check;
       auto_correction = settings.auto_correction;
-      sidebar_tabs = normalize_sidebar_tabs settings.sidebar_tabs;
       base_url = settings.base_url;
       base_url_draft = settings.base_url;
       version = settings.version;
@@ -2877,6 +3587,9 @@ let rec update (current : logseq_model) action =
        enqueue_effect updated
          (SetOutlinerTaskStatusEffect (id, block_id, status))
      | None -> current)
+  | SetSelectedOutlinerTaskStatus status_id ->
+    List.fold_left (fun current uuid -> update current (SetOutlinerTaskStatus (uuid, status_id)))
+      current current.outliner_selected_block_ids
   | SetOutlinerTaskPriority (block_id, priority_id) ->
     let priority = task_status_by_id current.task_priorities priority_id in
     if priority_id <> "" && priority = None then current
@@ -2946,27 +3659,23 @@ let rec update (current : logseq_model) action =
       graph_menu_open = false;
       connection_menu_open = false;
       settings_open = true;
-      settings_tabs_open = false;
       settings_appearance_menu_open = false;
       settings_dark_theme_menu_open = false;
       settings_language_menu_open = false;
       runtime_log_open = false;
       base_url_draft = current.base_url;
     }
+  | ResumeSettings -> {current with settings_open = true}
   | DismissSettings ->
     {
       current with
       settings_open = false;
-      settings_tabs_open = false;
       settings_appearance_menu_open = false;
       settings_dark_theme_menu_open = false;
       settings_language_menu_open = false;
       runtime_log_open = false;
       base_url_draft = current.base_url;
     }
-  | OpenSettingsTabs -> { current with settings_tabs_open = true }
-  | BackSettings ->
-    { current with settings_tabs_open = false; runtime_log_open = false }
   | OpenSettingsAppearanceMenu ->
     { current with settings_appearance_menu_open = true }
   | CloseSettingsAppearanceMenu ->
@@ -3014,18 +3723,6 @@ let rec update (current : logseq_model) action =
   | ToggleAutoCorrection enabled ->
     persist_settings_change current
       { current with auto_correction = enabled }
-  | ToggleSidebarTab tab ->
-    persist_settings_change current
-      {
-        current with
-        sidebar_tabs = toggle_sidebar_tab current.sidebar_tabs tab;
-      }
-  | MoveSidebarTab (tab, offset) ->
-    persist_settings_change current
-      {
-        current with
-        sidebar_tabs = move_sidebar_tab current.sidebar_tabs tab offset;
-      }
   | ChangeBaseURL value -> { current with base_url_draft = value }
   | ApplySettings ->
     if valid_base_url_ current.base_url_draft then begin
@@ -3041,7 +3738,6 @@ let rec update (current : logseq_model) action =
         {
           applied with
           settings_open = false;
-          settings_tabs_open = false;
           settings_language_menu_open = false;
           runtime_log_open = false;
         }
@@ -3126,6 +3822,8 @@ let rec update (current : logseq_model) action =
         | Some error when not (List.exists (fun (record : runtime_log_record) -> record.id = error.id && record.source = error.source) current.runtime_log_records) ->
           error :: current.runtime_log_records
         | _ -> current.runtime_log_records))
+  | OpenAccountProfile ->
+    enqueue_effect {current with settings_open = false} (PresentAccountProfileEffect current.next_effect_id)
   | RequestSignOut ->
     { current with pending_sign_out = true; settings_open = false }
   | CancelSignOut ->
@@ -3148,7 +3846,24 @@ let rec update (current : logseq_model) action =
 
 and apply_core_snapshot (current : logseq_model)
     (projection : core_projection) =
-  if Option.is_some projection.tag_choices_update then
+  let graph_id = if projection.is_outliner_patch then current.selected_graph_id
+    else projection.selected_graph_id in
+  let same_graph = graph_id = current.selected_graph_id in
+  let journal_tasks = match projection.journal_tasks with
+    | `Assoc fields as tasks when
+        (match List.assoc_opt "graphId" fields with
+         | Some (`String graph) -> graph_id = Some graph
+         | _ -> true) ->
+      Journal_task_dates.apply_delta (if same_graph then current.journal_tasks else `Null) tasks
+    | _ when same_graph -> current.journal_tasks
+    | _ -> `Null in
+  if Option.is_some projection.reference_candidates_update then
+    match projection.reference_candidates_update with
+    | Some (query, candidates) when projection.selected_graph_id = current.selected_graph_id
+                                   && current.composer_reference_query = Some query ->
+      {current with composer_reference_candidates = candidates}
+    | _ -> current
+  else if Option.is_some projection.tag_choices_update then
     if projection.selected_graph_id <> current.selected_graph_id then current
     else {current with composer_tag_choices = Option.get projection.tag_choices_update; composer_tags_loading = false}
   else if Option.is_some projection.query_update then
@@ -3213,6 +3928,7 @@ and apply_core_snapshot (current : logseq_model)
       current with
       selected_graph = projection.graph_name;
       selected_graph_id = projection.selected_graph_id;
+      journal_tasks = (if same_graph then current.journal_tasks else `Null);
       journal_title_format = Option.value
         ~default:(if current.selected_graph_id = projection.selected_graph_id then current.journal_title_format else Journal.default_format)
         projection.journal_title_format;
@@ -3259,6 +3975,25 @@ and apply_core_snapshot (current : logseq_model)
       then projected_rows
       else current.journal_outliner_rows
     in
+    let empty_journals =
+      if projection.empty_journals = current.empty_journals then current.empty_journals
+      else projection.empty_journals in
+    let selected_block_ids =
+      if projection.projection_outliner_selected_block_ids = current.outliner_selected_block_ids
+      then current.outliner_selected_block_ids
+      else projection.projection_outliner_selected_block_ids in
+    let selected_task_block_ids =
+      if projection.projection_outliner_selected_task_block_ids = current.outliner_selected_task_block_ids
+      then current.outliner_selected_task_block_ids
+      else projection.projection_outliner_selected_task_block_ids in
+    let autocomplete_candidates =
+      let next = snapshot_autocomplete_candidates current projection in
+      if next = current.outliner_autocomplete_candidates then current.outliner_autocomplete_candidates
+      else next in
+    let section_markers =
+      let next = journal_section_markers projected_rows in
+      if next = current.outliner_section_markers then current.outliner_section_markers
+      else next in
     {
       current with
       has_pending_semantic_operations =
@@ -3266,15 +4001,15 @@ and apply_core_snapshot (current : logseq_model)
       has_pending_sync_request = projection.has_pending_sync_request;
       pending_sync_error = projection.pending_sync_error;
       navigation_root_rows = (if current.node_routes = [] then projected_rows else current.navigation_root_rows);
-      empty_journals = projection.empty_journals;
+      empty_journals;
+      journal_tasks;
       journal_outliner_rows = journal_rows;
       outliner_editing = snapshot_outliner_editing current projection;
       outliner_autocomplete = snapshot_autocomplete current projection;
-      outliner_autocomplete_candidates =
-        snapshot_autocomplete_candidates current projection;
-      outliner_selected_block_ids =
-        projection.projection_outliner_selected_block_ids;
-      outliner_section_markers = journal_section_markers projected_rows;
+      outliner_autocomplete_candidates = autocomplete_candidates;
+      outliner_selected_block_ids = selected_block_ids;
+      outliner_selected_task_block_ids = selected_task_block_ids;
+      outliner_section_markers = section_markers;
       outliner_rows = projected_rows;
     }
   end
@@ -3350,7 +4085,8 @@ and apply_core_snapshot (current : logseq_model)
       let selected_group raw =
         try Yojson.Basic.Util.member "selectedUuid" (Yojson.Basic.from_string raw)
         with _ -> `Null in
-      first_flashcard_id current.flashcards
+      selected_graph_changed
+      || first_flashcard_id current.flashcards
       <> first_flashcard_id projection.flashcards
       || selected_group current.flashcard_decks_json
          <> selected_group projection.flashcard_decks_json
@@ -3363,18 +4099,51 @@ and apply_core_snapshot (current : logseq_model)
         else current.local_graph_ids @ [ graph_id ]
       | None -> current.local_graph_ids
     in
+    let reconcile_path path previous =
+      let rec take_route matches skipped = function
+        | [] -> None
+        | route :: rest when matches route -> Some (route, List.rev_append skipped rest)
+        | route :: rest -> take_route matches (route :: skipped) rest in
+      let rec reconcile kept previous = function
+        | [] -> List.rev kept, previous
+        | (NodeRoute uuid as requested) :: rest ->
+          let matched = match take_route (fun route -> route.node_uuid = uuid) [] previous with
+            | Some _ as exact -> exact
+            | None -> take_route (fun route -> route.node_scroll_target = Some uuid) [] previous in
+          (match matched with
+           | None -> reconcile (requested :: kept) previous rest (* Still pending. *)
+           | Some (route, remaining) ->
+             let kept = if node_route_by_uuid projection.node_routes route.node_uuid = None then kept
+               else NodeRoute route.node_uuid :: kept in
+             reconcile kept remaining rest) in
+      reconcile [] previous path
+    in
+    let app_navigation_path, search_path =
+      if projection.is_graph_snapshot_recovery && not selected_graph_changed then
+        let app_path, previous = reconcile_path current.app_navigation_path current.node_routes in
+        let search_path, _ = reconcile_path current.search_navigation_path previous in
+        app_path, search_path
+      else current.app_navigation_path, current.search_navigation_path
+    in
+    let app_navigation_previews =
+      if app_navigation_path = current.app_navigation_path then current.app_navigation_previews
+      else List.filter (fun (preview : node_projection) ->
+        List.mem (NodeRoute preview.node_uuid) app_navigation_path) current.app_navigation_previews
+    in
     let search_navigation_path =
-      match last_opt projection.node_routes, last_opt current.search_navigation_path with
+      match last_opt projection.node_routes, last_opt search_path with
       | Some { node_scroll_target = Some target; node_uuid; _ }, Some (NodeRoute requested)
         when target = requested
              && List.length projection.node_routes =
-                List.length current.app_navigation_path + List.length current.search_navigation_path ->
-        pop_route current.search_navigation_path @ [NodeRoute node_uuid]
-      | _ -> current.search_navigation_path
+                List.length app_navigation_path + List.length search_path ->
+        pop_route search_path @ [NodeRoute node_uuid]
+      | _ -> search_path
     in
     let updated =
       {
         (composer_for_graph current projection.selected_graph_id) with
+        app_navigation_path;
+        app_navigation_previews;
         search_navigation_path;
         selected_graph = projection.graph_name;
         selected_graph_id = projection.selected_graph_id;
@@ -3405,6 +4174,7 @@ and apply_core_snapshot (current : logseq_model)
         favorites = sidebar.favorites;
         recent_pages = sidebar.recent_pages;
         selected_page = sidebar.selected_page;
+        selected_page_journal_day = sidebar.selected_page_journal_day;
         selected_page_ready = true;
         selected_page_is_tag = sidebar.selected_page_is_tag;
         selected_page_is_property = sidebar.selected_page_is_property;
@@ -3439,6 +4209,8 @@ and apply_core_snapshot (current : logseq_model)
           else if selected_graph_changed then projection.journal_outliner_rows
           else retain_shell_contents current.navigation_root_rows projection.journal_outliner_rows);
         empty_journals = projection.empty_journals;
+        journal_tasks;
+        task_date_editor = (if selected_graph_changed then None else current.task_date_editor);
         journal_outliner_rows = journal_rows;
         outliner_editing = snapshot_outliner_editing current projection;
         outliner_autocomplete = snapshot_autocomplete current projection;
@@ -3446,6 +4218,7 @@ and apply_core_snapshot (current : logseq_model)
           snapshot_autocomplete_candidates current projection;
         outliner_selected_block_ids =
           projection.projection_outliner_selected_block_ids;
+        outliner_selected_task_block_ids = projection.projection_outliner_selected_task_block_ids;
         has_older_journals;
         outliner_section_markers = journal_section_markers projected_rows;
         outliner_rows = projected_rows;

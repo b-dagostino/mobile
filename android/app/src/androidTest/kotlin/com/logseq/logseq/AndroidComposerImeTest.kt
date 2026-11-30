@@ -68,6 +68,8 @@ class AndroidComposerImeTest {
 
     private fun control(id: String) = waitFor { it.viewIdResourceName == id }
     private fun field() = control("field.composer")
+    private fun taskToggleIsOn() = node { it.viewIdResourceName == "button.task-status" }
+        ?.let { it.isChecked || it.isSelected } == true
     private fun click(id: String) { check(control(id).performAction(AccessibilityNodeInfo.ACTION_CLICK)) }
     private fun choose(text: String) {
         automation.waitForIdle(200, 5_000)
@@ -102,7 +104,8 @@ class AndroidComposerImeTest {
 
     @Before fun prepareRealComposer() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("verifyComposerIme") == "true")
-        assertTrue("This editing fixture is emulator-only", Build.MODEL.startsWith("sdk_gphone"))
+        assertTrue("This editing fixture is emulator-only",
+            Build.HARDWARE == "ranchu" || Build.MODEL.startsWith("sdk_gphone"))
         val context = instrumentation.targetContext
         assertEquals("Only the dedicated QA graph may receive test draft edits", "uiregression",
             context.getSharedPreferences("logseq", Context.MODE_PRIVATE).getString("logseq.selectedGraphId", ""))
@@ -134,18 +137,16 @@ class AndroidComposerImeTest {
         keyboardImage?.recycle()
         keyboardImage = null
         val original = originalDraft ?: return
-        if (node { it.text?.toString() == "File" || it.text?.toString() == "Todo" } != null) back()
+        if (node { it.text?.toString() == "File" } != null) back()
         val composer = waitFor {
             it.viewIdResourceName == "field.composer" || it.viewIdResourceName == "button.composer.expand"
         }
         if (composer.viewIdResourceName == "button.composer.expand") click("button.composer.expand")
-        click("button.task-status")
-        waitFor { it.text?.toString() == "Todo" }
-        val clear = node { it.text?.toString() == "Clear task status" }
-        if (clear != null) tap(bounds(clear)) else back()
-        // Material popups finish dismissal asynchronously; restore through the
-        // underlying editor only after its accessibility actions are exposed.
-        waitUntil { node { it.text?.toString() == "Todo" } == null }
+        control("button.task-status")
+        if (taskToggleIsOn()) {
+            click("button.task-status")
+        }
+        waitUntil { !taskToggleIsOn() }
         setDraft(original)
         if (wasCollapsed) click("surface.composer.dismiss")
     }
@@ -154,7 +155,7 @@ class AndroidComposerImeTest {
         waitUntil { field().isFocused }
         assertTrue("The real software keyboard stays visible", imeShown())
         assertTrue("The original input retains focus", field().isFocused)
-        assertEquals("The composer does not jump when a menu opens", expected, bounds(field()))
+        assertEquals("The composer does not jump when the task button is pressed", expected, bounds(field()))
         assertEquals(draft, field().text?.toString())
     }
 
@@ -181,15 +182,10 @@ class AndroidComposerImeTest {
         } finally { current.recycle() }
     }
 
-    @Test fun statusMenuKeepsTheRealKeyboardAndComposerPosition() {
+    @Test fun statusToggleKeepsTheRealKeyboardAndComposerPosition() {
         val before = bounds(field())
         click("button.task-status")
-        waitFor { it.text?.toString() == "Todo" }
-        // A touch-modal native popup owns accessibility focus until it closes.
-        assertTrue("The real software keyboard stays visible while the menu is open", imeShown())
-        assertMenuAboveIme("Canceled")
-        choose("Todo")
-        waitUntil { node { it.text?.toString() == "Todo" } == null }
+        waitUntil(::taskToggleIsOn)
         assertInputKept(before)
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_X)
         waitUntil { field().text?.toString() == draft + "x" }
@@ -206,27 +202,21 @@ class AndroidComposerImeTest {
         assertInputKept(before)
     }
 
-    @Test fun outsideMenuTapPreservesTheKeyboardAndDraft() {
-        val before = bounds(field())
-        click("button.task-status")
-        waitFor { it.text?.toString() == "Todo" }
-        tap(before)
-        waitUntil { node { it.text?.toString() == "Todo" } == null }
-        assertInputKept(before)
-    }
-
-    @Test fun openingAMenuDoesNotForceAnAlreadyHiddenKeyboardToOpen() {
+    @Test fun taskToggleAndAttachmentMenuDoNotForceAHiddenKeyboardOpen() {
         back()
         waitUntil { !imeShown() }
         val before = bounds(field())
-        for ((trigger, label) in listOf("button.task-status" to "Todo", "button.attachment" to "File")) {
-            click(trigger)
-            waitFor { it.text?.toString() == label }
-            assertTrue("A menu does not force the keyboard open", !imeShown())
-            back()
-            waitUntil { node { it.text?.toString() == label } == null }
-            assertEquals(before, bounds(field()))
-        }
+        click("button.task-status")
+        waitUntil(::taskToggleIsOn)
+        assertTrue("The task toggle does not force the keyboard open", !imeShown())
+        click("button.task-status")
+        waitUntil { !taskToggleIsOn() }
+        click("button.attachment")
+        waitFor { it.text?.toString() == "File" }
+        assertTrue("A menu does not force the keyboard open", !imeShown())
+        back()
+        waitUntil { node { it.text?.toString() == "File" } == null }
+        assertEquals(before, bounds(field()))
     }
 
     @Test fun statusSelectionPreservesTheInputCaret() {
@@ -235,8 +225,7 @@ class AndroidComposerImeTest {
             putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, 6)
         }))
         click("button.task-status")
-        choose("Todo")
-        waitUntil { node { it.text?.toString() == "Todo" } == null }
+        waitUntil(::taskToggleIsOn)
         waitUntil { field().isFocused }
         assertTrue(imeShown())
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_X)
@@ -297,6 +286,12 @@ class AndroidComposerImeTest {
         fun cycle(expected: String) {
             tap(bounds(control("button.outliner.editor.task")))
             waitFor { it.contentDescription?.toString() == "Task: $expected" }
+            if (expected != "None") {
+                waitFor {
+                    it.viewIdResourceName == "button.block-task-status"
+                        && it.contentDescription?.toString() == expected
+                }
+            }
         }
         val original = status()
         try {
@@ -332,6 +327,11 @@ class AndroidComposerImeTest {
             } finally { before.recycle() }
             cycle("Done")
             click("button.outliner.editor.hideKeyboard")
+            waitUntil { node { it.viewIdResourceName?.startsWith("field.outliner.block.") == true } == null }
+            click("button.block-task-status")
+            waitFor { it.viewIdResourceName == "button.block-task-status-option.logseq.property/status.todo" }
+            back()
+            waitFor { it.viewIdResourceName == "button.block-task-status" && it.contentDescription?.toString() == "Done" }
             tap(bounds(waitFor { it.text?.toString() == title }))
             assertEquals("Done", status())
             cycle("None")

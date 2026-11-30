@@ -33,6 +33,7 @@ type outliner_state =
   ; pending_deletion : string list
   ; autocomplete : reducer_autocomplete option
   ; completion_dismissed : bool
+  ; composition_started_empty : bool option
   ; collapsed : Sset.t
   ; zoomed : string list
   }
@@ -50,7 +51,9 @@ type outliner_toolbar =
   | Attachment
   | Hide_keyboard
   | New_block
+  | Line_break
   | Copy
+  | Cut
   | Delete
   | Copy_reference
   | Copy_url
@@ -91,8 +94,11 @@ type outliner_message =
   | Tap_block of string
   | Tap_block_at of string * int
   | Long_press_block of string
+  | Toggle_block_selection of string
+  | Block_toolbar of string * outliner_toolbar
   | Paste_content of Block_clipboard.content
   | Text_pasted of outliner_text
+  | Text_composing of outliner_text
   | Text_changed of outliner_text
   | Caret_moved of int
   | Return_pressed
@@ -164,6 +170,7 @@ type outliner_command =
   | Record_audio of string
   | Insert_root_block of outliner_root
   | Copy_blocks of string list
+  | Copy_images of (string * string) list
   | Paste_blocks of Block_clipboard.content
   | Copy_text of string
   | Copy_references of string list
@@ -195,6 +202,7 @@ let empty =
     pending_deletion = [];
     autocomplete = None;
     completion_dismissed = false;
+    composition_started_empty = None;
     collapsed = Sset.empty;
     zoomed = [];
   }
@@ -610,6 +618,21 @@ let candidate_label (context : outliner_context) candidates value =
       else None)
     candidates
 
+let node_completion_context context query =
+  let query = String_kit.trim query in
+  if query = "" then context
+  else
+    let pages = node_search_candidates context query @ context.pages in
+    let label_values = candidate_label_values (pages @ context.tags) in
+    { context with pages; label_values; dup_labels = duplicated_of label_values }
+
+let node_completion_text context value =
+  if context.is_block_reference value then value
+  else
+    match candidate_label context (context.pages @ context.tags) value with
+    | Some label -> label
+    | None -> value
+
 let reference_token_end title caret_byte =
   let size = String.length title in
   let rec loop index =
@@ -624,21 +647,23 @@ let reference_token_end title caret_byte =
   in
   loop caret_byte
 
+let complete_node_text title caret text =
+  let caret_byte = byte_index_of_utf16 title caret in
+  match last_substring (String.sub title 0 caret_byte) "[[" with
+  | None -> None
+  | Some start ->
+    let replacement = "[[" ^ text ^ "]]" in
+    let title =
+      replace_range title start (reference_token_end title caret_byte) replacement
+    in
+    Some (title, utf16_length (String.sub title 0 (start + String.length replacement)))
+
 let complete (context : outliner_context) (editing : editor_draft) kind value =
   let caret_byte = byte_index_of_utf16 editing.title editing.caret in
   let prefix = String.sub editing.title 0 caret_byte in
   let completion =
     match kind with
-    | Node ->
-      let text =
-        if context.is_block_reference value then value
-        else match candidate_label context (context.pages @ context.tags) value with
-        | Some label -> label
-        | None -> value
-      in
-      (match last_substring prefix "[[" with
-       | Some index -> Some (index, "[[" ^ text ^ "]]")
-       | None -> None)
+    | Node -> None
     | Tag ->
       let label = candidate_label context context.tags value in
       let text = match label with Some label -> label | None -> value in
@@ -659,13 +684,12 @@ let complete (context : outliner_context) (editing : editor_draft) kind value =
       Some (start, value ^ ":: ")
     | Command | Picker _ -> None
   in
-  match completion with
-  | Some (start, replacement) ->
-    let finish =
-      if kind = Node then reference_token_end editing.title caret_byte
-      else caret_byte
-    in
-    let title = replace_range editing.title start finish replacement in
+  match kind, completion with
+  | Node, _ ->
+    Option.map (fun (title, caret) -> { editing with title; caret })
+      (complete_node_text editing.title editing.caret (node_completion_text context value))
+  | _, Some (start, replacement) ->
+    let title = replace_range editing.title start caret_byte replacement in
     Some
       {
         editing with
@@ -674,7 +698,7 @@ let complete (context : outliner_context) (editing : editor_draft) kind value =
           utf16_length
             (String.sub title 0 (start + String.length replacement));
       }
-  | None -> None
+  | _, None -> None
 
 let trim_right value =
   let rec loop finish =
@@ -745,6 +769,14 @@ let insert_at_caret (editing : editor_draft) text backward_utf16 =
     editing with
     title = replace_range editing.title index index inserted;
     caret = utf16_length (prefix ^ inserted) - backward_utf16;
+  }
+
+let insert_line_break (editing : editor_draft) =
+  let index = byte_index_of_utf16 editing.title editing.caret in
+  {
+    editing with
+    title = replace_range editing.title index index "\n";
+    caret = editing.caret + 1;
   }
 
 let compare_blocks (left : Model.block) (right : Model.block) =
@@ -1418,10 +1450,7 @@ let choose_completion context (state : outliner_state) value =
         [Execute_editor (Editor_command.Apply_template (editing.uuid, value, editing.title)); Haptic Selection]
   | Some editing, Some request
     when autocomplete_for editing.title editing.caret = Some request ->
-    let context = if request.kind = Node && String_kit.trim request.query <> "" then
-        let pages = node_search_candidates context (String_kit.trim request.query) @ context.pages in
-        let label_values = candidate_label_values (pages @ context.tags) in
-        { context with pages; label_values; dup_labels = duplicated_of label_values }
+    let context = if request.kind = Node then node_completion_context context request.query
       else context in
     if request.kind = Tag then
       let caret = byte_index_of_utf16 editing.title editing.caret in
@@ -1507,10 +1536,14 @@ let enter context state editing =
         title = replace_range editing.title index index "\n"; caret = editing.caret + 1}} []
     else split_or_outdent context state editing
 
-let update context (state : outliner_state) message =
+let rec update context (state : outliner_state) message =
+  let composition_started_empty = state.composition_started_empty in
   let state =
     {
       state with
+      composition_started_empty = (match message with
+        | Text_composing _ | Caret_moved _ -> composition_started_empty
+        | _ -> None);
       zoomed =
         take_while
           (fun uuid -> Option.is_some (find_block context uuid))
@@ -1520,7 +1553,7 @@ let update context (state : outliner_state) message =
   match message with
   | Tap_block uuid | Tap_block_at (uuid, _) ->
     if not (Sset.is_empty state.selected) then
-      step { state with selected = toggle_member state.selected uuid } []
+      step { state with selected = toggle_member state.selected uuid } [ Haptic Selection ]
     else
       (match find_block context uuid with
        | Some block ->
@@ -1551,6 +1584,21 @@ let update context (state : outliner_state) message =
         autocomplete = None;
       }
       (commit_effect ~trim:true context state.editing @ [ Haptic Selection ])
+  | Toggle_block_selection uuid ->
+    (match find_block context uuid with
+     | None -> step state []
+     | Some _ ->
+       step { state with editing = None; selected = toggle_member state.selected uuid; autocomplete = None }
+         (commit_effect ~trim:true context state.editing @ [ Haptic Selection ]))
+  | Block_toolbar (uuid, action) ->
+    (match find_block context uuid with
+     | None -> step state []
+     | Some _ ->
+       let uses_selection = Sset.mem uuid state.selected in
+       let selected = if uses_selection then state.selected else Sset.singleton uuid in
+       let next, commands = update context {state with selected; editing = None; autocomplete = None} (Toolbar action) in
+       let next = if uses_selection then next else {next with selected = state.selected} in
+       step next (commit_effect ~trim:true context state.editing @ commands))
   | Paste_content content ->
     (match state.editing with
      | Some editing when editing.uuid = content.Block_clipboard.target_uuid ->
@@ -1561,14 +1609,14 @@ let update context (state : outliner_state) message =
   | Text_changed {title; caret}
       when caret > 0 && String_kit.starts_with ~prefix:">" title
         && Option.fold ~none:false ~some:(fun (editing : editor_draft) ->
-          (title = ">" || editing.title = "")
+          (title = ">" || Option.value composition_started_empty ~default:(editing.title = ""))
           && Option.fold ~none:false ~some:(fun (block : Model.block) -> block.display_type = None)
             (find_block context editing.uuid)) state.editing ->
     let editing = Option.get state.editing in
     apply_editor_action context state
       {editing with title = String.sub title 1 (String.length title - 1); caret = caret - 1}
       (Editor_command.Properties ["logseq.property.node/display-type", Some (Ops.Keyword_value "quote")])
-  | Text_pasted value | Text_changed value ->
+  | Text_pasted value | Text_composing value | Text_changed value ->
     (match state.editing with
      | Some editing ->
        step
@@ -1576,6 +1624,9 @@ let update context (state : outliner_state) message =
            state with
            editing =
              Some { editing with title = value.title; caret = value.caret };
+           composition_started_empty = (match message with
+             | Text_composing _ -> Some (Option.value composition_started_empty ~default:(editing.title = ""))
+             | _ -> None);
            autocomplete = (match message with Text_pasted _ -> None | _ ->
              let request = autocomplete_for value.title value.caret in
              let prefix = prefix_at value.title value.caret in
@@ -1589,8 +1640,9 @@ let update context (state : outliner_state) message =
          []
      | None -> step state [])
   | Caret_moved caret ->
-    (match state.editing with
-     | Some editing ->
+    (match state.editing, state.autocomplete with
+     | _, Some {kind = Picker _; _} -> step state []
+     | Some editing, _ ->
        step
          {
            state with
@@ -1600,7 +1652,7 @@ let update context (state : outliner_state) message =
              | Some _ -> autocomplete_for editing.title caret);
          }
          []
-     | None -> step state [])
+     | None, _ -> step state [])
   | Choose_autocomplete value -> choose_completion context state value
   | Dismiss_autocomplete -> step {state with autocomplete = None; completion_dismissed = true} []
   | Search_autocomplete query ->
@@ -1664,6 +1716,13 @@ let update context (state : outliner_state) message =
     (match state.editing with
      | Some editing -> split_or_outdent context {state with autocomplete = None} editing
      | None -> step state [])
+  | Toolbar Line_break ->
+    (match state.editing with
+     | Some editing ->
+       step
+         { state with editing = Some (insert_line_break editing); autocomplete = None }
+         [ Haptic Impact ]
+     | None -> step state [])
   | Toolbar Hide_keyboard ->
     step
       { state with editing = None; autocomplete = None }
@@ -1693,10 +1752,25 @@ let update context (state : outliner_state) message =
        step { state with editing = None; autocomplete = None }
          (commit_effect ~trim:false context state.editing @ [ Pick_attachment editing.uuid; Haptic Impact ])
      | None -> step state [])
-  | Toolbar Copy ->
-    let uuids = List.filter_map (fun (block : Model.block) ->
-      if Sset.mem block.uuid state.selected then Some block.uuid else None) context.blocks in
-    step {state with selected = Sset.empty} [Copy_blocks uuids; Haptic Impact]
+  | Toolbar (Copy | Cut as action) ->
+    let blocks = List.filter (fun (block : Model.block) ->
+      Sset.mem block.uuid state.selected) context.blocks in
+    let uuids = List.map (fun (block : Model.block) -> block.uuid) blocks in
+    if action = Cut && List.length uuids <> Sset.cardinal state.selected then
+      step state [Editor_error "Inline property values cannot be cut as blocks"]
+    else if action = Cut && uuids = [] then step state []
+    else
+      let images =
+        if action = Cut then []
+        else List.filter_map (fun (block : Model.block) ->
+          let kind = Option.value ~default:"" block.asset_type in
+          if block.is_asset && Api.is_image_asset_type kind
+          then Some (block.uuid, Api.normalize_asset_type kind) else None) blocks in
+      let copy =
+        if images <> [] && List.length images = List.length blocks then Copy_images images
+        else Copy_blocks uuids in
+      let remove = if action = Cut then [Remove_blocks uuids] else [] in
+      step {state with selected = Sset.empty} (copy :: remove @ [Haptic Impact])
   | Toolbar Copy_reference ->
     step
       { state with selected = Sset.empty }

@@ -35,6 +35,18 @@ import SwiftUI
             return result
         }
         var errors: [String] = []
+        for identifier in ["tab.bottom.tasks", "tasks.tab.upcoming"] {
+            try backend.performPress(node: id(identifier))
+            try await Task.sleep(for: .milliseconds(350))
+            for item in ["tasks.empty.icon", "tasks.empty"] {
+                let empty = try frame(item)
+                if abs(empty.midX - window.bounds.midX) > 1 {
+                    errors.append("\(item) must be centered after pressing \(identifier): \(empty)")
+                }
+            }
+        }
+        try backend.performPress(node: id("tab.bottom.home"))
+        try await Task.sleep(for: .milliseconds(350))
         try backend.performPress(node: id("button.composer.expand"))
         try await Task.sleep(for: .milliseconds(800))
         let controls = try frame("row.composer.controls")
@@ -48,19 +60,45 @@ import SwiftUI
                 errors.append(identifier + " does not use the full centered footer touch cell")
             }
         }
+        try backend.performPress(node: id("button.task-status"))
+        try await Task.sleep(for: .milliseconds(350))
+        let taskModeControls = try [
+            "button.attachment", "button.task-status", "button.composer.scheduled",
+            "button.composer.deadline", "button.composer.tags",
+        ].map(frame)
+        let intervals = zip(taskModeControls, taskModeControls.dropFirst()).map { $1.midX - $0.midX }
+        if intervals.contains(where: { abs($0 - intervals[0]) > 0.5 }) {
+            errors.append("Task composer controls must have equal spacing: \(intervals)")
+        }
         try backend.performPress(node: id("button.sidebar"))
         try await Task.sleep(for: .milliseconds(1500))
-        let graph = try frame("button.graph-switch")
         let settings = try frame("button.sidebar.settings")
-        // Navigation bars include system bottom spacing outside the controls.
-        // Compare the actual toolbar control, rather than the bar's outer box.
+        let sidebar = try frame("sidebar.navigation")
+        let composer = try frame("row.bottom.capture")
+        let homeButton = try frame("link.sidebar.home")
+        let homeID = try id("link.sidebar.home")
+        guard let contentID = backend.model(id: homeID)?.children.first,
+              let home = frames[contentID] else { throw failure("Missing Home label frame") }
         let toolbar = try frame("button.sidebar")
-        print("CHROME graph=\(graph) settings=\(settings) toolbar=\(toolbar)")
-        for (name, control) in [("graph switch", graph), ("sidebar settings", settings)] {
-            if abs(control.midY - toolbar.midY) > 0.5 { errors.append(name + " is not vertically aligned with the main toolbar") }
+        print("CHROME sidebar=\(sidebar) home=\(home) toolbar=\(toolbar) settings=\(settings) composer=\(composer)")
+        if home.midY <= toolbar.midY || home.midY > toolbar.maxY + 4 {
+            errors.append("Home must sit just below the header controls")
         }
+        if homeButton.minY < window.safeAreaInsets.top {
+            errors.append("The Home touch target must clear the status area")
+        }
+        if abs(window.bounds.maxX - window.safeAreaInsets.right - settings.maxX - 16) > 1
+            || settings.width < 44 || settings.height < 44 {
+            errors.append("Settings must sit at the screen's bottom trailing corner with a 44-point touch target")
+        }
+        if abs(settings.midY - composer.midY) > 1 {
+            errors.append("Settings must share the collapsed composer's vertical center")
+        }
+        try backend.performPress(node: id("button.sidebar.settings"))
+        try await Task.sleep(for: .milliseconds(300))
+        _ = try id("sheet.settings")
         guard errors.isEmpty else { throw failure(errors.joined(separator: "; ")) }
-        print("PASS: native composer controls and sidebar header share their toolbar center lines")
+        print("PASS: native composer controls are aligned and the sidebar button opens Settings")
     }
 
     static func failure(_ message: String) -> NSError {

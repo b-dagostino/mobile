@@ -5,14 +5,67 @@ appId: com.logseq.logseq
 - launchApp
 - runFlow:
     file: "__LOGSEQ_E2E_OUTLINER_ANCHOR_FLOW__"
+- tapOn:
+    id: "button.composer.expand"
+    point: "33%,50%"
+    retryTapIfNoChange: false
+- assertVisible:
+    id: "field.composer"
+- tapOn:
+    id: "button.sidebar"
+    retryTapIfNoChange: false
+- assertVisible:
+    id: "link.sidebar.graphs"
+- assertNotVisible:
+    id: "field.composer"
+- tapOn:
+    id: "button.sidebar.dismiss"
+    retryTapIfNoChange: false
+- tapOn:
+    id: "button.composer.expand"
+    point: "33%,50%"
+    retryTapIfNoChange: false
+- assertVisible:
+    id: "field.composer"
+- swipe:
+    start: "0%,35%"
+    end: "75%,35%"
+    duration: 500
+- assertVisible:
+    id: "link.sidebar.graphs"
+- assertNotVisible:
+    id: "field.composer"
+- tapOn:
+    id: "button.sidebar.dismiss"
+    retryTapIfNoChange: false
 - assertVisible:
     id: "button.composer.expand"
+- tapOn:
+    id: "button.composer.expand"
+- assertVisible:
+    id: "field.composer"
+- tapOn:
+    id: "button.outliner.zoom.*E2E anchor B __LOGSEQ_E2E_RUN_ID__"
+- assertVisible:
+    id: "button.composer.expand"
+- assertNotVisible:
+    id: "BackButton"
 - tapOn:
     id: "button.outliner.zoom.*E2E anchor B __LOGSEQ_E2E_RUN_ID__"
 - extendedWaitUntil:
     visible:
       id: "BackButton"
     timeout: 10000
+- tapOn:
+    id: "button.composer.expand"
+- assertVisible:
+    id: "field.composer"
+- tapOn:
+    id: "surface.composer.dismiss"
+- assertVisible:
+    id: "button.composer.expand"
+- assertVisible:
+    id: "BackButton"
 - tapOn:
     id: "BackButton"
 - extendedWaitUntil:
@@ -95,13 +148,16 @@ appId: com.logseq.logseq
     start: 50%, 25%
     end: 50%, 35%
     duration: 1000
-- longPressOn: "Edit block E2E anchor A __LOGSEQ_E2E_RUN_ID__"
+- swipe:
+    from:
+      text: "Edit block E2E anchor A __LOGSEQ_E2E_RUN_ID__"
+    direction: LEFT
 - extendedWaitUntil:
     visible:
       id: "toolbar.outliner.selection"
     timeout: 10000
-- assertVisible:
-    id: "button.outliner.selection.copy"
-- assertVisible:
-    id: "button.outliner.selection.delete"
+- tapOn:
+    id: "button.outliner.selection.more"
+- assertVisible: "Copy"
+- assertVisible: "Delete"
 - stopApp

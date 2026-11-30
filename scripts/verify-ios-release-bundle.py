@@ -15,15 +15,18 @@ import tempfile
 EXTENSIONS = {
     "LogseqWidgets.appex": ("com.logseq.logseq.shortcuts", "com.apple.widgetkit-extension"),
     "LogseqShareExtension.appex": ("com.logseq.logseq.ShareViewController", "com.apple.share-services"),
+    "LogseqDiscussionNotificationService.appex": ("com.logseq.logseq.DiscussionNotificationService", "com.apple.usernotifications.service"),
 }
 WIDGET_ACTIONS = {"QuickAddIntent", "RecordAudioIntent", "OpenJournalIntent"}
+WIDGET_STATUS_ACTIONS = {"SetWidgetTaskStatusIntent", "ShowWidgetTaskStatusesIntent", "RefreshRandomBlocksWidgetIntent"}
 APP_ACTIONS = WIDGET_ACTIONS | {"CaptureToJournalIntent"}
 WIDGET_KINDS = {
-    "TodayJournalWidget", "CaptureWidget",
+    "TodayJournalWidget", "CaptureWidget", "TaskListWidget", "RandomBlocksWidget",
     "com.logseq.logseq.quickAdd", "com.logseq.logseq.recordAudio",
 }
 TEAM = "K378MFWK59"
 APP_GROUP = "group.com.logseq.logseq"
+COMMUNICATION_NOTIFICATIONS = "com.apple.developer.usernotifications.communication"
 
 
 def require(condition, message):
@@ -46,6 +49,18 @@ def read_intents(bundle, required):
     return metadata
 
 
+def verify_sentry_crash_reporting(binary):
+    # Objective-C class names survive stripping during archive and IPA export.
+    output = subprocess.check_output(
+        ["xcrun", "otool", "-arch", "arm64", "-v", "-s", "__TEXT", "__objc_classname", str(binary)],
+        text=True,
+    )
+    class_names = {line.rsplit(maxsplit=1)[-1] for line in output.splitlines() if line.strip()}
+    missing = {"SentryCrash", "SentryCrashInstallation"} - class_names
+    require(not missing, f"Missing Sentry crash reporting classes in {binary.name}: {sorted(missing)}")
+    print(f"Verified linked Sentry crash reporting in {binary.name}")
+
+
 def verify_app(app, args):
     info = read_info(app)
     version = args.version or info["CFBundleShortVersionString"]
@@ -59,7 +74,7 @@ def verify_app(app, args):
     bundles = [(app, "com.logseq.logseq", None)]
     bundles.extend((app / "PlugIns" / name, *expected) for name, expected in EXTENSIONS.items())
 
-    app_intents = read_intents(app, APP_ACTIONS)
+    app_intents = read_intents(app, APP_ACTIONS | WIDGET_STATUS_ACTIONS)
     shortcuts = {shortcut["actionIdentifier"] for shortcut in app_intents.get("autoShortcuts", [])}
     require(APP_ACTIONS <= shortcuts, f"Missing registered App Shortcuts: {sorted(APP_ACTIONS - shortcuts)}")
     home_shortcuts = {item["UIApplicationShortcutItemType"] for item in info.get("UIApplicationShortcutItems", [])}
@@ -67,7 +82,11 @@ def verify_app(app, args):
     require("audio" in info.get("UIBackgroundModes", []), "Background recording is not enabled")
     require({"logseq://audio", "logseq://capture"} <= home_shortcuts, "Missing home screen quick actions")
     widget = app / "PlugIns/LogseqWidgets.appex"
-    read_intents(widget, WIDGET_ACTIONS)
+    widget_intents = read_intents(widget, WIDGET_ACTIONS | WIDGET_STATUS_ACTIONS)
+    for intents in (app_intents, widget_intents):
+        for action in WIDGET_STATUS_ACTIONS:
+            require(not intents["actions"][action].get("openAppWhenRun"),
+                    "Widget task status must run without opening the app")
     widget_binary = widget / read_info(widget)["CFBundleExecutable"]
     widget_data = widget_binary.read_bytes()
     missing_kinds = {kind for kind in WIDGET_KINDS if kind.encode() not in widget_data}
@@ -83,6 +102,9 @@ def verify_app(app, args):
         require(bundle_info.get("CFBundleVersion") == build, f"Build number mismatch: {bundle.name}")
         require(bundle_info.get("CFBundleSupportedPlatforms") == ["iPhoneOS"], f"Not an iOS device bundle: {bundle.name}")
         if extension_point:
+            display_name = bundle_info.get("CFBundleDisplayName")
+            require(isinstance(display_name, str) and display_name.strip(),
+                    f"Missing or invalid CFBundleDisplayName: {bundle.name}")
             require(bundle_info.get("NSExtension", {}).get("NSExtensionPointIdentifier") == extension_point,
                     f"Wrong extension point: {bundle.name}")
         binary = bundle / bundle_info["CFBundleExecutable"]
@@ -91,7 +113,10 @@ def verify_app(app, args):
         require("arm64" in archs and not {"x86_64", "i386"}.intersection(archs), f"Wrong device architectures: {bundle.name}: {archs}")
         entitlements = plistlib.loads(subprocess.check_output(["codesign", "-d", "--entitlements", ":-", str(bundle)], stderr=subprocess.PIPE))
         require(entitlements.get("com.apple.developer.team-identifier") == TEAM, f"Wrong signing team: {bundle.name}")
-        require(APP_GROUP in entitlements.get("com.apple.security.application-groups", []), f"Missing shared App Group: {bundle.name}")
+        if bundle == app or bundle.name in {"LogseqWidgets.appex", "LogseqShareExtension.appex"}:
+            require(APP_GROUP in entitlements.get("com.apple.security.application-groups", []), f"Missing shared App Group: {bundle.name}")
+        if bundle == app:
+            require(entitlements.get(COMMUNICATION_NOTIFICATIONS) is True, "Missing Communication Notifications entitlement")
         if args.app_store:
             require(not entitlements.get("get-task-allow", False), f"Development entitlement in release: {bundle.name}")
             profile_path = bundle / "embedded.mobileprovision"
@@ -99,6 +124,14 @@ def verify_app(app, args):
             profile = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", str(profile_path)], stderr=subprocess.PIPE))
             require(TEAM in profile.get("TeamIdentifier", []), f"Wrong provisioning team: {bundle.name}")
             require(profile["Entitlements"]["application-identifier"].endswith("." + identifier), f"Wrong provisioning App ID: {bundle.name}")
+            if bundle == app:
+                verify_sentry_crash_reporting(binary)
+                require(profile["Entitlements"].get("aps-environment") == "production",
+                        "App Store provisioning profile must grant production APNs")
+                require(entitlements.get("aps-environment") == "production",
+                        "App Store app must be signed with production APNs")
+                require(info.get("LogseqAPNsEnvironment") == "production",
+                        "App Store app must register tokens for production APNs")
             require(not profile.get("ProvisionedDevices") and not profile.get("ProvisionsAllDevices"), f"Not an App Store profile: {bundle.name}")
             expires = profile["ExpirationDate"].replace(tzinfo=datetime.timezone.utc)
             require(expires > datetime.datetime.now(datetime.timezone.utc), f"Expired provisioning profile: {bundle.name}")
@@ -134,7 +167,7 @@ def main():
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + "\n")
-    print("Verified complete release: app, recording Live Activity, two widgets, two controls, four App Shortcuts, share extension and native core")
+    print("Verified complete release: app, recording Live Activity, four widgets, two controls, four App Shortcuts, share extension and native core")
 
 
 if __name__ == "__main__":

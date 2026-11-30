@@ -12,6 +12,7 @@ struct OutlinerTextRow: UIViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
     let emit: (String, String?, [String: LUIExtensionValue]) -> Void
     let onOpenLink: (URL) -> Void
+    var interactions: OutlinerBlockInteractions.Configuration? = nil
 
     static func supports(_ row: OutlinerRowPayload) -> Bool {
         !row.isAsset && row.pdfAnnotation == nil && row.markup.allSatisfy { node in
@@ -21,6 +22,7 @@ struct OutlinerTextRow: UIViewRepresentable {
 
     func makeUIView(context: Context) -> OutlinerTextRowView { OutlinerTextRowView() }
     func updateUIView(_ view: OutlinerTextRowView, context: Context) {
+        view.updateInteractions(interactions)
         view.update(row, semanticColors: semanticColors,
             linkColor: LogseqThemePolicy.linkColor(isDark: colorScheme == .dark), emit: emit, onOpenLink: onOpenLink)
     }
@@ -91,6 +93,11 @@ struct OutlinerTextRow: UIViewRepresentable {
     private let failure = UILabel()
     private var tags: [UIButton] = []
     private var row: OutlinerRowPayload?
+    private var blockInteractions: OutlinerBlockInteractions?
+
+    var scrollAnchor: (id: String, title: UIView)? {
+        row.map { ($0.scrollAnchorID ?? $0.uuid, title) }
+    }
     private var layoutWidth: CGFloat?
     private var semanticColors: [String: Color] = [:]
     private var emit: ((String, String?, [String: LUIExtensionValue]) -> Void)?
@@ -113,10 +120,6 @@ struct OutlinerTextRow: UIViewRepresentable {
         status.preferredMenuElementOrder = .fixed
         status.accessibilityIdentifier = "button.block-task-status"
         disclosure.contentHorizontalAlignment = .right
-        var disclosureConfiguration = UIButton.Configuration.plain()
-        disclosureConfiguration.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 6)
-        disclosureConfiguration.baseForegroundColor = .secondaryLabel
-        disclosure.configuration = disclosureConfiguration
         disclosure.addTarget(self, action: #selector(collapse), for: .touchUpInside)
         failure.text = String(localized: "Sync failed")
         failure.textColor = .systemRed
@@ -134,6 +137,15 @@ struct OutlinerTextRow: UIViewRepresentable {
         updateFonts()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    func updateInteractions(_ configuration: OutlinerBlockInteractions.Configuration?) {
+        if configuration != nil && blockInteractions == nil {
+            let interactions = OutlinerBlockInteractions()
+            interactions.install(on: self)
+            blockInteractions = interactions
+        }
+        blockInteractions?.configuration = configuration
+    }
 
     private var resolvedLinkColor: UIColor?
 
@@ -176,10 +188,10 @@ struct OutlinerTextRow: UIViewRepresentable {
         title.attributedText = value
         title.accessibilityCustomActions = actions
         title.accessibilityIdentifier = "outliner.block-action." + row.uuid
-        title.accessibilityLabel = "Edit block " + row.title
+        title.accessibilityLabel = row.editAccessibilityLabel
         title.accessibilityTraits = .button
         bullet.accessibilityIdentifier = "button.outliner.zoom." + row.uuid + "." + row.title
-        bullet.accessibilityLabel = "Open block"
+        bullet.accessibilityLabel = row.openAccessibilityLabel
         let bulletAsset = row.collapsed && row.hasChildren ? "outliner_bullet_closed" : "outliner_bullet"
         bullet.setImage(row.nodeIcon.flatMap { NodeIconExtension.image($0, size: 18, traits: traitCollection) }
             ?? UIImage(named: bulletAsset, in: .module, compatibleWith: nil)?.withRenderingMode(.alwaysTemplate), for: .normal)
@@ -219,11 +231,18 @@ struct OutlinerTextRow: UIViewRepresentable {
             }])
         }
         disclosure.isHidden = !row.hasChildren
+        let glyphInset = OutlinerLayoutMetrics.disclosureGlyphInset + row.disclosureGutter
+        if disclosure.configuration?.contentInsets.trailing != glyphInset {
+            var configuration = UIButton.Configuration.plain()
+            configuration.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 0, trailing: glyphInset)
+            configuration.baseForegroundColor = .secondaryLabel
+            disclosure.configuration = configuration
+        }
         disclosure.setImage(UIImage(systemName: row.collapsed ? "arrowtriangle.right.fill" : "arrowtriangle.down.fill",
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 10)), for: .normal)
         disclosure.tintColor = .secondaryLabel
         disclosure.accessibilityIdentifier = "button.outliner.collapse." + row.uuid
-        disclosure.accessibilityLabel = row.collapsed ? "Expand block" : "Collapse block"
+        disclosure.accessibilityLabel = row.collapseAccessibilityLabel
         failure.isHidden = !row.syncFailed
         failure.accessibilityIdentifier = "outliner.sync-failed." + row.uuid
         while tags.count > row.tags.count { tags.removeLast().removeFromSuperview() }
@@ -246,7 +265,6 @@ struct OutlinerTextRow: UIViewRepresentable {
                 button.menu = nil
             }
         }
-        backgroundColor = row.selected ? tintColor.withAlphaComponent(0.12) : .clear
         invalidateIntrinsicContentSize()
         setNeedsLayout()
     }
@@ -276,7 +294,8 @@ struct OutlinerTextRow: UIViewRepresentable {
         guard let row else { return 0 }
         let inset = CGFloat(max(0, row.depth)) * 22
         let statusWidth: CGFloat = row.status == nil ? 0 : OutlinerLayoutMetrics.statusIconSize + OutlinerLayoutMetrics.statusContentSpacing
-        let trailing: CGFloat = row.hasChildren ? 44 : 0
+        let disclosureSize = OutlinerLayoutMetrics.disclosureHitSize
+        let trailing = row.hasChildren ? disclosureSize + row.disclosureGutter : 0
         let priorityWidth: CGFloat = row.priority == nil ? 0 : 25
         let iconLeading: CGFloat = row.status != nil ? OutlinerLayoutMetrics.statusLeading : (row.priority != nil ? 20 : 26)
         let leading = inset + iconLeading + statusWidth + priorityWidth
@@ -284,29 +303,33 @@ struct OutlinerTextRow: UIViewRepresentable {
         let titleHeight = OutlinerNativeTextMeasurement.size(text: title.attributedText?.string ?? "",
             font: title.font, width: bodyWidth, verticalInset: title.verticalInset,
             scale: traitCollection.displayScale).height
-        var height = titleHeight + 4
+        let padding = OutlinerLayoutMetrics.rowVerticalPadding
+        var height = padding + titleHeight
         if apply {
-            bullet.frame = CGRect(x: inset, y: 2, width: 24, height: 24)
-            status.frame = CGRect(x: inset + iconLeading, y: 2, width: OutlinerLayoutMetrics.statusIconSize, height: 24)
-            priority.frame = CGRect(x: inset + iconLeading + statusWidth, y: 2, width: 20, height: 24)
-            title.frame = CGRect(x: leading, y: 2, width: bodyWidth, height: titleHeight)
-            disclosure.frame = CGRect(x: width - trailing, y: -8, width: 44, height: 44)
+            bullet.frame = CGRect(x: inset, y: padding, width: 24, height: 24)
+            status.frame = CGRect(x: inset + iconLeading, y: padding, width: OutlinerLayoutMetrics.statusIconSize, height: 24)
+            priority.frame = CGRect(x: inset + iconLeading + statusWidth, y: padding, width: 20, height: 24)
+            title.frame = CGRect(x: leading, y: padding, width: bodyWidth, height: titleHeight)
+            let disclosureTop = padding + (OutlinerLayoutMetrics.titleLineHeight - disclosureSize) / 2
+            disclosure.frame = CGRect(x: width - trailing, y: disclosureTop, width: trailing, height: disclosureSize)
         }
         if !tags.isEmpty {
+            height += 2
             var x = leading
             for button in tags {
                 let size = button.sizeThatFits(CGSize(width: bodyWidth, height: 22))
                 if apply { button.frame = CGRect(x: x, y: height, width: size.width, height: 22) }
                 x += size.width + 6
             }
-            height += 24
+            height += 22
         }
         if row.syncFailed {
+            height += 2
             let size = failure.sizeThatFits(CGSize(width: bodyWidth, height: .greatestFiniteMagnitude))
             if apply { failure.frame = CGRect(x: leading, y: height, width: bodyWidth, height: size.height) }
-            height += size.height + 2
+            height += size.height
         }
-        return height
+        return height + padding
     }
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         super.point(inside: point, with: event)
@@ -332,7 +355,7 @@ struct OutlinerTextRow: UIViewRepresentable {
     }
 
     func activateTitle(at point: CGPoint) {
-        guard let row, !row.opensAsPage else { edit(); return }
+        guard let row, !row.opensAsPage, row.selectionMode != true else { edit(); return }
         guard let attributed = title.attributedText, attributed.length > 0 else {
             emit?("edit", nil, ["caret-utf16-offset": .int(0)])
             return
@@ -362,7 +385,10 @@ struct OutlinerTextRow: UIViewRepresentable {
         let offset = OutlinerTapCaret.position(at: location, manager: manager, container: container, text: text.string as NSString)
         emit?("edit", nil, ["caret-utf16-offset": .int(OutlinerTapCaret.sourceOffset(offset, title: row.title, nodes: row.markup))])
     }
-    @objc private func edit() { emit?(row?.opensAsPage == true ? "open-node" : "edit", nil, [:]) }
+    @objc private func edit() {
+        let action = row?.selectionMode == true ? "toggle-selection" : (row?.opensAsPage == true ? "open-node" : "edit")
+        emit?(action, nil, [:])
+    }
     @objc private func open() { emit?("open-node", row?.embedSourceUuid, [:]) }
     @objc private func collapse() { emit?("collapse", nil, [:]) }
     @objc private func openTag(_ sender: UIButton) {

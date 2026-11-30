@@ -739,14 +739,23 @@ let graph_assets_download_and_cache_binary_files () =
     end else Sys.remove path in
     remove root) (fun () ->
     let page : Model.entity_summary = { uuid = "album-page"; title = "Album" } in
-    let asset uuid parent = { (Model.local_block uuid uuid page.uuid None 1) with
-      is_asset = true; asset_type = Some "png"; parent_id = Some parent } in
+    let asset ?(kind = "png") uuid parent = { (Model.local_block uuid uuid page.uuid None 1) with
+      is_asset = true; asset_type = Some kind; parent_id = Some parent } in
+    let resolve path = Filename.concat root path in
     let session = Session.create_session { Session.default_options with
       load_graph_catalog = Some (fun () -> Some plain_graph_catalog);
       graph_sidebar_pages = Some (fun () -> Some { Graph.favorites = [page]; recent_pages = [] });
-      graph_page_blocks = Some (fun _ -> Some [asset "image-uuid" "album"; asset "sibling" "album"; asset "unrelated" "other"]);
-      resolve_asset_path = (fun path -> Filename.concat root path) } |> configure_plain_session in
-    ignore (response_result (dispatch_json session "selectPage" page.uuid));
+      graph_page_blocks = Some (fun _ -> Some [asset "image-uuid" "album"; asset "sibling" "album";
+        asset "unrelated" "other"; asset ~kind:"m4a" "recording" "album"]);
+      resolve_asset_path = resolve;
+      locate_asset_path = (fun path ->
+        check ~msg:"the projection never probes a recording's download cache" (Filename.extension path <> ".m4a");
+        resolve path) } |> configure_plain_session in
+    let selected () = response_result (dispatch_json session "selectPage" page.uuid) in
+    let projected_asset uuid result =
+      List.map (member "block") (json_items "outlinerRows" result)
+      |> List.find (fun block -> member "uuid" block = `String uuid) in
+    check_eq (member "localPath" (projected_asset "image-uuid" (selected ()))) `Null;
     let fields = ["uuid", `String "image-uuid"; "assetType", `String "image/png";
       "graphId", `String "plain-1"] in
     let dispatch action extra = dispatch_json session action (Json.to_string (`Assoc (fields @ extra))) in
@@ -760,6 +769,11 @@ let graph_assets_download_and_cache_binary_files () =
     let cached = response_result (dispatch "cacheDownloadedAsset" ["path", `String source]) in
     let path = json_string (member "localPath" cached) in
     check_eq (Asset_files.read_file path) (Ok bytes);
+    check_eq (member "localPath" (projected_asset "image-uuid" (selected ()))) (`String path);
+    ignore (response_result (dispatch_json session "cacheDownloadedAsset"
+      (Json.to_string (`Assoc ["uuid", `String "recording"; "assetType", `String "m4a";
+        "graphId", `String "plain-1"; "path", `String source]))));
+    check_eq (member "localPath" (projected_asset "recording" (selected ()))) `Null;
     let reopened = response_result (dispatch "prepareAssetDownload" []) in
     check_eq (member "localPath" reopened) (`String path);
     check_eq (member "request" reopened) `Null;
@@ -1253,6 +1267,31 @@ let shared_sync_driver_snapshot_recovery_is_explicit_and_edit_safe () =
   ignore (sync_event session (sync_generation recover) "snapshot-applied" []);
   check_eq (sync_command_kinds (begin_sync_transport session)) ["connect"]
 
+let shared_sync_driver_repeated_snapshot_recovery_backs_off_until_pull_succeeds () =
+  let session, _, _, _ = sync_driver_session () in
+  let connect () =
+    let response = begin_sync_transport session in
+    check_eq (sync_command_kinds response) ["connect"];
+    let generation = sync_generation response in
+    ignore (sync_event session generation "opened" []);
+    generation in
+  let reset generation =
+    sync_event session generation "frame" ["body", `String {|{"type":"reset"}|}] in
+  let generation = connect () in
+  check_eq (sync_command_kinds (reset generation)) ["close"; "snapshot"];
+  ignore (sync_event session generation "snapshot-applied" []);
+  List.iter (fun delay ->
+    let repeated = reset (connect ()) in
+    check_eq (sync_command_kinds repeated) ["close"; "retry"];
+    check_eq (member "delayMs" (List.nth (sync_commands repeated) 1)) (`Int delay);
+    let recovery = begin_sync_transport session in
+    check_eq (sync_command_kinds recovery) ["snapshot"];
+    ignore (sync_event session (sync_generation recovery) "snapshot-applied" []))
+    [1000; 2000; 4000; 8000; 16000; 30000; 30000];
+  let generation = connect () in
+  ignore (sync_event session generation "frame" ["body", `String {|{"type":"pull/ok","t":10}|}]);
+  check_eq (sync_command_kinds (reset generation)) ["close"; "snapshot"]
+
 let shared_sync_driver_reports_malformed_frames_and_cancels_without_retry () =
   let session, _, _, _ = sync_driver_session () in
   let generation = sync_generation (begin_sync_transport session) in
@@ -1282,6 +1321,22 @@ let shared_sync_driver_bounds_backoff_and_rejects_reconfigured_events () =
   check_eq !applied [];
   let next = begin_sync_transport session in
   check_eq (member "url" (List.hd (sync_commands next))) (`String "wss://example.com/sync/plain-1")
+
+let refreshing_profile_token_reconnects_and_accepts_remote_changes () =
+  let session, cursor, applied, _ = sync_driver_session () in
+  let old_generation = sync_generation (begin_sync_transport session) in
+  ignore (sync_event session old_generation "opened" []);
+  ignore (response_result (dispatch_json session "setAccessToken" "updated-profile-access"));
+  let next = begin_sync_transport session in
+  let generation = sync_generation next in
+  check (generation > old_generation);
+  check_eq (sync_commands (sync_event session old_generation "frame"
+    ["body", `String {|{"type":"pull/ok","t":99,"data":[]}|}])) [];
+  ignore (sync_event session generation "opened" []);
+  ignore (sync_event session generation "frame"
+    ["body", `String {|{"type":"pull/ok","t":11,"data":[]}|}]);
+  check_eq !cursor 11;
+  check_eq (List.length !applied) 1
 
 let clearing_authentication_invalidates_old_sync_transport () =
   let session, _, applied, _ = sync_driver_session () in
@@ -1339,6 +1394,26 @@ let pending_completion session request status body error =
 let required_pending response = match member "pendingSyncRequest" response with
   | `Assoc _ as request -> request
   | _ -> failwith "expected an active pending request"
+
+let asset_upload_falls_back_when_prepare_method_is_unsupported () =
+  let session, staged, cleaned = retry_asset_session ~encrypted:true () in
+  let prepare = required_pending_request session in
+  check_eq (member "method" prepare) (`String "POST");
+  check_eq (member "action" (member "bodyObject" prepare)) (`String "prepare");
+  let fallback = pending_completion session prepare (`Int 405) (`String "method not allowed") `Null in
+  check_eq (member "pendingSyncError" fallback) `Null;
+  let upload = required_pending fallback in
+  check_eq (member "method" upload) (`String "PUT");
+  check_eq (member "url" upload) (member "url" prepare);
+  check_eq (member "token" upload) (member "token" prepare);
+  check_eq (member "filePath" upload) (`String "/tmp/encrypted-retry-asset");
+  check_eq (member "contentType" upload) (`String "text/plain");
+  check_eq (member "x-amz-meta-checksum" (member "headers" upload)) (`String "abc");
+  check_eq !cleaned [];
+  check_eq (List.length !staged) 1;
+  let transaction = required_pending (pending_completion session upload (`Int 200) (`String "{}") `Null) in
+  check_eq (member "url" transaction) (`String "ws://127.0.0.1:8787/sync/encrypted-1");
+  check_eq !cleaned ["/tmp/encrypted-retry-asset"]
 
 let shared_pending_retry_preserves_upload_and_bounds_attempts () =
   let session, staged, cleaned = retry_asset_session ~encrypted:true () in
@@ -1708,7 +1783,7 @@ let with_crowded_page_search f =
       outliner_projection_limit = Some 32;
       graph_db = Some (fun () -> Some db);
       graph_blocks = Some (fun () -> Some [synced_block "editing" "Draft"]);
-      graph_search_page = Some (fun ~offset ~limit query ->
+      graph_search_page = Some (fun ?journal_day:_ ~offset ~limit query ->
         Search.search_hits_page ~offset ~limit index db query);
     }) in
     let index_blocks () =
@@ -1795,7 +1870,7 @@ let page_autocomplete_matches_master_order () =
         Session.default_options with
         graph_db = Some (fun () -> Some db);
         graph_blocks = Some (fun () -> Some [synced_block "editing" "Draft"]);
-        graph_search_page = Some (fun ~offset ~limit query ->
+        graph_search_page = Some (fun ?journal_day:_ ~offset ~limit query ->
           Search.search_hits_page ~offset ~limit index db query);
       }) in
       ignore (outliner_block_event session "tapBlock" "editing");
@@ -1855,7 +1930,7 @@ let page_autocomplete_keeps_late_stronger_matches () =
         Session.default_options with
         graph_db = Some (fun () -> Some db);
         graph_blocks = Some (fun () -> Some [synced_block "editing" "Draft"]);
-        graph_search_page = Some (fun ~offset ~limit query ->
+        graph_search_page = Some (fun ?journal_day:_ ~offset ~limit query ->
           Search.search_hits_page ~offset ~limit index db query);
       }) in
       ignore (outliner_block_event session "tapBlock" "editing");
@@ -2462,8 +2537,8 @@ let task_status_stages_canonical_property_reference () =
   let operation = List.hd !staged in
   check_eq operation.Ops.base_t 92;
   match operation.intent with
-  | Ops.Set_property change ->
-    check_eq change.uuid "task";
+  | Ops.Set_properties {uuid; changes = [change]; updated_at = Some _} ->
+    check_eq uuid "task";
     check_eq change.attr "logseq.property/status";
     check (change.expected = None);
     check_eq change.value (Some (Ops.Ref_ident "user.status/waiting"))
@@ -3489,7 +3564,7 @@ let editing_status_uses_live_properties_instead_of_stale_overlay () =
        "{\"type\":\"setTaskStatus\",\"uuid\":\"status-source\",\"statusIdent\":\"logseq.property/status.doing\"}");
   check_eq (List.length !staged) 1;
   match (List.hd !staged).Ops.intent with
-  | Ops.Set_property change ->
+  | Ops.Set_properties {changes = [change]; updated_at = Some _; _} ->
     check_eq
       change.expected
       (Some (Ops.Ref_ident "logseq.property/status.todo"))
@@ -4357,7 +4432,8 @@ let asset_workflow_captures_view_before_caching_and_loads_stage_afterward () =
                   asset_type = "png";
                   asset_size = 12;
                   asset_checksum = "hash";
-        transcript = None;
+                  image_dimensions = None;
+                  transcript = None;
                 };
           })
       (fun () ->
@@ -5948,6 +6024,7 @@ let toolbar_wire_actions_preserve_all_public_mappings () =
       ("audio", Outliner.Audio);
       ("attachment", Outliner.Attachment);
       ("hideKeyboard", Outliner.Hide_keyboard);
+      ("lineBreak", Outliner.Line_break);
       ("copy", Outliner.Copy);
       ("delete", Outliner.Delete);
       ("copyReference", Outliner.Copy_reference);
@@ -6134,6 +6211,7 @@ let optimistic_assets_replace_in_place_and_preserve_local_path () =
         asset_type = "image/png";
         asset_size = 12;
         asset_checksum = "hash";
+        image_dimensions = None;
         transcript = None;
       }
   in
@@ -6612,7 +6690,7 @@ let status_json_requires_both_icon_type_and_id () =
 let empty_outliner_state_keeps_null_and_empty_wire_fields () =
   check_eq
     (Json.to_string (Rpc.outliner_state_json Outliner.empty))
-    "{\"editing\":null,\"selectedBlockIds\":[],\"collapsedBlockIds\":[],\"zoomedBlockIds\":[],\"autocomplete\":null}"
+    "{\"editing\":null,\"selectedBlockIds\":[],\"selectedTasksOnly\":false,\"selectedTaskBlockIds\":[],\"collapsedBlockIds\":[],\"zoomedBlockIds\":[],\"autocomplete\":null}"
 
 let outliner_state_serializes_drafts_and_orders_identifiers () =
   List.iter
@@ -6637,8 +6715,8 @@ let outliner_state_serializes_drafts_and_orders_identifiers () =
       in
       check_eq
         (Json.to_string (Rpc.outliner_state_json state))
-        ("{\"editing\":{\"uuid\":\"block\",\"title\":\"New\",\"caretUTF16Offset\":2},"
-         ^ "\"selectedBlockIds\":[\"a\",\"z\"],\"collapsedBlockIds\":[\"b\",\"y\"],"
+        ("{\"editing\":{\"uuid\":\"block\",\"title\":\"New\",\"isTask\":false,\"caretUTF16Offset\":2},"
+         ^ "\"selectedBlockIds\":[\"a\",\"z\"],\"selectedTasksOnly\":false,\"selectedTaskBlockIds\":[],\"collapsedBlockIds\":[\"b\",\"y\"],"
          ^ "\"zoomedBlockIds\":[\"outer\",\"inner\"],\"autocomplete\":{\"kind\":\""
          ^ wire_kind ^ "\",\"query\":\"query\"}}"))
     [
@@ -6863,6 +6941,10 @@ let snapshot_projection_replaces_native_patch_reduction () =
   check_full pending;
   check_eq (List.map (member "uuid") (json_items "blocks" pending)) [`String "second"];
   check (member "pendingSyncRequest" pending <> `Null);
+  let patch = response_result (dispatch_json session "beginPendingSync" "") in
+  check_eq (member "isPendingSyncPatch" patch) (`Bool true);
+  check_eq (json_items "blocks" patch) [];
+  check_eq (member "pendingSyncRequest" patch) (member "pendingSyncRequest" pending);
   let failure = snapshot_dispatch session "unknown" "" in
   check_eq (response_error_code failure) "unknown_action"
 
@@ -6896,15 +6978,54 @@ let forced_snapshot_import_rejects_a_changed_graph () =
   check_eq ~msg:"a late download cannot switch the graph back" !imported 0;
   check_eq (response_error_code response) "graph_changed"
 
+let forced_snapshot_import_restores_existing_destinations () =
+  let refreshed = ref false in
+  let summary uuid title : Model.entity_summary =
+    { uuid; title = title ^ (if !refreshed then " updated" else "") } in
+  let sidebar () = summary "sidebar" "Sidebar" in
+  let linked () = summary "linked" "Linked" in
+  let session = configure_plain_session (Session.create_session {
+    Session.default_options with
+    open_graph = Some (fun _ -> Ok ());
+    import_snapshot = Some (fun _ -> refreshed := true; Ok ());
+    model_for_graph = Some (fun _ -> Model.create None);
+    graph_sidebar_pages = Some (fun () -> Some {
+      Graph_read.favorites = [sidebar ()]; recent_pages = [] });
+    graph_node_destination = Some (function
+      | "sidebar" -> Some (sidebar (), false)
+      | "linked" -> Some (linked (), false)
+      | "anchor" -> Some (linked (), true)
+      | "removed" when not !refreshed -> Some (summary "removed" "Removed", false)
+      | _ -> None);
+  }) in
+  ignore (response_result (dispatch_json session "openGraph" {|{"graphId":"plain-1"}|}));
+  ignore (response_result (dispatch_json session "selectPage" "sidebar"));
+  ignore (response_result (dispatch_json session "openNode" {|{"uuid":"anchor","reveal":true}|}));
+  ignore (response_result (dispatch_json session "openNode" {|{"uuid":"removed"}|}));
+  let updated = response_result (dispatch_json session "importSnapshot"
+    {|{"graphId":"plain-1","forceSnapshot":true}|}) in
+  check_eq (member "isGraphSnapshotRecovery" updated) (`Bool true);
+  check_eq (member "title" (member "selectedPage" updated)) (`String "Sidebar updated");
+  let routes = json_items "nodeRoutes" updated in
+  check_eq (List.map (member "uuid") routes) [`String "linked"];
+  let route = List.hd routes in
+  check_eq (member "title" (member "page" route)) (`String "Linked updated");
+  check_eq (member "scrollTarget" route) (`String "anchor");
+  let back = response_result (dispatch_json session "closeNode" "") in
+  check_eq (json_items "nodeRoutes" back) [];
+  check_eq (member "uuid" (member "selectedPage" back)) (`String "sidebar")
+
 let cases =
   [
     case "search results are loaded in bounded pages" search_results_are_loaded_in_bounded_pages;
     case "idle sync recovery resets after a healthy pull" shared_sync_driver_idle_recovery_resets_after_a_healthy_pull;
     case "forced snapshot import rejects a changed graph" forced_snapshot_import_rejects_a_changed_graph;
+    case "forced snapshot import restores existing destinations" forced_snapshot_import_restores_existing_destinations;
     case "snapshot projection replaces native patch reduction" snapshot_projection_replaces_native_patch_reduction;
     case "snapshot projection keeps interactive patches compact" snapshot_projection_keeps_interactive_patches_compact;
     case "forced snapshot import is atomic with editing" forced_snapshot_import_is_atomic_with_editing;
     case "shared pending error summary preserves unicode" shared_pending_error_summary_preserves_unicode;
+    case "asset upload falls back when prepare is unsupported" asset_upload_falls_back_when_prepare_method_is_unsupported;
     case "shared pending retry preserves uploads and bounds attempts" shared_pending_retry_preserves_upload_and_bounds_attempts;
     case "shared pending retry keeps semantic transaction identity" shared_pending_retry_keeps_semantic_transaction_identity;
     case "shared pending retry rejects raw upload conflicts" shared_pending_retry_rejects_raw_upload_conflicts;
@@ -6914,8 +7035,10 @@ let cases =
  case "shared sync driver bounds backoff and rejects reconfigured events" shared_sync_driver_bounds_backoff_and_rejects_reconfigured_events;
     case "shared sync driver handles missing cursor and network changes" shared_sync_driver_handles_missing_cursor_and_network_changes;
  case "shared sync driver owns pull protocol and notification coalescing" shared_sync_driver_owns_pull_protocol_and_notification_coalescing;
+    case "profile token refresh accepts remote changes on the new generation" refreshing_profile_token_reconnects_and_accepts_remote_changes;
     case "shared sync driver scopes events and controls reconnect" shared_sync_driver_scopes_events_and_controls_reconnect;
     case "shared sync driver snapshot recovery is explicit and edit safe" shared_sync_driver_snapshot_recovery_is_explicit_and_edit_safe;
+    case "shared sync driver backs off repeated snapshot recovery" shared_sync_driver_repeated_snapshot_recovery_backs_off_until_pull_succeeds;
     case "shared sync driver reports malformed frames and cancels without retry" shared_sync_driver_reports_malformed_frames_and_cancels_without_retry;
  case "mobile 10k page projection bounds content and hydrates distant rows" mobile_page_projection_sends_only_32_contents_and_hydrates_distant_rows;
  case "journal refresh keeps the edited page beyond the launch window" journal_refresh_keeps_the_edited_page_beyond_the_launch_window;

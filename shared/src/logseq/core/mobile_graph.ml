@@ -32,9 +32,10 @@ let create crypto = { crypto; creator = ref None; current = ref None }
 
 let configure_identity host token = host.creator := Created_by.of_token token
 
-let resolve_asset_path (host : mobile_graph) source_path =
+let resolve_asset_path ?(migrate = true) (host : mobile_graph) source_path =
   match !(host.current) with
-  | Some opened -> Assets.resolve_legacy_path (Some opened.checkpoint_path) opened.graph_id source_path
+  | Some opened ->
+    Assets.resolve_legacy_path ~migrate (Some opened.checkpoint_path) opened.graph_id source_path
   | None -> source_path
 
 let import_asset_file (host : mobile_graph) uuid source_path =
@@ -175,9 +176,9 @@ let journal_page_uuid (host : mobile_graph) day =
   | Some opened -> Runtime.journal_page_uuid opened.read_runtime day
   | None -> None
 
-let stage (host : mobile_graph) operation =
+let stage ?journal_tasks (host : mobile_graph) operation =
   match !(host.current) with
-  | Some opened -> Runtime.stage opened.read_runtime operation
+  | Some opened -> Runtime.stage ?journal_tasks opened.read_runtime operation
   | None -> Error "graph runtime is not open"
 
 let prepare_sync (host : mobile_graph) operation =
@@ -322,7 +323,7 @@ let import_snapshot (host : mobile_graph) body =
       request.checkpoint_path request.e2ee
   with error -> Error (Printexc.to_string error)
 
-let apply_sync_event (host : mobile_graph) body =
+let apply_sync_event ?journal_tasks (host : mobile_graph) body =
   let ( let* ) = Result.bind in
   let* journal = Journal_sync.decode body in
   match !(host.current) with
@@ -339,11 +340,12 @@ let apply_sync_event (host : mobile_graph) body =
       let* () = Checkpoint.save_checkpoint_atomic opened.checkpoint_path
           (Checkpoint.create opened.graph_id opened.state.schema_version journal.t) in
       opened.state.applied_server_t := journal.t;
-      Runtime.rebase ~changed_attributes:applied.changed_attributes
+      let agenda_update = Option.map (fun cache -> cache, applied) journal_tasks in
+      Runtime.rebase ?agenda_update ~changed_attributes:applied.changed_attributes
         opened.read_runtime journal.t applied.operation_ids applied.changed_uuids;
       Ok ()
 
-let search_page host ~offset ~limit query =
+let search_page host ?journal_day ~offset ~limit query =
   match !(host.current) with
-  | Some opened -> Runtime.search_page opened.read_runtime ~offset ~limit query
+  | Some opened -> Runtime.search_page opened.read_runtime ?journal_day ~offset ~limit query
   | None -> [], false

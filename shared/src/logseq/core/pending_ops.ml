@@ -85,6 +85,7 @@ type pending_property =
 type pending_properties =
   { uuid : string
   ; changes : property_change list
+  ; updated_at : int option
   }
 
 type pending_insert =
@@ -106,6 +107,7 @@ type pending_asset =
   ; asset_type : string
   ; asset_size : int
   ; asset_checksum : string
+  ; image_dimensions : (int * int) option
   ; transcript : pending_insert option
   }
 
@@ -180,6 +182,8 @@ type pending_property_value =
 
 type pending_intent =
   | Atomic of pending_intent list
+  | Add_comment of Collaboration.comment_write
+  | Set_reaction of Collaboration.reaction_write
   | Set_key_value of { key : string; value : semantic_value option }
   | Create_property_value of pending_property_value
   | Save_title of pending_title
@@ -302,6 +306,11 @@ let rec normalize_operation db operation =
   in
   Ok { operation with intent }
 
+let task_status_edit ~now ~uuid ~expected ~value =
+  let attr = "logseq.property/status" in
+  if expected = value then Set_property {uuid; attr; expected; value}
+  else Set_properties {uuid; changes = [{attr; expected; value}]; updated_at = Some now}
+
 let subtree_uuids db roots =
   let rec loop pending result =
     match pending with
@@ -346,7 +355,8 @@ let search_visible_property attr =
 let rec affected_uuids db intent =
   match intent with
   | Atomic intents -> List.concat_map (affected_uuids db) intents |> List.sort_uniq String.compare
-  | Set_key_value _ -> []
+  | Add_comment write -> write.thread :: write.uuid :: write.targets
+  | Set_reaction _ | Set_key_value _ -> []
   | Set_property value -> if search_visible_property value.attr then [ value.uuid ] else []
   | Set_properties value ->
     if
@@ -374,6 +384,7 @@ let rec affected_uuids db intent =
 let rec safe_to_rebase intent =
   match intent with
   | Atomic intents -> List.for_all safe_to_rebase intents
+  | Add_comment _ | Set_reaction _
   | Set_key_value _ | Create_property_value _ | Save_title _ | Set_property _ | Set_properties _ | Split_block _
   | Merge_backward _ | Create_tag _ | Create_page _ | Create_property _ | Create_journal _
   | Add_tag _ | Insert_block _ | Create_asset _ | Move_block _ | Move_blocks _
@@ -382,6 +393,7 @@ let rec safe_to_rebase intent =
 
 let inserted_result_exists db intent =
   match intent with
+  | Add_comment write -> Option.is_some (Collaboration.entity db write.uuid)
   | Insert_block value ->
     Option.is_some (Ds.entid db "block/uuid" (Ds.Uuid value.uuid))
   | Create_asset value ->
@@ -415,6 +427,8 @@ let remove_raw = Graph_sqlite.remove_pending
 
 let outliner_op intent =
   match intent with
+  | Set_reaction _ -> "toggle-reaction"
+  | Add_comment _ -> "insert-blocks"
   | Atomic _ | Set_key_value _ | Create_property_value _ | Save_title _ | Set_property _ | Set_properties _ | Create_tag _
   | Create_page _ | Create_property _ | Add_tag _ -> "save-block"
   | Insert_block _ | Create_asset _ | Create_journal _ -> "insert-blocks"
@@ -521,6 +535,13 @@ let field fields key =
     (fun (name, value) -> if name = key then Some value else None)
     fields
 
+let image_dimensions_of_json = function
+  | `Assoc fields ->
+    (match field fields "width", field fields "height" with
+     | Some (`Int width), Some (`Int height) when width > 0 && height > 0 -> Some (width, height)
+     | _ -> None)
+  | _ -> None
+
 let required_field fields key =
   match field fields key with
   | Some value -> value
@@ -604,6 +625,13 @@ let rec intent_json intent =
   let kind, fields =
     match intent with
     | Atomic intents -> ("atomic", ["intents", `List (List.map intent_json intents)])
+    | Add_comment write -> ("add-comment", [
+        "targets", `List (List.map (fun uuid -> `String uuid) write.targets);
+        "thread", `String write.thread; "replyTo", option_json (fun uuid -> `String uuid) write.reply_to;
+        "uuid", `String write.uuid; "text", `String write.text; "createdAt", `Int write.created_at])
+    | Set_reaction write -> ("set-reaction", [
+        "target", `String write.target; "actor", `String write.actor; "uuid", `String write.uuid;
+        "emoji", `String write.emoji; "active", `Bool write.active; "createdAt", `Int write.created_at])
     | Set_key_value {key; value} -> ("set-key-value", ["key", `String key; "value", option_json semantic_value_json value])
     | Create_property_value value -> ("create-property-value", [
         "uuid", `String value.uuid; "ownerUuid", `String value.owner_uuid;
@@ -629,7 +657,7 @@ let rec intent_json intent =
       , [
           ("uuid", `String value.uuid);
           ("changes", json_array (List.map change_json value.changes));
-        ] )
+        ] @ Option.fold ~none:[] ~some:(fun time -> ["updatedAt", `Int time]) value.updated_at )
     | Insert_block value -> ("insert-block", insert_fields value)
     | Create_asset value ->
       ( "create-asset"
@@ -643,7 +671,9 @@ let rec intent_json intent =
           ("assetType", `String value.asset_type);
           ("assetSize", `Int value.asset_size);
           ("assetChecksum", `String value.asset_checksum);
-        ] @ (match value.transcript with None -> [] | Some child -> ["transcript", json_object (insert_fields child)]) )
+        ] @ Option.fold ~none:[] ~some:(fun (width, height) ->
+          ["imageDimensions", json_object ["width", `Int width; "height", `Int height]]) value.image_dimensions
+          @ (match value.transcript with None -> [] | Some child -> ["transcript", json_object (insert_fields child)]) )
     | Move_block value ->
       ( "move-block"
       , [
@@ -736,6 +766,18 @@ let rec intent_of_json input =
   let fields = object_fields input "pending intent must be an object" in
   match string_field fields "type" with
   | "atomic" -> Atomic (List.map intent_of_json (array_field fields "intents"))
+  | "add-comment" ->
+    let targets = if List.mem_assoc "targets" fields then
+      List.map Yojson.Basic.Util.to_string (array_field fields "targets")
+    else [string_field fields "target"] in
+    Add_comment {targets; reply_to = (match List.assoc_opt "replyTo" fields with
+      | None | Some `Null -> None | Some value -> Some (Yojson.Basic.Util.to_string value));
+      thread = string_field fields "thread"; uuid = string_field fields "uuid";
+      text = string_field fields "text"; created_at = int_field fields "createdAt"}
+  | "set-reaction" -> Set_reaction {target = string_field fields "target";
+      actor = string_field fields "actor"; uuid = string_field fields "uuid";
+      emoji = string_field fields "emoji"; active = bool_field fields "active";
+      created_at = int_field fields "createdAt"}
   | "set-key-value" -> Set_key_value {key = string_field fields "key"; value = semantic_field fields "value"}
   | "save-title" ->
     Save_title
@@ -757,6 +799,9 @@ let rec intent_of_json input =
       {
         uuid = string_field fields "uuid";
         changes = List.map change_of_json (array_field fields "changes");
+        updated_at = (match field fields "updatedAt" with
+          | None -> None | Some (`Int time) -> Some time
+          | _ -> invalid_arg "invalid pending intent field: updatedAt");
       }
   | "create-property-value" ->
     Create_property_value {uuid = string_field fields "uuid";
@@ -785,6 +830,7 @@ let rec intent_of_json input =
         asset_type = string_field fields "assetType";
         asset_size = int_field fields "assetSize";
         asset_checksum = string_field fields "assetChecksum";
+        image_dimensions = Option.bind (field fields "imageDimensions") image_dimensions_of_json;
         transcript = (match field fields "transcript" with
           | None | Some `Null -> None
           | Some input ->
@@ -869,6 +915,17 @@ let save path operation =
   store_raw path operation.operation_id operation.base_t
     (state_string operation.state)
     (Yojson.Basic.to_string (intent_json operation.intent))
+
+let find_opt path operation_id =
+  Option.map
+    (fun (id, cursor, state, intent) ->
+      {
+        operation_id = id;
+        base_t = cursor;
+        state = state_of_string state;
+        intent = intent_of_json (Yojson.Basic.from_string intent);
+      })
+    (Graph_sqlite.find_pending path operation_id)
 
 let list path =
   List.map

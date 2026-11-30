@@ -224,7 +224,7 @@ let temporal_default kind =
   if kind = "datetime" then Printf.sprintf "%.0f" (floor (now /. 60.) *. 60000.)
   else let t = Unix.localtime now in Printf.sprintf "%04d-%02d-%02d" (t.Unix.tm_year + 1900) (t.tm_mon + 1) t.tm_mday
 
-let temporal_picker ?on_submit model_source kind id source set : t = custom @@ fun context parent ->
+let temporal_picker ?on_submit ?input ?(on_validity = fun _ -> ()) model_source kind id source set : t = custom @@ fun context parent ->
   let picker_value value =
     try
       if kind = "date" then Option.map (fun day ->
@@ -237,7 +237,8 @@ let temporal_picker ?on_submit model_source kind id source set : t = custom @@ f
         else Some (string_of_int (int_of_float (fst (Unix.mktime {tm with tm_sec = 0}) *. 1000.))))
     with Failure _ | Invalid_argument _ | Unix.Unix_error _ -> None in
   let initial = Signal.sample source in
-  let input = Signal.state context.Lui_ui.ui_scheduler "" in
+  let tr = View_base.tr (Signal.sample model_source) in
+  let input = match input with Some input -> input | None -> Signal.state context.Lui_ui.ui_scheduler "" in
   let selection = Signal.state context.ui_scheduler
     (Option.value ~default:(temporal_default kind) (picker_value initial)) in
   let sync value =
@@ -257,6 +258,7 @@ let temporal_picker ?on_submit model_source kind id source set : t = custom @@ f
   attach context parent node;
   Lui_ui.extension_property context node "kind" (Lui_protocol.StringValue kind);
   Lui_ui.extension_property context node "identifier" (Lui_protocol.StringValue ("view.edit.date." ^ id));
+  Lui_ui.extension_property context node "time-label" (Lui_protocol.StringValue (tr "Time"));
   Lui_ui.extension_property_signal context node "value"
     (Signal.map (fun value -> Lui_protocol.StringValue value) (Signal.value selection));
   Lui_ui.on_event context node (function
@@ -267,6 +269,7 @@ let temporal_picker ?on_submit model_source kind id source set : t = custom @@ f
           | Some selected when selected <> Signal.sample (Signal.value selection) ->
             Signal.set selection selected;
             Signal.set input "";
+            on_validity true;
             update value
           | _ -> ())
        | _ -> ())
@@ -274,12 +277,15 @@ let temporal_picker ?on_submit model_source kind id source set : t = custom @@ f
   node in
   mount context ?parent (column ~gap:8 [
       text_field ~text_signal:(Signal.value input)
+        (* The date parser accepts these English tokens, so the hint stays untranslated. *)
         ~placeholder:"YYYY-MM-DD / tomorrow / next Friday"
-        ~label:(View_base.tr (Signal.sample model_source) "Date picker")
+        ~label:(tr "Date picker")
         ~accessibility_identifier:("view.edit.date.input." ^ id)
         ~on_input:(fun value ->
           Signal.set input value;
-          Option.iter update (sync value))
+          let selected = sync value in
+          on_validity (String.trim value = "" || Option.is_some selected);
+          Option.iter update selected)
         ?on_submit [];
       calendar])
 
@@ -375,13 +381,20 @@ let settings_sheet mode owner feature view_source model_source send close : t =
         ~accessibility_identifier:(id "values.done") ~on_press:(fun _ -> set_value (Signal.sample (Signal.value selection)); Signal.set selecting false) [] in
       let toolbar_done_ = Lui_elements.toolbar_button ~text:(View_base.tr (Signal.sample model_source) "Done") ~variant:`ghost ~style_class:"confirmation-action" ~foreground:"foreground"
         ~accessibility_identifier:(id "values.done") ~on_press:(fun _ -> set_value (Signal.sample (Signal.value selection)); Signal.set selecting false) [] in
+      let value_search = scoped (fun context ->
+        let label = View_base.tr (Signal.sample model_source) "Search values" in
+        let accessibility_identifier = id "values.search" in
+        let text_signal = Signal.value query in
+        let on_input = local_input (Signal.set query) in
+        if Lui_ui.host context = KotlinHost then
+          View_base.filter_search_field ~model_source ~placeholder:label ~label
+            ~accessibility_identifier ~text_signal ~on_input ()
+        else text_field ~placeholder:label ~label ~accessibility_identifier ~text_signal ~on_input []) in
       View_base.sheet ~model_source ~title:(reactive (own (Signal.map2 property_title model_source col)))
         ~style_class:"navigation-list navigation-inline-title" ~detents:"medium,large"
         ~accessibility_identifier:(id "values.sheet") ~on_dismiss:(fun _ -> Signal.set selecting false) [
         list ~grow:1.0 ~style:`inset_grouped [
-          list_section [list_section_item ~padding_vertical:0 ~padding_horizontal:16 ~min_height:44 [text_field ~placeholder:(View_base.tr (Signal.sample model_source) "Search values") ~label:(View_base.tr (Signal.sample model_source) "Search values")
-            ~accessibility_identifier:(id "values.search") ~text_signal:(Signal.value query)
-            ~on_input:(local_input (Signal.set query)) []]];
+          list_section [list_section_item ~padding_vertical:0 ~padding_horizontal:16 ~min_height:44 [value_search]];
           list_section [list_section_item ~padding_vertical:0 ~padding_horizontal:16 ~min_height:44 [option "empty" "Empty" (`String "empty")];
             list_section_item ~padding_vertical:0 ~padding_horizontal:16 ~min_height:44 [option "any" "Any value" `Null]];
           reactive (fun col -> if jfield "kind" col = `String "checkbox" then
@@ -453,7 +466,7 @@ let settings_sheet mode owner feature view_source model_source send close : t =
             ~on_input:(local_input (fun value -> set_value (`String value))) [])
         (own (Signal.map (fun (draft : filter_draft) -> draft.op) source))];
       if_list_section_item ~test:(own (Signal.map (fun draft -> filter_error draft <> None) source))
-        (list_section_item ~padding_vertical:0 ~padding_horizontal:16 ~min_height:44 [text ~foreground:"destructive" ~accessibility_identifier:(id "error")
+        (list_section_item ~padding_vertical:0 ~padding_horizontal:16 ~min_height:44 [text ~foreground:"error-foreground" ~accessibility_identifier:(id "error")
           ~value:(reactive (own (Signal.map (fun draft -> Option.value ~default:"" (filter_error draft)) source))) []]);
       if_list_section_item ~test:(Signal.value selecting) (list_section_item ~padding_vertical:0 ~padding_horizontal:16 ~min_height:44 [values_sheet]);
     ]) in
@@ -549,6 +562,7 @@ let property_editor ?(owner = "") ?(send = fun _ -> false) ?open_node ?(open_nod
   let ref_ = jbool (jfield "ref" col) in
   let closed = jlist (jfield "choices" col) <> [] || jbool (jfield "closed" col) in
   let temporal = not closed && List.mem kind ["date"; "datetime"] in
+  let single_choice = not (plain || temporal || checkbox || many) in
   let query = state (if temporal then (match jtext (jfield "editorValue" property) with "" -> temporal_default kind | value -> value)
     else if attr = "block/title" && jtext (jfield "editorValue" property) <> "" then jtext (jfield "editorValue" property)
     else if attr = "block/title" then (match jfield "raw" property with
@@ -575,7 +589,7 @@ let property_editor ?(owner = "") ?(send = fun _ -> false) ?open_node ?(open_nod
       | _ when load_error <> "" -> Some load_error
       | _ -> None in
     match message with
-    | Some message -> text ~value:message ~foreground:"destructive" ~style_class:"footnote"
+    | Some message -> text ~value:message ~foreground:"error-foreground" ~style_class:"footnote"
         ~accessibility_identifier:("view.edit.error." ^ view.id) []
     | None -> box [] in
   let options = own (Signal.map (fun col ->
@@ -630,7 +644,7 @@ let property_editor ?(owner = "") ?(send = fun _ -> false) ?open_node ?(open_nod
     ~disabled_signal:(waiting model_source view.id) ~on_press:confirm_input [] in
   let toolbar_controls = if plain || temporal || many then [toolbar_cancel; toolbar_confirm] else [toolbar_cancel] in
   mount context ?parent (View_base.sheet ~model_source ~title:(property_title (Signal.sample model_source) col)
-    ~style_class:"navigation-list navigation-inline-title" ~detents:"medium,large"
+    ~style_class:"navigation-list navigation-inline-title" ~detents:(if temporal then "large" else "medium,large")
     ~accessibility_identifier:("view.edit.sheet." ^ view.id) ~on_dismiss:(fun _ -> close ()) [
     list ~grow:1.0 ~style:`inset_grouped ~track_visible_range:true
       ~accessibility_identifier:("view.edit.list." ^ view.id)
@@ -660,9 +674,9 @@ let property_editor ?(owner = "") ?(send = fun _ -> false) ?open_node ?(open_nod
             ~accessibility_identifier:("view.edit.bool." ^ string_of_bool value ^ "." ^ view.id)
             ~disabled_signal:(waiting model_source view.id) ~on_press:(fun _ -> submit (string_of_bool value)) []]) [true; false])]
         else [
-          search_field ~container_relative_frame:`horizontal ~padding_horizontal:16
+          View_base.filter_search_field ~model_source ~container_relative_frame:`horizontal ~padding_horizontal:16
             ~text_signal:(Signal.value query) ~placeholder:(View_base.tr (Signal.sample model_source) "Select a choice") ~label:(View_base.tr (Signal.sample model_source) "Search")
-            ~accessibility_identifier:("view.edit.value." ^ view.id) ~on_input:(local_input (Signal.set query)) [];
+            ~accessibility_identifier:("view.edit.value." ^ view.id) ~on_input:(local_input (Signal.set query)) ();
           list_section [
             if_list_section_item ~test:loading (list_section_item [spinner ~accessibility_identifier:("view.edit.loading." ^ id) []]);
 
@@ -677,9 +691,16 @@ let property_editor ?(owner = "") ?(send = fun _ -> false) ?open_node ?(open_nod
               ~on_press:(fun _ -> let value = String.trim (Signal.sample (Signal.value query)) in
                 if many then (Signal.set created (Signal.sample (Signal.value created) @ [value]); Signal.set query "")
                 else submit ~create:true value) []]);
+            if_list_section_item
+              ~test:(Signal.constant context.ui_scheduler (single_choice && jbool (jfield "canClearChoice" property)))
+              (list_section_item ~padding_vertical:0 [menu_item ~min_height:44 ~icon:(`app "close")
+                ~text:(View_base.tr (Signal.sample model_source) "Clear")
+                ~accessibility_identifier:("view.edit.clear." ^ view.id)
+                ~disabled_signal:(waiting model_source view.id)
+                ~on_press:(fun _ -> submit "") []]);
           ];
         ]) @ [
-        if_ ~test:(Signal.constant context.ui_scheduler (attr <> "block/title"))
+        if_ ~test:(Signal.constant context.ui_scheduler (attr <> "block/title" && not single_choice))
         (list_section [list_section_item [button ~text:(View_base.tr (Signal.sample model_source) "Clear") ~variant:`ghost ~min_height:44
           ~accessibility_identifier:("view.edit.clear." ^ view.id) ~disabled_signal:(waiting model_source view.id)
           ~on_press:(fun _ -> if plain then submit "" else if many then (Signal.set selected []; Signal.set created []) else submit "") []]]);
@@ -1079,8 +1100,8 @@ let collection_json ?(fill_height = false) ~render_block model_source parsed sen
             ["list", "List"; "table", "Table"; "gallery", "Gallery"]);
       ];
       if_ ~test:(Signal.value search_open)
-        (row ~cross:`center [search_field ~grow:1.0 ~text_signal:(Signal.value search) ~placeholder:(View_base.tr (Signal.sample model_source) "Search results") ~label:(View_base.tr (Signal.sample model_source) "Search results")
-          ~accessibility_identifier:("view.search." ^ owner) ~on_input:(local_input (Signal.set search)) []]);
+        (row ~cross:`center [View_base.filter_search_field ~model_source ~grow:1.0 ~text_signal:(Signal.value search) ~placeholder:(View_base.tr (Signal.sample model_source) "Search results") ~label:(View_base.tr (Signal.sample model_source) "Search results")
+          ~accessibility_identifier:("view.search." ^ owner) ~on_input:(local_input (Signal.set search)) ()]);
 
       if_ ~test:rows_loading (spinner ~accessibility_identifier:("view.rows.loading." ^ view.id) []);
       if_ ~test:(own (Signal.map ((<>) "") rows_error)) (row ~gap:8 [
@@ -1152,14 +1173,70 @@ let collection ?fill_height ~render_block model_source raw_source send : t = cus
   Lui_elements.mount context ?parent
     (collection_json ?fill_height ~render_block model_source parsed send)
 
+let definition_editor owner model_source definition send : t = custom @@ fun context parent ->
+  let own value = Signal.own_signal context.Lui_ui.ui_scope value in
+  let editing = Signal.state context.ui_scheduler None in
+  let draft = Signal.state context.ui_scheduler "" in
+  let key = "query.definition." ^ owner in
+  let feedback = own (feedback model_source key) in
+  let waiting = own (waiting model_source key) in
+  let close () = Signal.set editing None in
+  ignore (Signal.own context.ui_scope (Signal.observe feedback (function
+    | Some (_, _, None) -> close ()
+    | _ -> ())));
+  let tr text = View_base.tr (Signal.sample model_source) text in
+  let title = own (Signal.map (fun definition ->
+    tr (if String.trim (jtext (jfield "source" definition)) = "" then "Set query" else "Edit query")) definition) in
+  let submit () = match Signal.sample (Signal.value editing) with
+    | None -> ()
+    | Some definition ->
+      let graph = (Signal.sample model_source).Model.selected_graph_id in
+      ignore (send (Model.SubmitNodeProperty (key, Json.to_string (`Assoc ([
+        "action", `String "saveQueryDefinition"; "blockUuid", `String owner;
+        "expected", jfield "expected" definition; "source", jfield "source" definition;
+        "value", `String (Signal.sample (Signal.value draft))]
+        @ Option.fold ~none:[] ~some:(fun graph -> ["graphId", `String graph]) graph))))) in
+  let error = own (Signal.map (function Some (_, _, Some message) -> tr message | _ -> "") feedback) in
+  let changed = own (Signal.map2 (fun draft -> function
+    | Some definition -> `String draft <> jfield "source" definition
+    | None -> false) (Signal.value draft) (Signal.value editing)) in
+  let disabled = own (Signal.map2 (fun changed waiting -> waiting || not changed) changed waiting) in
+  mount context ?parent (column ~cross:`stretch ~gap:4 [
+    button ~variant:`ghost ~text:(reactive title) ~text_alignment:`start ~min_height:44
+      ~accessibility_identifier:(key ^ ".open") ~on_press:(fun _ ->
+        let current = Signal.sample definition in
+        Signal.set editing (Some current);
+        Signal.set draft (jtext (jfield "source" current))) [];
+    if_ ~test:(own (Signal.map Option.is_some (Signal.value editing)))
+      (View_base.sheet ~model_source ~title:(reactive title) ~detents:"large"
+        ~accessibility_identifier:(key ^ ".sheet") ~on_dismiss:(fun _ -> close ()) [
+        column ~padding:16 ~gap:12 ~cross:`stretch [
+          textarea ~min_height:120 ~max_height:260 ~submit_on_enter:false
+            ~text_signal:(Signal.value draft) ~label:(tr "property.built-in/query") ~autofocus:true
+            ~accessibility_identifier:(key ^ ".input") ~on_input:(Signal.set draft) [];
+          if_ ~test:(own (Signal.map ((<>) "") error))
+            (text ~value:(reactive error) ~foreground:"error-foreground" []);
+          row ~gap:8 [
+            button ~text:(tr "Cancel") ~variant:`ghost ~on_press:(fun _ -> close ()) [];
+            button ~text:(tr "Save") ~disabled_signal:disabled
+              ~accessibility_identifier:(key ^ ".save") ~on_press:(fun _ -> submit ()) []]]])])
+
 let view ~render_block model_source row_source send : t = custom @@ fun context parent ->
   let own value = Signal.own_signal context.Lui_ui.ui_scope value in
   let raw_source = own (Signal.cutoff String.equal
     (own (Signal.map (fun (row : Model.outline_row) -> row.query_json) row_source))) in
   let parsed = own (Signal.map (fun raw -> try Json.from_string raw with _ -> `Null) raw_source) in
-  Lui_elements.mount context ?parent (reactive (fun has_views ->
-    if has_views then if_ ~test:(Signal.map (fun (row : Model.outline_row) -> not row.is_collapsed) row_source)
-        (collection_json ~render_block model_source parsed send)
-    else legacy_view ~render_block model_source row_source send)
-    (own (Signal.cutoff Bool.equal (own (Signal.map (fun json -> saved_views_json json <> [] ||
-      member "expanded" json <> None) parsed)))))
+  let definition = own (Signal.map (jfield "definition") parsed) in
+  let visible = own (Signal.map (fun (row : Model.outline_row) -> not row.is_collapsed) row_source) in
+  let owner = (Signal.sample row_source).Model.row_uuid in
+  let show_editor = own (Signal.map ((<>) `Null) definition) in
+  let show_results = own (Signal.map (fun definition -> definition = `Null ||
+    String.trim (jtext (jfield "source" definition)) <> "") definition) in
+  Lui_elements.mount context ?parent (if_ ~test:visible (column ~gap:4 ~cross:`stretch [
+    if_ ~test:show_editor (definition_editor owner model_source definition send);
+    if_ ~test:show_results (reactive (fun has_views ->
+      if has_views then collection_json ~render_block model_source parsed send
+      else legacy_view ~render_block model_source row_source send)
+      (own (Signal.cutoff Bool.equal (own (Signal.map (fun json -> saved_views_json json <> [] ||
+        member "expanded" json <> None) parsed)))));
+  ]))

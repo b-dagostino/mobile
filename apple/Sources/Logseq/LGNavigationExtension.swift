@@ -1,12 +1,15 @@
 import LUIAppleBackend
 import SwiftUI
 #if os(iOS)
+import Observation
 import UIKit
 #endif
 
 enum LGNavigationSurfacePolicy {
     static let androidContentTopPadding = CGFloat(0)
     static let androidDestinationContentTopPadding = CGFloat(56)
+    // The bottom navigation is 58 points tall and sits 21 points from the bottom.
+    static let collapsedComposerCenterFromBottom: CGFloat = 21 + 58 / 2
 
     static func usesSystemGroupedBackground(contentPreference: Bool) -> Bool {
         contentPreference
@@ -40,7 +43,7 @@ private extension ToolbarContent {
 }
 
 private extension EnvironmentValues {
-    @Entry var lgVerticalToolbar = false
+    @Entry var lgVerticalToolbarEdge: HorizontalEdge? = nil
 }
 
 private struct LGToolbarAxisEnvironment: ViewModifier {
@@ -64,44 +67,7 @@ private struct LGVerticalToolbarContent<Content: View>: View {
     @Environment(\.toolbarVerticalEdge) private var verticalEdge
 
     var body: some View {
-        content.environment(\.lgVerticalToolbar, verticalEdge != nil)
-    }
-}
-#endif
-
-private struct LGToolbarControlPair: View {
-    let first: AnyView
-    let second: AnyView
-
-    @ViewBuilder var body: some View {
-        #if os(iOS) && !targetEnvironment(macCatalyst) && canImport(SwiftUI, _version: 8.1)
-        if #available(iOS 27.1, *) {
-            LGAdaptiveToolbarControlPair(first: first, second: second)
-        } else {
-            horizontalContent
-        }
-        #else
-        horizontalContent
-        #endif
-    }
-
-    private var horizontalContent: some View {
-        HStack(spacing: 0) { first; second }
-    }
-}
-
-#if os(iOS) && !targetEnvironment(macCatalyst) && canImport(SwiftUI, _version: 8.1)
-@available(iOS 27.1, *)
-private struct LGAdaptiveToolbarControlPair: View {
-    let first: AnyView
-    let second: AnyView
-    @Environment(\.toolbarVerticalEdge) private var verticalEdge
-
-    var body: some View {
-        let layout = verticalEdge == nil
-            ? AnyLayout(HStackLayout(spacing: 0))
-            : AnyLayout(VStackLayout(spacing: 0))
-        layout { first; second }
+        content.environment(\.lgVerticalToolbarEdge, verticalEdge)
     }
 }
 #endif
@@ -187,11 +153,23 @@ private struct LGSheetControlTint: ViewModifier {
 @MainActor
 enum LGNavigationExtension {
     static let identifier = "native-navigation-stack"
+    static let flashcardsToolbarIdentifier = "native-flashcards-toolbar"
     static let destinationIdentifier = "native-navigation-title"
     static let destinationFingerprint = "lui-tweak-v1|23:native-navigation-title|profiles:ios/swiftui|properties:5:title:string:required:none"
-    static let fingerprint = "lui-extension-v1|23:native-navigation-stack|profiles:android/kotlin,ios/swiftui|standard-children:1|children:|properties:10:back-depth:int:required:none,26:composer-dismissal-enabled:bool:required:none,28:bottom-occupies-layout-space:bool:required:none,5:depth:int:required:none,5:title:string:required:none|events:16:dismiss-composer[],16:viewport-changed[5:width:int:required],4:back[5:count:int:required]"
+    static let fingerprint = "lui-extension-v1|23:native-navigation-stack|profiles:android/kotlin,ios/swiftui|standard-children:1|children:|properties:10:back-depth:int:required:none,16:selection-active:bool:optional:none,26:composer-dismissal-enabled:bool:required:none,28:bottom-occupies-layout-space:bool:required:none,5:depth:int:required:none,5:title:string:required:none|events:16:dismiss-composer[],16:viewport-changed[5:width:int:required],4:back[5:count:int:required]"
 
     static func register(in registry: LUIAppleExtensionRegistry) throws {
+        try LGSidebarOverlay.register(in: registry)
+        try registry.registerTweak(
+            LUIAppleTweak(
+                identifier: "sidebar-current-item",
+                fingerprint: "lui-tweak-v1|20:sidebar-current-item|profiles:ios/swiftui|properties:7:current:bool:required:none",
+                properties: [.init(name: "current", kind: .bool, isRequired: true)]
+            ) { content, context in
+                let isCurrent = context.property("current") == .bool(true)
+                return AnyView(content.accessibilityAddTraits(isCurrent ? .isSelected : []))
+            }
+        )
         try registry.register(
             LUIAppleExtension(
                 identifier: "native-auth-input",
@@ -259,11 +237,22 @@ enum LGNavigationExtension {
         try registry.register(
             LUIAppleExtension(
                 identifier: "native-sidebar",
-                fingerprint: "lui-extension-v1|14:native-sidebar|profiles:ios/swiftui|standard-children:1|children:|properties:|events:16:viewport-changed[5:width:int:required]",
-                acceptsStandardChildren: true,
-                events: [.init(name: "viewport-changed", fields: [.init(name: "width", kind: .int, isRequired: true)])]
+                fingerprint: "lui-extension-v1|14:native-sidebar|profiles:ios/swiftui|standard-children:1|children:|properties:|events:",
+                acceptsStandardChildren: true
             ) { context in
                 AnyView(LGSidebarNavigation(context: context))
+            }
+        )
+        try registry.register(
+            LUIAppleExtension(
+                identifier: flashcardsToolbarIdentifier,
+                fingerprint: "lui-extension-v1|25:native-flashcards-toolbar|profiles:ios/swiftui|standard-children:1|children:|properties:|events:",
+                acceptsStandardChildren: true
+            ) { context in
+                let _ = context.revision
+                // The navigation stack hosts the first two children in its toolbar.
+                // Render the sheet anchor in the screen's view hierarchy.
+                return context.childIDs.dropFirst(2).first.map { context.content(for: $0) } ?? AnyView(EmptyView())
             }
         )
         try registry.register(
@@ -274,6 +263,7 @@ enum LGNavigationExtension {
                 properties: [
                     .init(name: "back-depth", kind: .int, isRequired: true),
                     .init(name: "depth", kind: .int, isRequired: true),
+                    .init(name: "selection-active", kind: .bool),
                     .init(name: "bottom-occupies-layout-space", kind: .bool, isRequired: true),
                     .init(name: "composer-dismissal-enabled", kind: .bool, isRequired: true),
                     .init(name: "title", kind: .string, isRequired: true),
@@ -317,7 +307,7 @@ private struct LGTopNotification: View {
         .padding(.top, topInset ?? 0)
         .opacity(topInset == nil ? 0 : 1)
         #if os(iOS)
-        .background(LGNotificationSafeAreaReader { topInset = $0 })
+        .background(LGWindowVerticalInsetsReader { topInset = $0.top })
         #else
         .onAppear { topInset = 0 }
         #endif
@@ -325,16 +315,16 @@ private struct LGTopNotification: View {
 }
 
 #if os(iOS)
-struct LGNotificationSafeAreaReader: UIViewRepresentable {
-    let update: (CGFloat) -> Void
+struct LGWindowVerticalInsetsReader: UIViewRepresentable {
+    let update: (UIEdgeInsets) -> Void
 
     func makeUIView(context: Context) -> Probe { Probe(update: update) }
     func updateUIView(_ view: Probe, context: Context) { view.measure() }
 
     final class Probe: UIView {
-        let update: (CGFloat) -> Void
-        private var reported: CGFloat?
-        init(update: @escaping (CGFloat) -> Void) {
+        let update: (UIEdgeInsets) -> Void
+        private var reported: UIEdgeInsets?
+        init(update: @escaping (UIEdgeInsets) -> Void) {
             self.update = update
             super.init(frame: .zero)
             isUserInteractionEnabled = false
@@ -345,21 +335,33 @@ struct LGNotificationSafeAreaReader: UIViewRepresentable {
         override func safeAreaInsetsDidChange() { super.safeAreaInsetsDidChange(); measure() }
         func measure() {
             guard let window else { return }
-            // The drawer fills the window, so SwiftUI's inherited safe area is empty.
-            let inset = max(0, window.safeAreaInsets.top - convert(CGPoint.zero, to: window).y)
-            guard inset != reported else { return }
-            reported = inset
-            DispatchQueue.main.async { [update] in update(inset) }
+            // A full-window drawer scales during transitions without changing its layout insets.
+            let frame = abs(bounds.height - window.bounds.height) < 1
+                ? window.bounds : convert(bounds, to: window)
+            let insets = UIEdgeInsets(top: max(0, window.safeAreaInsets.top - frame.minY),
+                                      left: 0,
+                                      bottom: max(0, frame.maxY - (window.bounds.maxY - window.safeAreaInsets.bottom)),
+                                      right: 0)
+            guard insets != reported else { return }
+            reported = insets
+            DispatchQueue.main.async { [update] in update(insets) }
         }
     }
 }
 #endif
 
 private struct LGSidebarNavigation: View {
+    private static let settingsButtonHeight: CGFloat = 44
     let context: LUIAppleExtensionViewContext
     @AppStorage("logseq.appearance") private var appearance = "system"
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.logseqDarkTheme) private var darkTheme
+    @Environment(\.logseqSidebarBackdrop) private var backdrop
+    @State private var topInset: CGFloat = 0
+
+    private var settingsBottomPadding: CGFloat {
+        LGNavigationSurfacePolicy.collapsedComposerCenterFromBottom - Self.settingsButtonHeight / 2
+    }
 
     private var palette: LogseqThemePalette {
         LogseqThemePolicy.palette(
@@ -376,42 +378,71 @@ private struct LGSidebarNavigation: View {
         let selectionTint = palette.backgroundHex == LogseqThemePolicy.black.backgroundHex
             ? Color.white
             : LogseqThemePolicy.accent
-        NavigationStack {
-            child(at: 0)
-                .accentColor(selectionTint)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(background.ignoresSafeArea())
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbarBackground(background, for: .navigationBar)
-                #endif
-                .toolbar {
-                    #if os(iOS)
-                    if #available(iOS 26.0, *) {
-                        ToolbarItem(placement: .topBarLeading) {
-                            child(at: 1)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        .sharedBackgroundVisibility(.hidden)
-                        ToolbarItem(placement: .topBarTrailing) { child(at: 2) }
-                            .sharedBackgroundVisibility(.hidden)
-                            .lgPrefersVerticalAxis()
-                    } else {
-                        ToolbarItem(placement: .topBarLeading) {
-                            child(at: 1).lineLimit(1).truncationMode(.middle)
-                        }
-                        ToolbarItem(placement: .topBarTrailing) { child(at: 2) }
-                    }
-                    #else
-                    ToolbarItem(placement: .navigation) { child(at: 1) }
-                    ToolbarItem(placement: .primaryAction) { child(at: 2) }
-                    #endif
+        let scroll = ScrollView {
+            if let backdrop {
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                        .containerRelativeFrame(.vertical)
+                        .allowsHitTesting(false)
+                    rows.frame(width: backdrop.panelWidth)
                 }
+                .overlay {
+                    // Keep the backdrop inside the scroll view so drags also reach its native pan recognizer.
+                    Button(action: backdrop.dismiss) { Color.clear.contentShape(Rectangle()) }
+                        .buttonStyle(.plain)
+                        .padding(.leading, backdrop.panelWidth)
+                        .accessibilityHidden(true)
+                }
+                .overlay {
+                    // Keep Settings fixed to the viewport inside the native scroll view.
+                    GeometryReader { geometry in
+                        if let viewport = geometry.bounds(of: .scrollView) {
+                            backdrop.settings
+                                .frame(width: viewport.width, height: viewport.height, alignment: .bottomTrailing)
+                                .position(x: viewport.midX, y: viewport.midY)
+                        }
+                    }
+                }
+            } else {
+                rows
+            }
         }
-        .onGeometryChange(for: Int.self) { Int($0.size.width.rounded(.down)) } action: { width in
-            try? context.emit(name: "viewport-changed", values: ["width": .int(width)])
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize)
+        .accessibilityIdentifier("scroll.sidebar.pages")
+        .accentColor(selectionTint)
+        Group {
+            #if os(iOS)
+            if #available(iOS 26.0, *) {
+                scroll
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .scrollEdgeEffectHidden(true, for: .bottom)
+            } else {
+                scroll
+            }
+            #else
+            scroll
+            #endif
         }
+        .overlay(alignment: .bottomTrailing) {
+            if backdrop == nil {
+                child(at: 1)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, settingsBottomPadding)
+            }
+        }
+        #if os(iOS)
+        .background(LGWindowVerticalInsetsReader { topInset = $0.top })
+        #endif
+        .background((backdrop == nil ? background : Color.clear).ignoresSafeArea())
+    }
+
+    private var rows: some View {
+        child(at: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            // Let the rows scroll into the status area while starting just below it.
+            .padding(.top, topInset)
+            .padding(.bottom, settingsBottomPadding + Self.settingsButtonHeight + 4)
     }
 
     private func child(at index: Int) -> AnyView {
@@ -508,18 +539,17 @@ enum LGSearchPresentationExtension {
 @MainActor
 @Observable
 private final class LGNativeSearchState {
-    private enum Phase { case inactive, active }
+    private enum Phase { case inactive, active, closing, awaitingCoreDismissal }
     let context: LUIAppleExtensionViewContext
     private var phase = Phase.inactive
-    // Keep the content tree stable while UIKit moves its keyboard and toolbar.
-    @ObservationIgnored private var isClosing = false
     private var pendingQuery: String?
     private(set) var nativePresented = false
 
     init(context: LUIAppleExtensionViewContext) { self.context = context }
 
-    var isVisible: Bool { phase == .active }
-    var resultsAreVisible: Bool { nativePresented || !isClosing }
+    // Keep the content tree stable while UIKit moves its keyboard and toolbar.
+    var isVisible: Bool { phase == .active || phase == .closing }
+    var resultsAreVisible: Bool { phase == .active }
     var corePresented: Bool {
         guard case let .bool(value) = context.property("presented") else { return false }
         return value
@@ -543,20 +573,19 @@ private final class LGNativeSearchState {
 
     func synchronizeCore() {
         if corePresented {
-            guard !isClosing else { return }
+            guard phase != .closing, phase != .awaitingCoreDismissal else { return }
             if phase != .active { pendingQuery = nil }
             phase = .active
             nativePresented = depth == 0
         } else {
             phase = .inactive
-            isClosing = false
             nativePresented = false
             pendingQuery = nil
         }
     }
 
     func synchronizeDepth() {
-        if isVisible && depth == 0 { nativePresented = true }
+        if phase == .active && depth == 0 { nativePresented = true }
     }
     func suspendInput() {
         if depth > 0 { nativePresented = false }
@@ -564,8 +593,8 @@ private final class LGNativeSearchState {
     func acknowledgeQuery() { if pendingQuery == query { pendingQuery = nil } }
 
     private func open() {
+        guard phase != .closing, phase != .awaitingCoreDismissal else { return }
         nativePresented = true
-        isClosing = false
         guard phase != .active else { return }
         phase = .active
         pendingQuery = nil
@@ -574,7 +603,7 @@ private final class LGNativeSearchState {
 
     func close() {
         guard phase == .active else { return }
-        isClosing = true
+        phase = .closing
     }
 
     func nativeWillDismiss() {
@@ -585,31 +614,37 @@ private final class LGNativeSearchState {
     func finishDismissal() {
         // Let UIKit commit the keyboard and toolbar transition before core cleanup.
         Task { @MainActor in
-            guard self.isClosing else { return }
-            self.phase = .inactive
+            guard self.phase == .closing else { return }
+            self.phase = self.corePresented ? .awaitingCoreDismissal : .inactive
             self.nativePresented = false
             if self.corePresented { try? self.context.emit(name: "dismiss", values: [:]) }
-            self.isClosing = false
         }
     }
 
     var presentationBinding: Binding<Bool> {
+        presentationBinding(onDismiss: finishDismissal)
+    }
+
+    func presentationBinding(onDismiss: @escaping () -> Void) -> Binding<Bool> {
         Binding(get: { self.nativePresented }, set: { value in
             if value { self.open() }
             else {
                 self.nativePresented = false
-                if self.depth == 0 { self.close() }
+                if self.depth == 0 {
+                    self.close()
+                    onDismiss()
+                }
             }
         })
     }
 
     var queryBinding: Binding<String> {
         Binding(get: { self.pendingQuery ?? self.query }, set: { value in
-            guard self.isVisible, !self.isClosing, self.nativePresented else { return }
+            guard self.phase == .active, self.nativePresented else { return }
             self.pendingQuery = value
             // Native Cancel clears text too. Its dismissal must win over that change.
             Task { @MainActor in
-                guard self.isVisible, !self.isClosing, self.nativePresented, self.pendingQuery == value else { return }
+                guard self.phase == .active, self.nativePresented, self.pendingQuery == value else { return }
                 try? self.context.emit(name: "query-changed", values: ["query": .string(value)])
             }
         })
@@ -644,8 +679,9 @@ private struct LGSearchPresentation: View {
 
 private struct LGNativeSearchHost: ViewModifier {
     let search: LGNativeSearchState?
-    @Environment(\.lgVerticalToolbar) private var verticalToolbar
-
+    #if os(iOS)
+    let transitions: LGNavigationTransitions
+    #endif
     @ViewBuilder
     func body(content: Content) -> some View {
         if let search {
@@ -655,28 +691,29 @@ private struct LGNativeSearchHost: ViewModifier {
                 let _ = search.nativePresented
                 if #available(iOS 26.0, *) {
                     content
-                        // Duo's vertical bar needs no horizontal edge effect. In dark
-                        // mode its automatic top-edge luminance can oscillate during
-                        // scrolling, continuously invalidating UIKit's layout.
-                        .scrollEdgeEffectHidden(true, for: verticalToolbar ? .all : .bottom)
                         .background(LGNativeSearchControllerBridge(search: search).allowsHitTesting(false))
                 } else {
-                    content.background(LGNativeSearchControllerBridge(search: search).allowsHitTesting(false))
+                    content
+                        .background {
+                            if search.nativePresented {
+                                Color.clear.searchable(
+                                    text: search.queryBinding,
+                                    isPresented: search.presentationBinding {
+                                        transitions.afterSearchDismissal(search.finishDismissal)
+                                    },
+                                    placement: .navigationBarDrawer(displayMode: .always),
+                                    prompt: Text(search.title)
+                                )
+                            }
+                        }
+                        .onChange(of: search.nativePresented) { _, presented in
+                            LogseqCrashReporting.uiState(nativeSearchActive: presented)
+                        }
                 }
                 #else
                 content.searchable(text: search.queryBinding, isPresented: search.presentationBinding,
                     placement: .automatic, prompt: Text(search.title))
                 #endif
-            }
-            .toolbar {
-                if search.isVisible && !verticalToolbar {
-                    ToolbarItem(placement: .principal) {
-                        Text(search.statusTitle)
-                            .font(.headline)
-                            .lineLimit(1)
-                            .accessibilityIdentifier("search.status")
-                    }
-                }
             }
         } else { content }
     }
@@ -704,22 +741,33 @@ private struct LGNavigationContent: View {
     @State private var minimumScrollViewport: CGRect?
     #if os(iOS)
     @State private var transitions = LGNavigationTransitions()
+    @State private var outlinerToolbarReserve = OutlinerToolbarReserve()
     @State private var dockedKeyboardInset: CGFloat = 0
     #endif
     @State private var usesSystemGroupedBackground = false
     @State private var visibleScrollTitle: String?
+    @Namespace private var trailingGlass
     @AppStorage("logseq.appearance") private var appearance = "system"
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.logseqDarkTheme) private var darkTheme
     @Environment(\.logseqNativeSearch) private var inheritedSearch
-    @Environment(\.lgVerticalToolbar) private var verticalToolbar
+    @Environment(\.lgVerticalToolbarEdge) private var verticalToolbarEdge
     @Environment(\.lgPDFWorkspaceOpen) private var pdfWorkspaceOpen
     @Environment(\.lgPDFMainHidden) private var pdfMainHidden
     @Environment(\.luiSemanticColors) private var semanticColors
     @Environment(\.locale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var search: LGNativeSearchState? { toolbarStartIndex == nil ? nil : inheritedSearch }
+    private func nativeSearchHost(_ search: LGNativeSearchState?) -> LGNativeSearchHost {
+        #if os(iOS)
+        LGNativeSearchHost(search: search, transitions: transitions)
+        #else
+        LGNativeSearchHost(search: search)
+        #endif
+    }
     private var searchVisible: Bool { search?.isVisible == true }
+    private var verticalToolbar: Bool { verticalToolbarEdge != nil }
     private var searchRoutes: [Int] {
         guard searchVisible, let search else { return [] }
         return pageRoutes(in: search.context, depth: search.depth)
@@ -727,6 +775,15 @@ private struct LGNavigationContent: View {
     private var showsSearchPage: Bool { searchVisible && (search?.depth ?? 0) > 0 }
     private var chromeContext: LUIAppleExtensionViewContext { showsSearchPage ? search!.context : context }
     private var showsBottomChrome: Bool { !searchVisible || showsSearchPage || hasCollapsedComposer }
+
+    private var selectionActive: Bool {
+        if case .bool(true) = context.property("selection-active") { return true }
+        return false
+    }
+
+    private var selectionAnimation: Animation? {
+        reduceMotion ? nil : .easeInOut(duration: 0.18)
+    }
 
     private var captureActionIDs: [Int] {
         // The final child owns the shared camera/audio/search/capture actions; routes
@@ -739,7 +796,22 @@ private struct LGNavigationContent: View {
     }
 
     private var usesSideCaptureActions: Bool {
-        verticalToolbar && hasCollapsedComposer && captureActionIDs.count == 4
+        verticalToolbar && !selectionActive && hasCollapsedComposer && captureActionIDs.count == 4
+    }
+
+    private var rootTitleContent: Int? {
+        guard let toolbarStartIndex,
+              let titleSlot = childID(at: toolbarStartIndex + 1) else { return nil }
+        let _ = context.measureStamp(of: titleSlot)
+        return context.childIDs(of: titleSlot).first
+    }
+
+    private var flashcardsToolbar: (container: Int, title: Int, add: Int)? {
+        guard let container = rootTitleContent,
+              context.extensionIdentifier(of: container) == LGNavigationExtension.flashcardsToolbarIdentifier else { return nil }
+        let children = context.childIDs(of: container)
+        guard children.count == 3 else { return nil }
+        return (container, children[0], children[1])
     }
 
 
@@ -752,10 +824,20 @@ private struct LGNavigationContent: View {
 
     private var hasCollapsedComposer: Bool {
         #if os(iOS)
-        guard toolbarStartIndex != nil, !showsSearchPage, !bottomOccupiesLayoutSpace, !composerDismissalEnabled,
+        guard toolbarStartIndex != nil, !selectionActive, !showsSearchPage, !bottomOccupiesLayoutSpace, !composerDismissalEnabled,
               let index = bottomChromeIndex, let chrome = childID(at: index) else { return false }
         let _ = context.measureStamp(of: chrome)
         return !context.childIDs(of: chrome).isEmpty
+        #else
+        false
+        #endif
+    }
+
+    // Collapsed and expanded composers share one placement so the swap keeps
+    // layout and expansion follows the keyboard instead of jumping between branches.
+    private var usesFloatingComposerChrome: Bool {
+        #if os(iOS)
+        hasCollapsedComposer || composerDismissalEnabled
         #else
         false
         #endif
@@ -784,6 +866,9 @@ private struct LGNavigationContent: View {
         let _ = context.revision
         let _ = search?.context.revision
         navigationStack
+            #if os(iOS)
+            .environment(\.outlinerToolbarReserve, outlinerToolbarReserve)
+            #endif
             .environment(\.luiMinimumScrollViewport, minimumScrollViewport)
             .background {
                 GeometryReader { _ in
@@ -804,31 +889,38 @@ private struct LGNavigationContent: View {
 
     @ViewBuilder
     private func navigationSurface<Content: View>(_ content: Content, active: Bool) -> some View {
-        content
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if active && bottomOccupiesLayoutSpace && showsBottomChrome {
-                    sizedBottomChrome
+        let surface = content
+            .overlay {
+                if active && composerDismissalEnabled {
+                    composerDismissalTarget
                 }
             }
             .overlay(alignment: .bottom) {
-                if active && !bottomOccupiesLayoutSpace && showsBottomChrome && !usesSideCaptureActions {
-                    if hasCollapsedComposer {
-                        VStack {
-                            Spacer(minLength: 0)
-                            floatingBottomChrome
+                ZStack(alignment: .bottom) {
+                    if active && showsBottomChrome {
+                        if bottomOccupiesLayoutSpace {
+                            // The measured toolbar guides caret avoidance without resizing the scroller.
+                            sizedBottomChrome
+                        } else if selectionActive || usesFloatingComposerChrome {
+                            let followsKeyboard = !selectionActive && !hasCollapsedComposer
+                            let hiddenBySearch = searchVisible && !selectionActive
+                            VStack {
+                                Spacer(minLength: 0)
+                                floatingBottomChrome
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .ignoresSafeArea(followsKeyboard ? .container : .all, edges: .bottom)
+                            // Keep capture controls mounted underneath the native search surface.
+                            .opacity(hiddenBySearch ? 0 : 1)
+                            .animation(nil, value: searchVisible)
+                            .allowsHitTesting(!hiddenBySearch)
+                            .accessibilityHidden(hiddenBySearch)
+                        } else {
+                            sizedBottomChrome
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .ignoresSafeArea(.all, edges: .bottom)
-                        // Keep the layout mounted without drawing the capture controls
-                        // beneath the native search bar and its Cancel button.
-                        .opacity(searchVisible ? 0 : 1)
-                        .animation(nil, value: searchVisible)
-                        .allowsHitTesting(!searchVisible)
-                        .accessibilityHidden(searchVisible)
-                    } else {
-                        sizedBottomChrome
                     }
                 }
+                .animation(selectionAnimation, value: selectionActive)
             }
             #if os(iOS)
             // Docked keyboards already resize the native navigation container.
@@ -841,32 +933,49 @@ private struct LGNavigationContent: View {
             }
             #endif
             .background(routeBackground.ignoresSafeArea())
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            surface
+                .toolbarBackground(.hidden, for: .navigationBar)
+                // The scroll edge supplies the blur while the system bar stays clear.
+                // Duo's vertical toolbar has no horizontal edge effect.
+                .scrollEdgeEffectHidden(true, for: verticalToolbar ? .all : .bottom)
+                .scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            surface.toolbarBackground(.hidden, for: .navigationBar)
+        }
+        #else
+        surface
+        #endif
+    }
+
+    private var composerDismissalTarget: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture(perform: dismissComposerFromTap)
+            .accessibilityLabel("Dismiss composer")
+            .accessibilityIdentifier("surface.composer.dismiss")
     }
 
     private var navigationStack: some View {
         // Keep returning content mounted while UISearchController animates its toolbar.
-        let title = toolbarStartIndex == nil ? "" : (navigationTitle.isEmpty ? visibleScrollTitle ?? "" : navigationTitle)
-        return NavigationStack(path: pathBinding) {
+        NavigationStack(path: pathBinding) {
             navigationSurface(Group {
-                if toolbarStartIndex != nil { rootNavigationSurface.navigationTitle(title) }
-                else { rootNavigationSurface }
+                if toolbarStartIndex != nil {
+                    rootNavigationSurface.navigationTitle(verticalToolbar ? "" : contextualTitle)
+                } else {
+                    rootNavigationSurface
+                }
             }
                 .frame(
                     maxWidth: .infinity,
                     maxHeight: .infinity,
                     alignment: .topLeading
                 )
-                .background(routeBackground)
-                .overlay {
-                    if composerDismissalEnabled {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture(perform: emitDismissComposer)
-                            .accessibilityLabel("Dismiss composer")
-                            .accessibilityIdentifier("surface.composer.dismiss")
-                    }
-                }, active: path.isEmpty)
+                .background(routeBackground), active: path.isEmpty)
                 .navigationDestination(for: Int.self) { childID in
+                    let searchPage = searchRoutes.contains(childID)
+                    let destinationSearch = searchPage ? nil : search
                     navigationSurface(destinationSurface(childID)
                         .padding(.top, destinationContentTopPadding)
                         .frame(
@@ -876,9 +985,14 @@ private struct LGNavigationContent: View {
                         )
                         .background(routeBackground), active: path.last == childID)
                         .toolbar {
-                            trailingToolbar(searchPage: searchRoutes.contains(childID))
+                            trailingToolbar(searchPage: searchPage)
+                            if !verticalToolbar, let destinationSearch, destinationSearch.isVisible {
+                                ToolbarItem(placement: .principal) {
+                                    searchStatusTitle(destinationSearch.statusTitle)
+                                }
+                            }
                         }
-                        .modifier(LGNativeSearchHost(search: searchRoutes.contains(childID) ? nil : search))
+                        .modifier(nativeSearchHost(destinationSearch))
                         #if os(iOS)
                         .toolbar(.visible, for: .navigationBar)
                         #endif
@@ -905,10 +1019,19 @@ private struct LGNavigationContent: View {
                                 }
                             }
                         }
-                        trailingToolbar(searchPage: false)
+                        if !verticalToolbar, !pdfWorkspaceOpen || searchVisible {
+                            ToolbarItem(placement: .principal) {
+                                if let search, searchVisible {
+                                    searchStatusTitle(search.statusTitle)
+                                } else {
+                                    rootHeaderTitle
+                                }
+                            }
+                        }
+                        trailingToolbar(searchPage: false, flashcardsAdd: searchVisible ? nil : flashcardsToolbar?.add)
                     }
                 }
-                .modifier(LGNativeSearchHost(search: search))
+                .modifier(nativeSearchHost(search))
                 #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar(toolbarStartIndex == nil ? .hidden : .visible, for: .navigationBar)
@@ -921,9 +1044,8 @@ private struct LGNavigationContent: View {
         )
         .background(routeBackground.ignoresSafeArea())
         #if os(iOS)
+        .tint(navigationBarTint)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(routeBackground, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
         #endif
         .onAppear {
             LGInteractionDiagnostics.event("navigation.appear", "node=\(context.nodeID) path=\(path) desired=\(desiredPath)")
@@ -959,10 +1081,61 @@ private struct LGNavigationContent: View {
         rootTransform?(rootContent) ?? rootContent
     }
 
+    private func searchStatusTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.headline)
+            .lineLimit(1)
+            .accessibilityIdentifier("search.status")
+    }
+
+    private func graphSwitchMenu(_ nodeID: Int) -> some View {
+        context.nodeView(of: nodeID)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .disabled(selectionActive)
+    }
+
+    @ViewBuilder
+    private var rootHeaderTitle: some View {
+        if let flashcardsToolbar {
+            context.nodeView(of: flashcardsToolbar.title)
+                .font(.headline)
+                .lineLimit(1)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+        } else if let graphSwitch = rootTitleContent {
+            graphSwitchMenu(graphSwitch)
+                .frame(minHeight: 44)
+        } else if !contextualTitle.isEmpty {
+            Text(verbatim: contextualTitle)
+                .font(.headline)
+                .lineLimit(1)
+        }
+    }
+
     @ViewBuilder
     private var rootNavigationSurface: some View {
-        searchSurface(transformedRootContent, active: path.isEmpty)
+        let base = AnyView(transformedRootContent.safeAreaInset(edge: .top, spacing: 0) {
+            if verticalToolbar, toolbarStartIndex != nil {
+                // A principal item would create a second, horizontal bar on Duo.
+                let hideTitle = searchVisible || pdfWorkspaceOpen
+                rootHeaderTitle
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .opacity(hideTitle ? 0 : 1)
+                .allowsHitTesting(!hideTitle)
+                .accessibilityHidden(hideTitle)
+            }
+        })
+        withAppTint(searchSurface(base, active: path.isEmpty))
             .padding(.top, navigationContentTopPadding)
+            .background {
+                if let flashcardsToolbar {
+                    context.nodeView(of: flashcardsToolbar.container)
+                }
+            }
             #if os(iOS)
             .background(LGNavigationControllerObserver(transitions: transitions).allowsHitTesting(false))
             .background {
@@ -972,6 +1145,7 @@ private struct LGNavigationContent: View {
                             .environment(\.luiSemanticColors, semanticColors)
                             .environment(\.locale, locale)
                             .environment(\.colorScheme, colorScheme)),
+                        edge: verticalToolbarEdge ?? .trailing,
                         visible: usesSideCaptureActions && !searchVisible && !pdfMainHidden,
                         dark: colorScheme == .dark
                     ).allowsHitTesting(false)
@@ -1027,6 +1201,7 @@ private struct LGNavigationContent: View {
                             }
                         }
                         .opacity(search.resultsAreVisible ? 1 : 0)
+                        .allowsHitTesting(search.resultsAreVisible)
                         .accessibilityHidden(!search.resultsAreVisible)
                         .animation(nil, value: search.resultsAreVisible)
                         .transition(.identity)
@@ -1038,12 +1213,29 @@ private struct LGNavigationContent: View {
     @ViewBuilder
     private func destinationSurface(_ childID: Int) -> some View {
         if let search, searchRoutes.contains(childID) {
-            search.context.content(for: childID)
+            withAppTint(search.context.content(for: childID))
                 .onAppear { search.suspendInput() }
         } else {
-            searchSurface(context.content(for: childID), active: childID == path.last)
+            withAppTint(searchSurface(context.content(for: childID), active: childID == path.last))
         }
     }
+
+    @ViewBuilder
+    private func withAppTint<Content: View>(_ content: Content) -> some View {
+        #if os(iOS)
+        content.tint(LogseqThemePolicy.accent)
+        #else
+        content
+        #endif
+    }
+
+    #if os(iOS)
+    private var navigationBarTint: Color? {
+        // The system picks the contrast of its Liquid Glass back control.
+        if #available(iOS 26.0, *) { return nil }
+        return themePalette.primaryText
+    }
+    #endif
 
     private var themePalette: LogseqThemePalette {
         LogseqThemePolicy.palette(
@@ -1069,6 +1261,10 @@ private struct LGNavigationContent: View {
         return value
     }
 
+    private var contextualTitle: String {
+        navigationTitle.isEmpty ? visibleScrollTitle ?? "" : navigationTitle
+    }
+
     private var navigationContentTopPadding: CGFloat {
         0
     }
@@ -1078,10 +1274,27 @@ private struct LGNavigationContent: View {
     }
 
     @ToolbarContentBuilder
-    private func trailingToolbar(searchPage: Bool) -> some ToolbarContent {
-        if let item = trailingToolbarItem(searchPage: searchPage) {
+    private func trailingToolbar(searchPage: Bool, flashcardsAdd: Int? = nil) -> some ToolbarContent {
+        if let toolbarStartIndex {
+            if #available(iOS 26.0, *) {
+                ToolbarItem(id: "logseq.trailing-controls", placement: trailingToolbarPlacement) {
+                    trailingControls(searchPage: searchPage, index: toolbarStartIndex, glass: true, flashcardsAdd: flashcardsAdd)
+                }
+                .sharedBackgroundVisibility(.hidden)
+                .lgPrefersVerticalAxis()
+            } else {
+                ToolbarItem(id: "logseq.trailing-controls", placement: trailingToolbarPlacement) {
+                    trailingControls(searchPage: searchPage, index: toolbarStartIndex, glass: false, flashcardsAdd: flashcardsAdd)
+                }
+            }
+        } else if let item = trailingToolbarItem(searchPage: searchPage) {
             ToolbarItem(id: item.id, placement: trailingToolbarPlacement) {
                 item.content
+                    .overlay {
+                        if composerDismissalEnabled {
+                            composerDismissalTarget.accessibilityHidden(true)
+                        }
+                    }
                     .menuStyle(.button)
                     .buttonStyle(.plain)
             }
@@ -1089,21 +1302,105 @@ private struct LGNavigationContent: View {
         }
     }
 
+    @ViewBuilder
+    private func trailingControls(searchPage: Bool, index: Int, glass: Bool, flashcardsAdd: Int?) -> some View {
+        let primary = searchPage ? [] : primaryToolbarActions(at: index)
+        let final = flashcardsAdd.map { context.nodeView(of: $0) } ?? trailingToolbarItem(searchPage: searchPage)?.content
+        if !primary.isEmpty, let final {
+            groupedTrailingControls(index: index, glass: glass, primary: primary, final: final)
+        } else {
+            let action = Group {
+                if selectionActive {
+                    headerConnectionSlot(context, at: childID(at: index + 3), selecting: true)
+                } else if let id = primary.first {
+                    context.nodeView(of: id)
+                } else if let final {
+                    final
+                }
+            }
+            .frame(width: 44, height: 44)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .overlay {
+                if composerDismissalEnabled { composerDismissalTarget.accessibilityHidden(true) }
+            }
+            if glass {
+                action.modifier(LGLiquidGlassSurface(shape: .circle))
+            } else {
+                action
+            }
+        }
+    }
+
+    private func groupedTrailingControls(index: Int, glass: Bool, primary: [Int], final: AnyView) -> some View {
+        let size: CGFloat = 44
+        let span = size * CGFloat(primary.count + 1)
+        let fullWidth = verticalToolbar ? size : span
+        let fullHeight = verticalToolbar ? span : size
+        let alignment: Alignment = verticalToolbar ? .top : .trailing
+        let layout = verticalToolbar ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+        let contents = ZStack(alignment: alignment) {
+            if selectionActive {
+                headerConnectionSlot(context, at: childID(at: index + 3), selecting: true)
+                    .frame(width: size, height: size)
+                    .transition(.opacity)
+            } else {
+                layout {
+                    ForEach(primary, id: \.self) { id in
+                        context.nodeView(of: id).frame(width: size, height: size)
+                    }
+                    final.frame(width: size, height: size)
+                }
+                .transition(.opacity)
+            }
+        }
+        .frame(width: selectionActive ? size : fullWidth,
+               height: selectionActive ? size : fullHeight, alignment: alignment)
+        .clipShape(Capsule())
+        return trailingChrome(contents, glass: glass)
+            // Keep one toolbar footprint while the selection control is visible.
+            .frame(width: fullWidth, height: fullHeight, alignment: alignment)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: selectionActive)
+            .overlay {
+                if composerDismissalEnabled { composerDismissalTarget.accessibilityHidden(true) }
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func trailingChrome<Content: View>(_ content: Content, glass: Bool) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *), glass {
+            GlassEffectContainer(spacing: 0) {
+                content.glassEffect(.regular.interactive(), in: .capsule)
+                    .glassEffectID("navigation-actions", in: trailingGlass)
+            }
+        } else { content }
+    }
+
+    private func headerConnectionSlot(
+        _ owner: LUIAppleExtensionViewContext, at container: Int?, selecting: Bool
+    ) -> AnyView {
+        guard let container else { return AnyView(EmptyView()) }
+        let _ = owner.measureStamp(of: container)
+        let slots = owner.childIDs(of: container)
+        let index = selecting ? 1 : 0
+        guard slots.indices.contains(index) else { return AnyView(EmptyView()) }
+        return owner.nodeView(of: slots[index])
+    }
+
+    private func primaryToolbarActions(at index: Int) -> [Int] {
+        guard let container = childID(at: index + 2) else { return [] }
+        let _ = context.measureStamp(of: container)
+        return context.childIDs(of: container)
+    }
+
     private func trailingToolbarItem(searchPage: Bool) -> (id: String, content: AnyView)? {
         let pageActions: AnyView
         if searchPage, let search, search.context.childIDs.indices.contains(3) {
-            pageActions = search.context.content(for: search.context.childIDs[3])
+            pageActions = headerConnectionSlot(search.context, at: search.context.childIDs[3], selecting: false)
         } else if let toolbarStartIndex {
-            // Keep these controls in one item so the system cannot replace
-            // one of them with its own overflow menu as the title changes.
-            let controls = LGToolbarControlPair(
-                first: AnyView(childContent(at: toolbarStartIndex + 2)
-                    .frame(width: 44, height: 44)),
-                second: AnyView(childContent(at: toolbarStartIndex + 3)
-                    .frame(width: 44, height: 44))
-            )
-            .fixedSize()
-            return ("logseq.trailing-controls", AnyView(controls))
+            pageActions = headerConnectionSlot(context, at: childID(at: toolbarStartIndex + 3), selecting: false)
         } else if let trailingMenuIndex {
             pageActions = childContent(at: trailingMenuIndex)
         } else {
@@ -1123,25 +1420,23 @@ private struct LGNavigationContent: View {
         return childContent(at: bottomChromeIndex)
     }
 
-    @ViewBuilder
     private var floatingBottomChrome: some View {
-        Group {
-            if #available(iOS 26.0, *) {
-                GlassEffectContainer(spacing: 0) { sizedBottomChrome }
-            } else {
-                sizedBottomChrome
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
+        sizedBottomChrome
+            .environment(\.lgUsesSideCaptureActions, usesSideCaptureActions)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder
     private var sizedBottomChrome: some View {
         if bottomOccupiesLayoutSpace {
-            bottomChrome
+            withAppTint(bottomChrome)
                 .fixedSize(horizontal: false, vertical: true)
                 #if os(iOS)
                 .background(OutlinerEditorToolbarGuide())
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    outlinerToolbarReserve.chromeHeight = height
+                }
+                .onDisappear { outlinerToolbarReserve.chromeHeight = 0 }
                 #endif
                 .modifier(LGBottomChromeSurface())
                 .modifier(LGBottomChromeHitTarget(isRounded: true))
@@ -1150,7 +1445,7 @@ private struct LGNavigationContent: View {
                     occupiesLayoutSpace: true
                 ))
         } else {
-            bottomChrome
+            withAppTint(bottomChrome)
                 .frame(maxWidth: .infinity)
                 .fixedSize(horizontal: false, vertical: true)
                 .modifier(LGBottomChromeHitTarget(isRounded: false))
@@ -1192,6 +1487,7 @@ private struct LGNavigationContent: View {
                 LGInteractionDiagnostics.event("navigation.binding", "node=\(context.nodeID) path=\(path) new=\(newPath) desired=\(desiredPath)")
                 let removedCount = max(0, path.count - newPath.count)
                 if removedCount > 0 {
+                    if composerDismissalEnabled { emitDismissComposer() }
                     nativePop = LGNativeNavigationPop(original: nativePop?.original ?? desiredPath, target: newPath)
                     #if os(iOS)
                     // Keep the outgoing route alive until UIKit finishes its pop.
@@ -1214,6 +1510,15 @@ private struct LGNavigationContent: View {
         }
     }
 
+    private func dismissComposerFromTap() {
+        #if os(iOS)
+        // Resign before the core drops the field so the keyboard slides away
+        // instead of vanishing with it.
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        #endif
+        emitDismissComposer()
+    }
+
     private func emitDismissComposer() {
         do {
             try context.emit(name: "dismiss-composer", values: [:])
@@ -1224,6 +1529,7 @@ private struct LGNavigationContent: View {
 }
 
 #if os(iOS)
+@available(iOS 26.0, *)
 @MainActor
 private struct LGNativeSearchControllerBridge: UIViewControllerRepresentable {
     let search: LGNativeSearchState
@@ -1244,11 +1550,9 @@ private struct LGNativeSearchControllerBridge: UIViewControllerRepresentable {
             controller.delegate = self
             controller.searchResultsUpdater = self
             controller.obscuresBackgroundDuringPresentation = false
-            if #available(iOS 26.0, *) {
-                // Search lives in the bottom toolbar. Collapsing the top bar changes
-                // the safe area and adds a second transition when returning from a result.
-                controller.hidesNavigationBarDuringPresentation = false
-            }
+            // Search lives in the bottom toolbar. Collapsing the top bar changes
+            // the safe area and adds a second transition when returning from a result.
+            controller.hidesNavigationBarDuringPresentation = false
             controller.searchBar.searchTextField.accessibilityIdentifier = "field.native-search"
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
@@ -1272,29 +1576,26 @@ private struct LGNativeSearchControllerBridge: UIViewControllerRepresentable {
                 if controller.searchBar.text != text { controller.searchBar.text = text }
                 if host.navigationItem.searchController !== controller {
                     host.navigationItem.searchController = controller
-                    if #available(iOS 26.0, *) {
-                        host.navigationItem.preferredSearchBarPlacement = .integratedButton
-                        host.navigationItem.searchBarPlacementAllowsToolbarIntegration = true
-                        let appearance = UIToolbarAppearance()
-                        appearance.configureWithTransparentBackground()
-                        navigation.toolbar.standardAppearance = appearance
-                        navigation.toolbar.scrollEdgeAppearance = appearance
-                    }
+                    host.navigationItem.preferredSearchBarPlacement = .integratedButton
+                    host.navigationItem.searchBarPlacementAllowsToolbarIntegration = true
+                    let appearance = UIToolbarAppearance()
+                    appearance.configureWithTransparentBackground()
+                    navigation.toolbar.standardAppearance = appearance
+                    navigation.toolbar.scrollEdgeAppearance = appearance
                 }
-                if #available(iOS 26.0, *) {
-                    let item = host.navigationItem.searchBarPlacementBarButtonItem
-                    if !(host.toolbarItems ?? []).contains(where: { $0 === item }) { host.toolbarItems = [item] }
-                    if navigation.isToolbarHidden { navigation.setToolbarHidden(false, animated: false) }
-                }
+                let item = host.navigationItem.searchBarPlacementBarButtonItem
+                if !(host.toolbarItems ?? []).contains(where: { $0 === item }) { host.toolbarItems = [item] }
+                if navigation.isToolbarHidden { navigation.setToolbarHidden(false, animated: false) }
                 if !controller.isActive {
                     needsInitialFocus = true
                     // Let editing activate the integrated search bar so UIKit can
                     // coordinate its expansion with the keyboard in one transition.
-                    if #available(iOS 26.0, *) { focusIfNeeded() }
+                    focusIfNeeded()
                     if !controller.isActive { controller.isActive = true }
                 }
-                if #unavailable(iOS 26.0) { focusIfNeeded() }
             } else if !state.nativePresented, controller.isActive {
+                needsInitialFocus = false
+                controller.searchBar.searchTextField.resignFirstResponder()
                 controller.isActive = false
             } else if !state.isVisible, !controller.isActive {
                 detach()
@@ -1303,11 +1604,11 @@ private struct LGNativeSearchControllerBridge: UIViewControllerRepresentable {
 
         func detach() {
             guard let host, host.navigationItem.searchController === controller else { return }
-            if #available(iOS 26.0, *) {
-                let item = host.navigationItem.searchBarPlacementBarButtonItem
-                host.toolbarItems = host.toolbarItems?.filter { $0 !== item }
-                if (host.toolbarItems ?? []).isEmpty { host.navigationController?.setToolbarHidden(true, animated: false) }
-            }
+            needsInitialFocus = false
+            controller.searchBar.searchTextField.resignFirstResponder()
+            let item = host.navigationItem.searchBarPlacementBarButtonItem
+            host.toolbarItems = host.toolbarItems?.filter { $0 !== item }
+            if (host.toolbarItems ?? []).isEmpty { host.navigationController?.setToolbarHidden(true, animated: false) }
             host.navigationItem.searchController = nil
         }
 
@@ -1316,12 +1617,17 @@ private struct LGNativeSearchControllerBridge: UIViewControllerRepresentable {
             if controller.searchBar.searchTextField.becomeFirstResponder() { needsInitialFocus = false }
         }
 
+        func willPresentSearchController(_ searchController: UISearchController) {
+            LogseqCrashReporting.uiState(nativeSearchActive: true)
+        }
         func didPresentSearchController(_ searchController: UISearchController) {
             DispatchQueue.main.async { [weak self] in self?.focusIfNeeded() }
         }
         func willDismissSearchController(_ searchController: UISearchController) {
+            LogseqCrashReporting.uiState(nativeSearchActive: false)
             needsInitialFocus = false
             state.nativeWillDismiss()
+            searchController.searchBar.searchTextField.resignFirstResponder()
         }
         func didDismissSearchController(_ searchController: UISearchController) {
             detach()
@@ -1337,6 +1643,17 @@ private struct LGNativeSearchControllerBridge: UIViewControllerRepresentable {
 @MainActor
 private final class LGNavigationTransitions {
     weak var controller: UINavigationController?
+
+    func afterSearchDismissal(_ completion: @escaping @MainActor () -> Void) {
+        let search = controller?.topViewController?.navigationItem.searchController
+        Task { @MainActor in
+            if let coordinator = search?.transitionCoordinator,
+               coordinator.animate(alongsideTransition: nil, completion: { _ in completion() }) {
+                return
+            }
+            completion()
+        }
+    }
 
     func afterPop(_ completion: @escaping @MainActor () -> Void) {
         guard let coordinator = controller?.transitionCoordinator else {

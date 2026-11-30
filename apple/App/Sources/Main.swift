@@ -1,6 +1,8 @@
 import SwiftUI
 import Logseq
 import AppIntents
+import UniformTypeIdentifiers
+import UserNotifications
 
 private typealias AppRootView = LogseqRootView
 private typealias AppDelegate = LogseqAppDelegate
@@ -37,6 +39,7 @@ typealias AppType = UIApplication
 
 @MainActor final class AppMainDelegate: NSObject, AppMainDelegateBase {
     let application = AppType.shared
+    private let discussionNotifications = DiscussionNotificationDelegate()
 
     func application(_ application: UIApplication, willFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey : Any]? = nil) -> Bool {
         AppDelegate.shared.onInit()
@@ -45,6 +48,7 @@ typealias AppType = UIApplication
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey : Any]? = nil) -> Bool {
         AppDelegate.shared.onLaunch()
+        UNUserNotificationCenter.current().delegate = discussionNotifications
         LogseqBackgroundRefresh.register()
         LogseqBackgroundRefresh.schedule()
         return true
@@ -52,6 +56,9 @@ typealias AppType = UIApplication
 
     func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        for context in options.urlContexts {
+            LogseqLogseqRuntime.shared.prepareInitialWidgetLink(context.url)
+        }
         let configuration = session.configuration
         configuration.delegateClass = QuickActionSceneDelegate.self
         return configuration
@@ -65,16 +72,26 @@ typealias AppType = UIApplication
         AppDelegate.shared.onLowMemory()
     }
 
-    // Support notification token retrieval from the app runtime.
+    func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+        LogseqLogseqRuntime.shared.resumePendingWidgetRefresh()
+    }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-        NotificationCenter.default.post(name: NSNotification.Name("didRegisterForRemoteNotificationsWithDeviceToken"), object: application, userInfo: ["deviceToken": deviceToken])
+        LGDiscussionPush.shared.registered(deviceToken: deviceToken)
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
-        NotificationCenter.default.post(name: NSNotification.Name("didFailToRegisterForRemoteNotificationsWithError"), object: application, userInfo: ["error": error])
+        LGDiscussionPush.shared.registrationFailed(error)
     }
+}
 
+private final class DiscussionNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let payload = response.notification.request.content.userInfo
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+              let graph = payload["graphId"] as? String, let event = payload["eventId"] as? String else { return }
+        await LogseqLogseqRuntime.shared.openDiscussionPush(graphID: graph, eventID: event)
+    }
 }
 
 @MainActor final class QuickActionSceneDelegate: NSObject, UIWindowSceneDelegate {
@@ -99,10 +116,27 @@ typealias AppType = UIApplication
 }
 
 @available(iOS 17.0, *)
+struct JournalCaptureGraphOptions: DynamicOptionsProvider {
+    static let recentID = "Last Used Graph"
+
+    @MainActor func results() async -> IntentItemCollection<String> {
+        let graphs = await LogseqJournalShortcutCapture.availableGraphs()
+        let name = LogseqJournalShortcutCapture.defaultGraph(in: graphs)?.name
+        let recent = IntentItem(Self.recentID, title: "Last Used Graph", subtitle: name.map { "\($0)" })
+        let options = graphs.map { IntentItem($0.id, title: "\($0.name)") }
+        return IntentItemCollection(sections: [IntentItemSection(items: [recent] + options)])
+    }
+
+    func defaultResult() async -> String? { Self.recentID }
+
+    static func explicitGraphID(_ value: String) -> String? { value == recentID ? nil : value }
+}
+
+@available(iOS 17.0, *)
 struct CaptureToJournalIntent: AppIntent {
     static let title: LocalizedStringResource = "Capture to Journal"
     static let description = IntentDescription("Add text to today's Logseq journal.")
-    static let openAppWhenRun = true
+    static let openAppWhenRun = false
 
     @Parameter(
         title: "Text",
@@ -110,13 +144,143 @@ struct CaptureToJournalIntent: AppIntent {
     )
     var text: String
 
+    @Parameter(title: "Graph", optionsProvider: JournalCaptureGraphOptions())
+    var graph: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Capture \(\.$text) in \(\.$graph)")
+    }
+
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
-        guard ShortcutCapture.enqueue(text) else {
-            return .result(dialog: "Enter some text to capture.")
-        }
-        LogseqLogseqRuntime.shared.processSharedCaptures()
+        try await captureJournalText(text, task: false, graphID: JournalCaptureGraphOptions.explicitGraphID(graph))
         return .result(dialog: "Added to today's journal.")
     }
+}
+
+@available(iOS 17.0, *)
+struct CaptureTaskToJournalIntent: AppIntent {
+    static let title: LocalizedStringResource = "Capture Task to Journal"
+    static let description = IntentDescription("Add a task to today's Logseq journal.")
+    static let openAppWhenRun = false
+
+    @Parameter(title: "Task", requestValueDialog: IntentDialog("What task would you like to capture?"))
+    var text: String
+
+    @Parameter(title: "Graph", optionsProvider: JournalCaptureGraphOptions())
+    var graph: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Capture task \(\.$text) in \(\.$graph)")
+    }
+
+    @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
+        try await captureJournalText(text, task: true, graphID: JournalCaptureGraphOptions.explicitGraphID(graph))
+        return .result(dialog: "Added a task to today's journal.")
+    }
+}
+
+private enum JournalShortcutError: LocalizedError {
+    case emptyText
+    case invalidPhoto
+    case captureFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .emptyText: String(localized: "Enter some text to capture.")
+        case .invalidPhoto: String(localized: "Choose an image to capture.")
+        case .captureFailed: String(localized: "Could not save to the journal. Choose a downloaded graph that is unlocked in Logseq.")
+        }
+    }
+}
+
+@MainActor private func captureJournalText(_ text: String, task: Bool, graphID: String?) async throws {
+    let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { throw JournalShortcutError.emptyText }
+    guard await LogseqJournalShortcutCapture.captureText(text, task: task, graphID: graphID) else {
+        throw JournalShortcutError.captureFailed
+    }
+}
+
+@available(iOS 17.0, *)
+struct TakePictureIntent: AppIntent {
+    static let title: LocalizedStringResource = "Take Picture"
+    static let description = IntentDescription("Take a photo and automatically save it to today's Logseq journal.")
+    static let openAppWhenRun = true
+
+    @Parameter(title: "Graph", optionsProvider: JournalCaptureGraphOptions())
+    var graph: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Take a picture in \(\.$graph)")
+    }
+
+    @MainActor func perform() async throws -> some IntentResult {
+        try await openJournalCamera(graph: graph)
+        return .result()
+    }
+}
+
+@available(iOS 17.0, *)
+struct CapturePhotoToJournalIntent: AppIntent {
+    static let title: LocalizedStringResource = "Capture Photo to Journal"
+    static let description = IntentDescription("Take a photo or save a supplied image to today's Logseq journal.")
+    static let openAppWhenRun = false
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    static let supportedModes: IntentModes = [.background, .foreground(.dynamic)]
+    #endif
+
+    @Parameter(title: "Photo")
+    var photo: IntentFile?
+
+    @Parameter(title: "Graph", optionsProvider: JournalCaptureGraphOptions())
+    var graph: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Capture photo in \(\.$graph)") {
+            \.$photo
+        }
+    }
+
+    @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard let photo else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                try await continueInForeground(alwaysConfirm: false)
+            } else {
+                try await requestToContinueInForeground()
+            }
+            #else
+            try await requestToContinueInForeground()
+            #endif
+            try await openJournalCamera(graph: graph)
+            var result = IntentResultContainer<Never, Never, Never, IntentDialog>.result(dialog: "")
+            result.dialog = nil
+            return result
+        }
+        let title = URL(fileURLWithPath: photo.filename).lastPathComponent
+        let type = if let type = photo.type, type.conforms(to: .image) {
+            type
+        } else {
+            UTType(filenameExtension: (title as NSString).pathExtension)
+        }
+        guard let type, type.conforms(to: .image) else { throw JournalShortcutError.invalidPhoto }
+        let data = photo.data
+        guard !data.isEmpty else { throw JournalShortcutError.invalidPhoto }
+        guard await LogseqJournalShortcutCapture.capturePhoto(
+            data, title: title, contentType: type.preferredMIMEType ?? type.identifier,
+            graphID: JournalCaptureGraphOptions.explicitGraphID(graph)
+        ) else { throw JournalShortcutError.captureFailed }
+        return .result(dialog: "Added a photo to today's journal.")
+    }
+}
+
+extension CapturePhotoToJournalIntent: ForegroundContinuableIntent {}
+
+@MainActor private func openJournalCamera(graph: String) async throws {
+    guard await LogseqJournalShortcutCapture.openCamera(
+        graphID: JournalCaptureGraphOptions.explicitGraphID(graph)
+    ) else { throw JournalShortcutError.captureFailed }
 }
 
 @available(iOS 17.0, *)
@@ -148,6 +312,18 @@ struct LogseqAppShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Capture",
             systemImageName: "square.and.pencil"
+        )
+        AppShortcut(
+            intent: CaptureTaskToJournalIntent(),
+            phrases: ["Capture a task in \(.applicationName)"],
+            shortTitle: "Capture Task",
+            systemImageName: "checkmark.circle"
+        )
+        AppShortcut(
+            intent: TakePictureIntent(),
+            phrases: ["Take a picture in \(.applicationName)"],
+            shortTitle: "Take Picture",
+            systemImageName: "camera"
         )
     }
 }

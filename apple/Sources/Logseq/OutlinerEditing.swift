@@ -111,10 +111,9 @@ enum InlineEditorHandoffMerge {
         desiredCaretUTF16Offset: Int?,
         bufferedTyping: String
     ) -> (text: String, caretUTF16Offset: Int) {
-        let caret = min(max(desiredCaretUTF16Offset ?? modelText.count, 0), modelText.count)
-        guard !bufferedTyping.isEmpty else { return (modelText, caret) }
         let value = modelText as NSString
         let nsCaret = min(max(desiredCaretUTF16Offset ?? value.length, 0), value.length)
+        guard !bufferedTyping.isEmpty else { return (modelText, nsCaret) }
         let text = value.replacingCharacters(
             in: NSRange(location: nsCaret, length: 0),
             with: bufferedTyping
@@ -170,17 +169,20 @@ enum OutlinerLayoutMetrics {
     static let indentation: CGFloat = 22
     static let bulletHitSize: CGFloat = 24
     static let titleLineHeight: CGFloat = bulletHitSize
+    static let disclosureHitSize: CGFloat = 44
+    static let disclosureGlyphInset: CGFloat = 6
     static let depthSpacerHeight: CGFloat = 0
-    static let rowVerticalPadding: CGFloat = 5
+    static let rowVerticalPadding: CGFloat = 4
     static let bulletContentSpacing: CGFloat = 2
     static let rootBulletCenterX = bulletHitSize / 2
+    static let bulletInkRadius: CGFloat = 3.5
     static let statusIconSize: CGFloat = 22
     static let statusVisibleSpacing: CGFloat = 7
     // The bullet's visible radius is 3.5 in a 24-point canvas. Task icons
     // occupy x=1...19 of a 20-unit viewBox. Subtract their transparent inset
     // from both gaps so the visible edges have the same spacing.
     private static let statusInkInset = statusIconSize / 20
-    static let statusLeading = rootBulletCenterX + 3.5 + statusVisibleSpacing - statusInkInset
+    static let statusLeading = rootBulletCenterX + bulletInkRadius + statusVisibleSpacing - statusInkInset
     static let statusContentSpacing = statusVisibleSpacing - statusInkInset
 
     static func bulletCenterX(depth: Int) -> CGFloat {

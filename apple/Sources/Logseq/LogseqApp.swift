@@ -48,6 +48,7 @@ public struct LogseqRootView : View {
 
     private let runtime = LogseqLogseqRuntime.shared
     @State private var errorFeedback = LogseqErrorFeedback.shared
+    @State private var accountProfile = AccountProfilePresentation.shared
 
     public init() {
     }
@@ -66,16 +67,41 @@ public struct LogseqRootView : View {
         // dictionary — the shell keeps its palette for chrome below.
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(themePalette.background.ignoresSafeArea())
+        .sheet(isPresented: $accountProfile.isPresented, onDismiss: {
+            try? runtime.lgRuntime.applyHostUpdate(kind: "resume-settings", payload: "null")
+        }) {
+            LGAccountProfile(readProfile: runtime.authentication.readProfile) { name, photo in
+                try await runtime.authentication.updateProfile(fullName: name, photo: photo)
+                if let token = try? await runtime.authentication.apiToken() {
+                    await runtime.store.updateAccessToken(token)
+                    await runtime.syncCoordinator.kickForeground()
+                }
+            }
+        }
         .alert("Error", isPresented: Binding(
-            get: { errorFeedback.message != nil },
-            set: { if !$0 { errorFeedback.dismiss() } }
+            get: { runtime.widgetTaskError != nil || errorFeedback.message != nil },
+            set: { presented in
+                if !presented {
+                    runtime.widgetTaskError = nil
+                    errorFeedback.dismiss()
+                }
+            }
         )) {
             Button("OK", role: .cancel) {}
-        } message: { Text(errorFeedback.message ?? "") }
+        } message: { Text(runtime.widgetTaskError ?? errorFeedback.message ?? "") }
     }
 
     private var appContent: some View {
-        LGRendererRoot(renderer: runtime.lgRuntime.renderer)
+        Group {
+            if runtime.isOpeningInitialWidgetBlock {
+                ProgressView()
+            } else {
+                LGRendererRoot(renderer: runtime.lgRuntime.renderer)
+                    .onAppear {
+                        runtime.logStartupStage("ui.renderer_root.on_appear")
+                    }
+            }
+        }
             .task {
                 await runtime.runLGApplication()
                 logger.info("App logs are viewable in the Xcode console on Apple platforms")
@@ -137,6 +163,10 @@ public struct LogseqRootView : View {
 
 }
 
+@MainActor @Observable private final class WidgetLaunchPresentation {
+    var isOpeningBlock = false
+}
+
 @MainActor public final class LogseqLogseqRuntime {
     public static let shared = LogseqLogseqRuntime()
 
@@ -144,9 +174,20 @@ public struct LogseqRootView : View {
     public let lgRuntime: LGRuntime
     public let authentication: LogseqAuthenticationStore
     public let presentationCoordinator: LGPlatformPresentationCoordinator
+    private let widgetContent = WidgetContentPublisher()
+    private let widgetLaunchPresentation = WidgetLaunchPresentation()
+    private var initialWidgetURL: URL?
+    private var initialWidgetURLAwaitingDelivery: URL?
+    var isOpeningInitialWidgetBlock: Bool { widgetLaunchPresentation.isOpeningBlock }
+
+    var widgetTaskError: String? {
+        get { widgetContent.linkError }
+        set { widgetContent.linkError = newValue }
+    }
     let syncCoordinator: GraphSyncCoordinator
     private struct LocalLaunchResult: Sendable {
         let catalogResponse: String
+        let catalogGraphIDs: [String]
         let graphResponse: String?
         let isEncrypted: Bool?
     }
@@ -157,9 +198,11 @@ public struct LogseqRootView : View {
     private var didStartLGRenderer = false
     private var didStartLGApplication = false
     private var isLGApplicationReady = false
+    private var didFinishLaunchWork = false
     private var isResumingLGApplication = false
     private var didResumeCurrentActivation = false
     private var refreshedJournalDay: String?
+    private var pendingDiscussionPush: Data?
     private let graphLifecycle: LGGraphLifecycle
     private let platformCommandRouter: LGPlatformCommandRouter
 
@@ -254,12 +297,22 @@ public struct LogseqRootView : View {
             signOut: {
                 await syncCoordinator.cancelBackground()
                 await syncCoordinator.stopForeground()
+                var preference = LGDiscussionPush.shared.preferences
+                if preference.enabled, let token = try? await authentication.apiToken() {
+                    preference.enabled = false
+                    try? await LGDiscussionPush.shared.setPreferences(preference, sessionToken: token)
+                }
                 await authentication.signOut()
                 await store.configureAndSelectGraph(
                     baseURL: LogseqSettingsPolicy.storedBaseURL(),
                     token: "",
                     selectedGraphID: store.snapshot.selectedGraphId
                 )
+            },
+            pushPreference: { value in
+                let token = value.enabled || LGDiscussionPush.shared.preferences.enabled
+                    ? try await authentication.apiToken() : nil
+                try await LGDiscussionPush.shared.setPreferences(value, sessionToken: token)
             },
             openExternalURL: { url in
                 return await UIApplication.shared.open(url)
@@ -344,6 +397,9 @@ public struct LogseqRootView : View {
             platformCommandHandler: platformCommandRouter
         )
         self.lgRuntime = lgRuntime
+        lgRuntime.didSaveOutlinerEditing = { [weak self] in
+            self?.widgetContent.requestBackgroundRefresh()
+        }
         responseRelay.apply = { [weak lgRuntime] response in
             do {
                 try lgRuntime?.applyCoreResponse(response)
@@ -379,19 +435,40 @@ public struct LogseqRootView : View {
     }
 
     public var databasePath: String {
+        Self.localDatabasePath
+    }
+
+    fileprivate nonisolated static var localDatabasePath: String {
         URL.documentsDirectory
             .appendingPathComponent("logseq.sqlite")
             .path
     }
 
+    private static let startupLogger = os.Logger(subsystem: "com.logseq.logseq", category: "startup")
+    private var launchOriginUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+
+    func markStartupOrigin(_ origin: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        launchOriginUptime = origin
+    }
+
+    func logStartupStage(_ stage: String, since stageStart: TimeInterval? = nil) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let sinceLaunchMs = Int(((now - launchOriginUptime) * 1000.0).rounded())
+        if let stageStart {
+            let elapsedMs = Int(((now - stageStart) * 1000.0).rounded())
+            Self.startupLogger.info("LOGSEQ_STARTUP_METRIC stage=\(stage, privacy: .public) elapsed_ms=\(elapsedMs) since_launch_ms=\(sinceLaunchMs)")
+        } else {
+            Self.startupLogger.info("LOGSEQ_STARTUP_METRIC stage=\(stage, privacy: .public) since_launch_ms=\(sinceLaunchMs)")
+        }
+    }
+
     public func startLGRenderer() {
         guard !didStartLGRenderer else { return }
+        let started = ProcessInfo.processInfo.systemUptime
         do {
-            try lgRuntime.start(
-                platformCode: Self.lgPlatformCode,
-                authenticationCode: Self.authenticationCode(authentication.state)
-            )
-            didStartLGRenderer = true
+            // Queue initial host updates before starting LGRuntime so they are
+            // applied synchronously while coalescesCommits is disabled instead
+            // of triggering four separate async patch cycles during first mount.
             try lgRuntime.applyHostUpdate(
                 kind: "graph-loading",
                 payload: !didApplyLocalLaunchResult ? "true" : "false"
@@ -400,18 +477,22 @@ public struct LogseqRootView : View {
                 kind: "settings",
                 payload: try Self.settingsHostPayload()
             )
-            try lgRuntime.applyHostUpdate(
-                kind: "authentication",
-                payload: try authenticationHostPayload()
-            )
             let persistedDraft = UserDefaults.standard.string(
                 forKey: "logseq.composerDraft"
             ) ?? ""
-            let persistedDraftData = try JSONEncoder().encode(persistedDraft)
-            try lgRuntime.applyHostUpdate(
-                kind: "composer-draft",
-                payload: String(data: persistedDraftData, encoding: .utf8) ?? "\"\""
+            if !persistedDraft.isEmpty {
+                let persistedDraftData = try JSONEncoder().encode(persistedDraft)
+                try lgRuntime.applyHostUpdate(
+                    kind: "composer-draft",
+                    payload: String(data: persistedDraftData, encoding: .utf8) ?? "\"\""
+                )
+            }
+            try lgRuntime.start(
+                platformCode: Self.lgPlatformCode,
+                authenticationCode: Self.authenticationCode(authentication.state)
             )
+            didStartLGRenderer = true
+            logStartupStage("renderer.lg_start.done", since: started)
         } catch {
             logger.error("Could not start LG renderer: \(String(describing: error))")
             #if DEBUG
@@ -423,10 +504,18 @@ public struct LogseqRootView : View {
     public func runLGApplication() async {
         guard !didStartLGApplication else { return }
         didStartLGApplication = true
+        logStartupStage("app.run.start")
         startLGRenderer()
-        await waitForAuthenticationRestore()
-        publishAuthenticationState()
+        let opensWidgetBlock = initialWidgetURL != nil
+        // A cached widget target can render while authentication restores.
+        if !opensWidgetBlock {
+            let authStart = ProcessInfo.processInfo.systemUptime
+            await waitForAuthenticationRestore()
+            logStartupStage("app.auth_restore.done", since: authStart)
+            publishAuthenticationState()
+        }
         await waitForLocalLaunchLoad()
+        logStartupStage("app.local_launch.applied")
         if let session = UserDefaults.standard.string(forKey: "logseq.uiSession") {
             do {
                 try lgRuntime.applyHostUpdate(kind: "restore-ui-session", payload: session)
@@ -434,9 +523,31 @@ public struct LogseqRootView : View {
                 logger.error("Could not restore UI session: \(error)")
             }
         }
+        if let url = initialWidgetURL {
+            let opened = await openSharedLink(SharedDeepLink(url), id: UUID().uuidString.lowercased())
+            await lgRuntime.waitForQueuedPatches()
+            initialWidgetURL = nil
+            widgetLaunchPresentation.isOpeningBlock = false
+            if !opened {
+                widgetTaskError = String(localized: "The linked block could not be opened.")
+            }
+        }
         isLGApplicationReady = true
         presentPendingQuickAction()
+        if opensWidgetBlock {
+            await waitForAuthenticationRestore()
+            publishAuthenticationState()
+        }
         await resumeLGApplication()
+        // A successful graph bootstrap loads the sidebar as part of its projection.
+        if !didResumeCurrentActivation, let graphID = store.snapshot.selectedGraphId {
+            let sidebarStart = ProcessInfo.processInfo.systemUptime
+            await store.loadLaunchSidebar(graphID: graphID)
+            logStartupStage("app.load_sidebar.done", since: sidebarStart)
+        }
+        didFinishLaunchWork = true
+        logStartupStage("app.launch_work.done")
+        deliverPendingDiscussionPush()
         await store.runPendingSyncLoop()
     }
 
@@ -471,6 +582,15 @@ public struct LogseqRootView : View {
         isResumingLGApplication = true
         defer { isResumingLGApplication = false }
         let connected = await graphLifecycle.connectStoredGraph()
+        try? lgRuntime.applyHostUpdate(kind: "push-preference", payload: LGDiscussionPush.shared.preferencePayload)
+        if LGDiscussionPush.shared.preferences.enabled {
+            Task {
+                if let token = try? await authentication.apiToken() {
+                    try? await LGDiscussionPush.shared.refresh(sessionToken: token)
+                }
+                try? lgRuntime.applyHostUpdate(kind: "push-preference", payload: LGDiscussionPush.shared.preferencePayload)
+            }
+        }
         do {
             try lgRuntime.applyHostUpdate(kind: "graph-loading", payload: "false")
         } catch {
@@ -486,11 +606,25 @@ public struct LogseqRootView : View {
         }
     }
 
+    public func openDiscussionPush(graphID: String, eventID: String) {
+        guard UUID(uuidString: graphID) != nil, UUID(uuidString: eventID) != nil else { return }
+        pendingDiscussionPush = try? JSONEncoder().encode(["graphId": graphID, "eventId": eventID])
+        deliverPendingDiscussionPush()
+    }
+
+    private func deliverPendingDiscussionPush() {
+        guard didFinishLaunchWork, authentication.state == .signedIn,
+              let pendingDiscussionPush else { return }
+        self.pendingDiscussionPush = nil
+        try? lgRuntime.applyHostUpdate(kind: "open-pushed-discussion",
+            payload: String(decoding: pendingDiscussionPush, as: UTF8.self))
+    }
+
     func refreshLocalJournalDay() async {
         guard isLGApplicationReady, let graphID = store.snapshot.selectedGraphId,
               store.snapshot.isGraphUnlocked != false else { return }
         let day = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970
-        let key = graphID + ":" + String(day)
+        let key = graphID + ":" + TimeZone.current.identifier + ":" + String(day)
         guard refreshedJournalDay != key else { return }
         let response = await LogseqCore.callAsync(LogseqRPCRequest(method: "snapshot", params: LogseqRPCParams(action: nil)))
         do {
@@ -502,6 +636,9 @@ public struct LogseqRootView : View {
     }
 
     public func pauseLGApplication() {
+        if isLGApplicationReady {
+            initialWidgetURLAwaitingDelivery = nil
+        }
         if didApplyLocalLaunchResult {
             do {
                 try lgRuntime.applyHostUpdate(kind: "save-ui-session", payload: "null")
@@ -633,24 +770,25 @@ public struct LogseqRootView : View {
                 )
             )
             configureGraph()
-            guard !graphID.isEmpty,
-                  let catalogData = catalogResponse.data(using: .utf8),
-                  let catalog = try? JSONDecoder().decode(
-                    LogseqRPCResponse.self,
-                    from: catalogData
-                  ) else {
+            let catalog = catalogResponse.data(using: .utf8).flatMap {
+                try? JSONDecoder().decode(LogseqRPCResponse.self, from: $0)
+            }
+            let catalogGraphs = catalog?.result?.graphs ?? []
+            let catalogGraphIDs = catalogGraphs.map(\.id)
+            guard !graphID.isEmpty, catalog != nil else {
                 return LocalLaunchResult(
                     catalogResponse: catalogResponse,
+                    catalogGraphIDs: catalogGraphIDs,
                     graphResponse: nil,
                     isEncrypted: nil
                 )
             }
-            let isEncrypted = catalog.result?.graphs?
-                .first(where: { $0.id == graphID })?.isEncrypted ?? false
-            let graphResponse = openGraph(isEncrypted: isEncrypted, graphName: catalog.result?.graphs?
-                .first(where: { $0.id == graphID })?.name ?? "Graph")
+            let selectedGraph = catalogGraphs.first(where: { $0.id == graphID })
+            let isEncrypted = selectedGraph?.isEncrypted ?? false
+            let graphResponse = openGraph(isEncrypted: isEncrypted, graphName: selectedGraph?.name ?? "Graph")
             return LocalLaunchResult(
                 catalogResponse: catalogResponse,
+                catalogGraphIDs: catalogGraphIDs,
                 graphResponse: graphResponse,
                 isEncrypted: isEncrypted
             )
@@ -667,7 +805,7 @@ public struct LogseqRootView : View {
         guard let result = localLaunchResult,
               !didApplyLocalLaunchResult else { return }
         didApplyLocalLaunchResult = true
-        applyLocalGraphIDsToLG(from: result.catalogResponse)
+        applyLocalGraphIDsToLG(from: result.catalogGraphIDs)
         if let isEncrypted = result.isEncrypted {
             UserDefaults.standard.set(isEncrypted, forKey: "logseq.selectedGraphEncrypted")
         }
@@ -675,7 +813,8 @@ public struct LogseqRootView : View {
             store.applyLaunchResponse(
                 graphResponse,
                 actionName: "openGraph",
-                databasePath: databasePath
+                databasePath: databasePath,
+                loadSidebar: false
             )
         } else {
             store.applyLaunchResponse(
@@ -696,15 +835,12 @@ public struct LogseqRootView : View {
         drainSharedCapturesIfReady()
     }
 
-    private func applyLocalGraphIDsToLG(from catalogResponse: String) {
-        guard let data = catalogResponse.data(using: .utf8),
-              let response = try? JSONDecoder().decode(LogseqRPCResponse.self, from: data)
-        else { return }
-        let graphIDs = (response.result?.graphs ?? []).compactMap { graph in
+    private func applyLocalGraphIDsToLG(from catalogGraphIDs: [String]) {
+        let graphIDs = catalogGraphIDs.filter { graphID in
             LogseqGraphLocalStorage.isDownloaded(
                 databasePath: databasePath,
-                graphID: graph.id
-            ) ? graph.id : nil
+                graphID: graphID
+            )
         }
         guard let payloadData = try? JSONEncoder().encode(graphIDs),
               let payload = String(data: payloadData, encoding: .utf8)
@@ -729,7 +865,22 @@ public struct LogseqRootView : View {
         }
     }
 
+    public func prepareInitialWidgetLink(_ url: URL) {
+        guard !isLGApplicationReady, initialWidgetURL == nil,
+              SharedDeepLink(url).opensWidgetBlock else { return }
+        initialWidgetURL = url
+        initialWidgetURLAwaitingDelivery = url
+        widgetLaunchPresentation.isOpeningBlock = true
+    }
+
     public func acceptSharedCaptureURL(_ url: URL) {
+        prepareInitialWidgetLink(url)
+        // SwiftUI can forward the scene's launch URL after the initial route is visible.
+        if url == initialWidgetURL || url == initialWidgetURLAwaitingDelivery {
+            initialWidgetURLAwaitingDelivery = nil
+            return
+        }
+        // The lock-screen activity brings the existing recording back into view.
         if url.scheme == "logseq", url.host == "audio", presentationCoordinator.attachmentService == .audio {
             return
         }
@@ -769,8 +920,33 @@ public struct LogseqRootView : View {
         drainSharedCapturesIfReady()
     }
 
+    public func setWidgetTaskStatus(
+        graphId: String,
+        uuid: String,
+        expectedStatusUuid: String,
+        statusUuid: String
+    ) async -> Bool {
+        await waitForLocalLaunchLoad()
+        let saved = await store.setWidgetTaskStatus(
+            graphId: graphId, uuid: uuid, expectedStatusUuid: expectedStatusUuid, statusUuid: statusUuid
+        )
+        await widgetContent.refresh()
+        if saved { LogseqBackgroundRefresh.syncNow() }
+        return saved
+    }
+
+    public func refreshRandomBlocksWidget() async {
+        await waitForLocalLaunchLoad()
+        await widgetContent.refresh(forceRandomReload: true)
+    }
+
+    public func resumePendingWidgetRefresh() {
+        widgetContent.protectedDataDidBecomeAvailable()
+    }
+
     private func drainSharedCapturesIfReady() {
-        guard didApplyLocalLaunchResult, sharedCaptureTask == nil else { return }
+        guard didApplyLocalLaunchResult, isLGApplicationReady, !isOpeningInitialWidgetBlock,
+              sharedCaptureTask == nil else { return }
         sharedCaptureTask = Task { [weak self] in
             guard let self else { return }
             await SharedCaptureProcessor.process(inbox: SharedCaptureInbox.shared) { item in
@@ -782,47 +958,79 @@ public struct LogseqRootView : View {
                     guard let payload = item.capturePayload else { return true }
                     return await self.store.captureShared(text: payload.text, title: payload.title, url: payload.url, id: item.id)
                 case .deepLink:
-                    guard var link = item.captureLink else { return true }
-                    link.uuid = item.id
-                    guard let data = try? JSONEncoder().encode(link) else { return false }
-                    let payload = String(decoding: data, as: UTF8.self)
-                    guard await self.store.handleDeepLink(payload) else { return false }
-                    if let graphID = self.store.deepLinkGraphId {
-                        let opened = await self.graphLifecycle.execute(LGEffect(id: 0, kind: "open-graph", text: graphID))
-                        guard opened.succeeded, await self.store.handleDeepLink(payload), self.store.deepLinkGraphId == nil else { return false }
-                    }
-                    if let uuid = self.store.deepLinkNodeUuid {
-                        guard let encoded = try? JSONEncoder().encode(uuid) else { return false }
-                        do { try self.lgRuntime.applyHostUpdate(kind: "open-node", payload: String(decoding: encoded, as: UTF8.self)) }
-                        catch { return false }
-                    }
-                    if let action = self.store.deepLinkQuickAction {
-                        self.pendingQuickAction = action
-                        self.presentPendingQuickAction()
-                    }
-                    return true
+                    guard let link = item.captureLink else { return true }
+                    return await self.openSharedLink(link, id: item.id)
                 case .asset:
                     guard let asset = item.captureAsset else { return true }
                     guard let graphID = self.store.snapshot.selectedGraphId, !graphID.isEmpty else { return false }
-                    let graphDirectory = LogseqGraphLocalStorage.directoryURL(
-                        databasePath: self.databasePath, graphID: graphID
-                    )
-                    guard let imported = try? SharedCaptureAssetImporter.importAsset(
-                        asset,
-                        sharedDirectory: SharedCaptureStorage.sharedDirectory,
-                        documentsDirectory: graphDirectory
-                    ) else { return false }
-                    return await self.store.captureSharedAsset(
-                        id: item.id,
-                        title: imported.title,
-                        assetType: imported.assetType,
-                        assetSize: imported.size,
-                        assetChecksum: imported.checksum,
-                        localPath: imported.localPath
-                    )
+                    return await self.captureSharedAsset(asset, id: item.id, graphID: graphID)
                 }
             }
             self.sharedCaptureTask = nil
+        }
+    }
+
+    private func captureSharedAsset(
+        _ asset: SharedCaptureAsset, id: String, graphID: String
+    ) async -> Bool {
+        let graphDirectory = LogseqGraphLocalStorage.directoryURL(databasePath: databasePath, graphID: graphID)
+        guard let imported = try? SharedCaptureAssetImporter.importAsset(
+            asset,
+            sharedDirectory: SharedCaptureStorage.sharedDirectory,
+            documentsDirectory: graphDirectory
+        ) else { return false }
+        let file = graphDirectory.appendingPathComponent(imported.localPath)
+        let dimensions = AssetPresentationPolicy.kind(assetType: imported.assetType, localPath: file.path) == .image
+            ? LGImageDimensions.read(at: file) : nil
+        return await store.captureSharedAsset(
+            id: id,
+            title: imported.title,
+            assetType: imported.assetType,
+            assetSize: imported.size,
+            assetChecksum: imported.checksum,
+            localPath: imported.localPath,
+            imageDimensions: dimensions,
+            graphID: graphID
+        )
+    }
+
+    private func openSharedLink(_ original: SharedDeepLink, id: String) async -> Bool {
+        var link = original
+        link.uuid = id
+        guard let data = try? JSONEncoder().encode(link) else { return false }
+        let payload = String(decoding: data, as: UTF8.self)
+        guard await store.handleDeepLink(payload) else {
+            return acknowledgeRejectedWidgetLink(link.opensWidgetBlock)
+        }
+        if let graphID = store.deepLinkGraphId {
+            if isOpeningInitialWidgetBlock { await waitForAuthenticationRestore() }
+            let opened = await graphLifecycle.execute(LGEffect(id: 0, kind: "open-graph", text: graphID))
+            guard opened.succeeded else { return false }
+            guard await store.handleDeepLink(payload) else {
+                return acknowledgeRejectedWidgetLink(link.opensWidgetBlock)
+            }
+            guard store.deepLinkGraphId == nil else { return false }
+        }
+        if let uuid = store.deepLinkNodeUuid {
+            guard let encoded = try? JSONEncoder().encode(uuid) else { return false }
+            do { try lgRuntime.applyHostUpdate(kind: "open-node", payload: String(decoding: encoded, as: UTF8.self)) }
+            catch { return false }
+        }
+        if let action = store.deepLinkQuickAction {
+            pendingQuickAction = action
+            presentPendingQuickAction()
+        }
+        return true
+    }
+
+    private func acknowledgeRejectedWidgetLink(_ isWidgetLink: Bool) -> Bool {
+        guard isWidgetLink, let error = store.lastError else { return false }
+        switch error.code {
+        case "invalid_deep_link", "outliner_effect_failed", "outliner_command_failed":
+            widgetTaskError = error.message
+            return true
+        default:
+            return false
         }
     }
 
@@ -864,8 +1072,17 @@ public struct LogseqRootView : View {
     }
 
     public func runExclusiveBackgroundSync() async -> Bool {
-        await syncCoordinator.runBackground {
-            await LogseqLogseqRuntime.shared.syncFromStoredConnection()
+        await syncCoordinator.runBackground { [self] in
+            await waitForLocalLaunchLoad()
+            guard !Task.isCancelled else { return false }
+            widgetContent.requestBackgroundRefresh()
+            let synced = await syncFromStoredConnection()
+            guard !Task.isCancelled else { return false }
+            // The persisted projection can change without a new server cursor.
+            // The core reuses the widget snapshot if its database is unchanged.
+            widgetContent.requestBackgroundRefresh()
+            await widgetContent.waitForPendingRefresh()
+            return synced
         }
     }
 
@@ -892,6 +1109,111 @@ struct LogseqCognitoConfiguration: Decodable {
             )
         }
         return configuration
+    }
+}
+
+@MainActor public enum LogseqJournalShortcutCapture {
+    public struct Graph: Decodable, Identifiable, Sendable {
+        public let id: String
+        public let name: String
+    }
+
+    private struct Response<Value: Decodable>: Decodable {
+        let ok: Bool
+        let result: Value?
+    }
+
+    private static let lastGraphKey = "logseq.lastShortcutCaptureGraphId"
+    private static let selectedGraphKey = "logseq.selectedGraphId"
+
+    public static func availableGraphs() async -> [Graph] {
+        let catalogPath = LogseqLogseqRuntime.localDatabasePath
+        let response = await call("shortcutGraphs", ["catalogPath": catalogPath])
+        let graphs = (try? JSONDecoder().decode(Response<[Graph]>.self, from: response))?.result ?? []
+        return graphs.filter { LogseqGraphLocalStorage.isDownloaded(databasePath: catalogPath, graphID: $0.id) }
+    }
+
+    public static func defaultGraph(in graphs: [Graph]) -> Graph? {
+        let defaults = UserDefaults.standard
+        for key in [lastGraphKey, selectedGraphKey] {
+            if let id = defaults.string(forKey: key), let graph = graphs.first(where: { $0.id == id }) {
+                return graph
+            }
+        }
+        return graphs.count == 1 ? graphs.first : nil
+    }
+
+    public static func captureText(_ text: String, task: Bool, graphID: String?) async -> Bool {
+        await capture("captureLocalShortcutText", graphID: graphID, fields: ["text": text, "task": task])
+    }
+
+    #if os(iOS)
+    public static func openCamera(graphID: String?) async -> Bool {
+        guard let target = await targetGraph(graphID) else { return false }
+        let coordinator = LogseqLogseqRuntime.shared.presentationCoordinator
+        guard coordinator.shortcutCameraGraph == nil else { return false }
+        coordinator.shortcutCameraGraph = target
+        return true
+    }
+    #endif
+
+    public static func capturePhoto(
+        _ data: Data, title: String, contentType: String, graphID: String?
+    ) async -> Bool {
+        let directory = SharedCaptureStorage.sharedDirectory
+        guard let asset = try? SharedCaptureAssetStager.stage(
+            data: data, title: title, contentType: contentType, sharedDirectory: directory
+        ) else { return false }
+        let file = directory.appendingPathComponent(asset.stagedFileName)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var fields: [String: Any] = [
+            "title": asset.title, "assetType": asset.assetType, "assetSize": asset.size,
+            "assetChecksum": asset.checksum, "localPath": file.path
+        ]
+        if let dimensions = LGImageDimensions.read(at: file) {
+            fields["imageDimensions"] = ["width": dimensions.width, "height": dimensions.height]
+        }
+        return await capture("captureLocalShortcutPhoto", graphID: graphID, fields: fields)
+    }
+
+    private static func targetGraph(_ graphID: String?) async -> Graph? {
+        let graphs = await availableGraphs()
+        if let graphID {
+            return graphs.first { $0.id == graphID }
+        }
+        return defaultGraph(in: graphs)
+    }
+
+    private static func capture(_ action: String, graphID: String?, fields: [String: Any]) async -> Bool {
+        guard let target = await targetGraph(graphID) else { return false }
+        let catalogPath = LogseqLogseqRuntime.localDatabasePath
+        let directory = LogseqGraphLocalStorage.directoryURL(
+            databasePath: catalogPath, graphID: target.id, graphName: target.name
+        )
+        var payload = fields
+        payload["uuid"] = UUID().uuidString.lowercased()
+        payload["graphId"] = target.id
+        payload["catalogPath"] = catalogPath
+        payload["baseUrl"] = LogseqSettingsPolicy.storedBaseURL()
+        payload["token"] = try? CognitoTokenStore().load()?.idToken
+        payload["activePath"] = directory.appendingPathComponent("graph.sqlite").path
+        payload["checkpointPath"] = directory.appendingPathComponent("sync.checkpoint").path
+        let response = await call(action, payload)
+        struct Outcome: Decodable { let ok: Bool }
+        guard (try? JSONDecoder().decode(Outcome.self, from: response))?.ok == true else { return false }
+        let defaults = UserDefaults.standard
+        defaults.set(target.id, forKey: lastGraphKey)
+        if target.id == defaults.string(forKey: selectedGraphKey) { LogseqBackgroundRefresh.syncNow() }
+        return true
+    }
+
+    private static func call(_ action: String, _ fields: [String: Any]) async -> Data {
+        guard let data = try? JSONSerialization.data(withJSONObject: fields) else { return Data() }
+        let response = await LogseqCore.callAsync(LogseqRPCRequest(
+            method: "dispatch",
+            params: LogseqRPCParams(action: action, payload: String(decoding: data, as: UTF8.self))
+        ))
+        return Data(response.utf8)
     }
 }
 
@@ -997,14 +1319,25 @@ public final class LogseqAppDelegate : Sendable {
     }
 
     @MainActor public func onInit() {
+        let initStart = ProcessInfo.processInfo.systemUptime
+        LogseqCore.shared.warmUp()
         #if os(iOS)
         LogseqCrashReporting.start()
-        RecordingLiveActivity.dismissStaleActivities()
+        Task { @MainActor in
+            RecordingLiveActivity.dismissStaleActivities()
+        }
         #endif
         let runtime = LogseqLogseqRuntime.shared
+        runtime.markStartupOrigin(initStart)
+        runtime.logStartupStage("init.crash_and_runtime.done", since: initStart)
+        let localStart = ProcessInfo.processInfo.systemUptime
         runtime.startLocalLaunchLoad()
+        runtime.logStartupStage("init.local_launch_load.done", since: localStart)
         runtime.startAuthenticationRestore()
+        let rendererStart = ProcessInfo.processInfo.systemUptime
         runtime.startLGRenderer()
+        runtime.logStartupStage("init.start_lg_renderer.done", since: rendererStart)
+        runtime.logStartupStage("init.total.done", since: initStart)
         logger.debug("onInit")
     }
 

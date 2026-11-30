@@ -73,6 +73,10 @@ type host_options =
   { configure_identity : (string -> unit) option
   ; storage : Datascript.storage option
   ; outliner_projection_limit : int option
+  ; show_journal_tasks : (unit -> bool) option
+  ; all_tasks_request : (unit -> Journal_task_dates.all_request) option
+  ; task_lookback : (unit -> Journal_task_dates.lookback) option
+  ; show_notifications : (unit -> bool) option
   ; open_graph : (string -> (unit, string) result) option
   ; close_graph : (string -> (unit, string) result) option
   ; import_snapshot : (string -> (unit, string) result) option
@@ -95,7 +99,7 @@ type host_options =
   ; graph_normalize_titles :
       (string -> string list -> string list * (string * string) list) option
   ; graph_search : (string -> Search_index.indexed_search_hit list) option
-  ; graph_search_page : (offset:int -> limit:int -> string -> Search_index.indexed_search_hit list * bool) option
+  ; graph_search_page : (?journal_day:int -> offset:int -> limit:int -> string -> Search_index.indexed_search_hit list * bool) option
   ; graph_maintain_search_index : (string -> bool) option
   ; graph_due_flashcards : (int -> Flashcards.due_card list) option
   ; graph_review_flashcard :
@@ -116,6 +120,7 @@ type host_options =
   ; encrypt_title : (string -> string -> (string, string) result) option
   ; import_asset_file : string -> string -> (string, string) result
   ; resolve_asset_path : string -> string
+  ; locate_asset_path : string -> string
   ; decrypt_asset : (string -> string -> (string, string) result) option
   ; encrypt_asset_file :
       (string -> string -> (string * int, string) result) option
@@ -154,6 +159,7 @@ type session_state =
   ; search_result_pages : Search_index.indexed_search_hit list list
   ; search_result_count : int
   ; search_query : string
+  ; search_journal_day : int option
   ; sync_transport : Sync_driver.t
   ; sync_connected : bool
   ; pending_sync : pending_sync option
@@ -177,7 +183,12 @@ type session =
   ; reference_cache : (string, Cache_model.block list) Hashtbl.t
   ; reference_collapsed : (string option * string, bool) Hashtbl.t
   ; result_view_cache : Result_view.cache
+  ; discussion : (string * string) option ref
+  ; collaboration_inbox : (Datascript.db * string * Yojson.Basic.t list) option ref
   ; pdf_workspace : (string * string * Datascript.db) option ref
+  ; widget_snapshot : (string * Datascript.db * string) option ref
+  ; widget_random_sample : (string * int * int list) option ref
+  ; journal_tasks : Journal_task_dates.cache
   ; reference_generation : (string option * int option * int) option ref
   }
 
@@ -190,6 +201,6 @@ val fresh_squuid : unit -> string
 val projection_server_t : session -> int option
 val submission_server_t : session -> int option
 val record_accepted_server_t : session -> int -> unit
-val create_session : host_options -> session
+val create_session : ?journal_tasks:Journal_task_dates.cache -> host_options -> session
 val empty_sidebar : Graph_read.sidebar_pages
 val transport_operation_block : transport_operation -> Cache_model.block

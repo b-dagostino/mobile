@@ -4,11 +4,15 @@ type sync_state =
   | SyncedState
   | FailedState of string
 
+val sync_error_is_offline : string -> bool
+
 type navigation_route =
   | NodeRoute of string
 
 type primary_destination =
   | JournalsDestination
+  | TasksDestination
+  | NotificationsDestination
   | FlashcardsDestination
   | GraphsDestination
 
@@ -27,9 +31,29 @@ type asset_preview =
 type sidebar_page =
   { uuid : string
   ; title : string
+  ; page_journal_day : int option
   }
 
 type node_deletion = PageToDelete of sidebar_page | BlockToDelete of sidebar_page
+
+type tasks_tab = TasksToday | TasksUpcoming | TasksAll
+type push_preferences = { enabled : bool; comments : bool; reactions : bool }
+type task_sort = ScheduledDate | DeadlineDate | PageOrder
+type task_page_sort = PageName | PageUpdated | PageCreated
+
+type tasks_view =
+  { tab : tasks_tab
+  ; group_by_page : bool
+  ; sort_tasks : task_sort
+  ; sort_pages : task_page_sort
+  ; compact : bool
+  ; show_completed : bool
+  ; show_past : bool
+  ; lookback : Journal_task_dates.lookback
+  }
+
+val default_tasks_view : tasks_view
+val tasks_view_section : tasks_tab -> string
 
 type ui_session =
   { graph_id : string option
@@ -44,6 +68,10 @@ type ui_session =
   ; selected_page_id : string option
   ; settings_open : bool
   ; recent_graph_ids : string list
+  ; notifications_recent_only : bool
+  ; read_notifications : (string * string list) list
+  ; recent_reactions : (string * string list) list
+  ; tasks_view : tasks_view option
   }
 
 type graph =
@@ -113,6 +141,7 @@ type flashcard =
 type search_hit =
   { hit_uuid : string
   ; hit_title : string
+  ; hit_journal_day : int option
   ; breadcrumb : string
   ; breadcrumbs : sidebar_page list
   ; is_page : bool
@@ -155,6 +184,7 @@ type sidebar_projection =
   { favorites : sidebar_page list
   ; recent_pages : sidebar_page list
   ; selected_page : sidebar_page option
+  ; selected_page_journal_day : int option
   ; selected_page_is_tag : bool
   ; selected_page_is_property : bool
   ; result_views_json : string
@@ -175,6 +205,7 @@ type journal_section_marker =
 type outliner_editing =
   { editing_uuid : string
   ; editing_title : string
+  ; editing_is_task : bool option
   ; caret_utf16_offset : int
   }
 
@@ -201,6 +232,7 @@ type outliner_autocomplete_candidate =
 type node_projection =
   { node_uuid : string
   ; node_page_uuid : string
+  ; node_journal_day : int option
   ; node_title : string
   ; node_breadcrumbs : sidebar_page list
   ; node_scroll_target : string option
@@ -216,6 +248,7 @@ type node_projection =
   ; node_outliner_autocomplete_candidates :
       outliner_autocomplete_candidate list
   ; node_outliner_selected_block_ids : string list
+  ; node_outliner_selected_task_block_ids : string list
   }
 
 type outline_row_splice =
@@ -228,6 +261,7 @@ type outline_row_splice =
 
 type core_projection =
   { tag_choices_update : sidebar_page list option
+  ; reference_candidates_update : (string * outliner_autocomplete_candidate list) option
   ; graph_name : string option
   ; selected_graph_id : string option
   ; journal_title_format : string option
@@ -248,23 +282,29 @@ type core_projection =
   ; is_pending_sync_patch : bool
   ; is_pending_sync_projection : bool
   ; is_graph_catalog_patch : bool
+  ; is_graph_snapshot_recovery : bool
   ; projection_search_query : string
   ; search_offset : int
   ; search_has_more : bool
   ; search_results : search_hit list
   ; reference_update : (string * outline_row list) option
+  ; collaboration_update : Yojson.Basic.t option
+  ; is_collaboration_patch : bool
   ; pdf_update : string option
   ; is_pdf_patch : bool
+  ; widget_block_uuid : string option
   ; query_update : (string * string) option
   ; pending_reference_uuid : string option
   ; node_routes : node_projection list
   ; empty_journals : (sidebar_page * int) list
+  ; journal_tasks : Yojson.Basic.t
   ; journal_outliner_rows : outline_row list
   ; projection_outliner_editing : outliner_editing option
   ; projection_outliner_autocomplete : outliner_autocomplete option
   ; projection_outliner_autocomplete_candidates :
       outliner_autocomplete_candidate list
   ; projection_outliner_selected_block_ids : string list
+  ; projection_outliner_selected_task_block_ids : string list
   ; outliner_rows : outline_row list
   ; has_older_journals : bool
   ; is_outliner_patch : bool
@@ -279,9 +319,13 @@ type composer_submission =
   ; capture_status : task_status option
   ; capture_tags : sidebar_page list
   ; capture_graph_id : string option
+  ; capture_dates : (string * int) list
   }
 
 type logseq_effect =
+  | PresentAccountProfileEffect of int
+  | PushPreferenceEffect of int * push_preferences
+  | CollaborationEffect of int * string
   | PdfAnnotationEffect of int * string
   | ResultViewEffect of int * string * string
   | NodePropertyEffect of int * string * string
@@ -289,6 +333,7 @@ type logseq_effect =
   | LoadResultRowsEffect of int * string * string
   | SetJournalTitleFormatEffect of int * string
   | LoadComposerTagsEffect of int * string option
+  | LoadComposerReferencesEffect of int * string
   | SendTaggedCaptureEffect of int * composer_submission
   | SendCaptureEffect of int * string
   | SendAssetEffect of int * composer_asset * sidebar_page list * string option
@@ -315,6 +360,7 @@ type logseq_effect =
   | EditorOutlinerEventEffect of int * string
   | PasteOutlinerTextEffect of int * string * string * int
   | ChangeOutlinerTextEffect of int * string * string * int
+  | ComposeOutlinerTextEffect of int * string * string * int
   | ReturnOutlinerEditorEffect of int * string * string * int
   | BackspaceOutlinerEditorEffect of int * string * string * int
   | MoveOutlinerCaretEffect of int * string * int
@@ -352,6 +398,14 @@ type logseq_effect =
   | SignInEffect of int * string
   | SignOutEffect of int
 
+type task_date_editor =
+  { task_date_key : string
+  ; task_date_graph : string
+  ; task_date_targets : string list
+  ; task_date_editing : string option
+  ; task_date_field : string
+  }
+
 type logseq_model =
   { selected_graph : string option
   ; selected_graph_id : string option
@@ -376,12 +430,16 @@ type logseq_model =
   ; pending_sync_error : string option
   ; sync_details_open : bool
   ; destination : primary_destination
+  ; home_scroll_request : int
+  ; tasks_view : tasks_view
+  ; tasks_selection_mode : bool
   ; sidebar_open : bool
   ; viewport_width : int
   ; graph_menu_open : bool
   ; favorites : sidebar_page list
   ; recent_pages : sidebar_page list
   ; selected_page : sidebar_page option
+  ; selected_page_journal_day : int option
   ; selected_page_is_tag : bool
   ; selected_page_is_property : bool
   ; selected_page_ready : bool
@@ -392,6 +450,7 @@ type logseq_model =
   ; task_statuses : task_status list
   ; task_priorities : task_status list
   ; selected_task_status : task_status option
+  ; composer_task_defaulted : bool
   ; flashcards : flashcard list
   ; flashcard_decks_json : string
   ; flashcard_cloze_revealed : bool
@@ -407,7 +466,6 @@ type logseq_model =
   ; pending_sign_out : bool
   ; connection_menu_open : bool
   ; settings_open : bool
-  ; settings_tabs_open : bool
   ; runtime_log_open : bool
   ; appearance : string
   ; dark_theme : string
@@ -420,7 +478,6 @@ type logseq_model =
   ; community_links : settings_community_link list
   ; spell_check : bool
   ; auto_correction : bool
-  ; sidebar_tabs : string list
   ; base_url : string
   ; base_url_draft : string
   ; version : string
@@ -440,11 +497,15 @@ type logseq_model =
   ; node_routes : node_projection list
   ; navigation_root_rows : outline_row list
   ; empty_journals : (sidebar_page * int) list
+  ; journal_tasks : Yojson.Basic.t
+  ; journal_task_disclosures : (int * string list) Lui_protocol.String_map.t
+  ; task_date_editor : task_date_editor option
   ; journal_outliner_rows : outline_row list
   ; outliner_rows : outline_row list
   ; outliner_selected_block_ids : string list
+  ; outliner_selected_task_block_ids : string list
   ; outliner_editing : outliner_editing option
-  ; outliner_edit_scope : string option
+  ; outliner_edit_scope : (string * string) option
   ; outliner_selection_revision : int
   ; outliner_autocomplete : outliner_autocomplete option
   ; outliner_autocomplete_candidates : outliner_autocomplete_candidate list
@@ -458,6 +519,11 @@ type logseq_model =
   ; composer_tags_loading : bool
   ; composer_assets : composer_asset list
   ; composer_autofocus : bool
+  ; composer_task_dates : (string * int) list
+  ; composer_task_date_field : string option
+  ; composer_reference_query : string option
+  ; composer_reference_candidates : outliner_autocomplete_candidate list
+  ; composer_reference_caret : int option
   ; capture_confirmation : int option
   ; pending_effects : logseq_effect list
   ; in_flight_effects : logseq_effect list
@@ -472,6 +538,20 @@ type logseq_model =
   ; app_navigation_previews : node_projection list
   ; app_navigation_path : navigation_route list
   ; search_navigation_path : navigation_route list
+  ; collaboration : Yojson.Basic.t
+  ; push_preferences : push_preferences
+  ; push_error : string option
+  ; pending_push_route : (string * string) option
+  ; reaction_picker : (string * string list) option
+  ; discussion_target : string option
+  ; discussion_composition : (string list * string option) option
+  ; expanded_discussions : string list
+  ; discussion_draft : string
+  ; saved_discussion_drafts : ((string list * string option) * string) list
+  ; discussion_error : string option
+  ; notifications_recent_only : bool
+  ; read_notifications : (string * string list) list
+  ; recent_reactions : (string * string list) list
   ; pdf_workspace : string option
   ; asset_preview : asset_preview option
   }
@@ -481,6 +561,11 @@ type logseq_action =
   | PdfWorkspaceEvent of string
   | SubmitResultView of string * string
   | SubmitNodeProperty of string * string
+  | RetryJournalTasks
+  | ToggleJournalTaskSection of string
+  | OpenSelectedTaskDate of string
+  | OpenBlockTaskDate of string * string
+  | CloseTaskDates
   | LoadPropertyValues of string * string
   | ReceivePropertyValues of string * string
   | LoadResultRows of string * string
@@ -502,18 +587,21 @@ type logseq_action =
   | PasteOutlinerContent of string * string
   | PasteOutlinerText of string * string * int
   | ChangeOutlinerText of string * string * int
+  | ComposeOutlinerText of string * string * int
   | ReturnOutlinerEditor of string * string * int
   | BackspaceOutlinerEditor of string * string * int
   | MoveOutlinerCaret of string * int
   | ToggleOutlinerCollapsed of string
   | ToggleReferenceCollapsed of string * bool
   | LongPressOutlinerBlock of string
+  | ToggleOutlinerSelection of string
+  | PerformOutlinerBlockAction of string * string
   | BeginOutlinerDrag of string
   | DropOutlinerBlocks of string * string
   | ConfirmOutlinerDelete
   | PerformOutlinerToolbarAction of string
   | ChooseOutlinerAutocomplete of string
-  | OpenOutlinerAsset of string
+  | OpenOutlinerAsset of outline_row
   | DismissAssetPreview
   | DismissCaptureConfirmation of int
   | CloseSearch
@@ -541,6 +629,12 @@ type logseq_action =
   | OpenTaskStatusPicker
   | CloseTaskStatusPicker
   | ChooseTaskStatus of string
+  | ToggleComposerTodo
+  | OpenComposerTaskDate of string
+  | CloseComposerTaskDate
+  | SetComposerTaskDate of string * int option
+  | ChooseComposerReference of string
+  | DismissComposerReference
   | ClearTaskStatus
   | RequestAppNode of string
   | ResolveAppNode of string * bool
@@ -560,6 +654,27 @@ type logseq_action =
   | SelectSidebarPage of string
   | OpenQuickAction of string
   | ShowJournals
+  | ScrollHomeToTop
+  | ShowTasks
+  | SetTasksView of tasks_view
+  | SelectTasks
+  | ShowNotifications
+  | ToggleRecentNotifications
+  | SetPushPreference of push_preferences
+  | ApplyPushPreference of push_preferences
+  | OpenPushedDiscussion of string * string
+  | OpenDiscussion of string
+  | ComposeDiscussion of string list * string option
+  | ToggleInlineComments of string
+  | CloseDiscussion
+  | EditDiscussionDraft of string
+  | PostDiscussionComment
+  | OpenReactionPicker of string * string list
+  | CloseReactionPicker
+  | ChooseDiscussionReaction of string * string
+  | ToggleDiscussionReaction of string * string
+  | ReadNotification of string
+  | ReadAllNotifications
   | ShowFlashcards
   | FlashcardDeckAction of string
   | ShowGraphs
@@ -595,12 +710,12 @@ type logseq_action =
   | CloseSyncDetails
   | SyncNow
   | SetOutlinerTaskStatus of string * string
+  | SetSelectedOutlinerTaskStatus of string
   | SetOutlinerTaskPriority of string * string
   | OpenJournalCalendar
   | OpenSettings
+  | ResumeSettings
   | DismissSettings
-  | OpenSettingsTabs
-  | BackSettings
   | OpenSettingsAppearanceMenu
   | CloseSettingsAppearanceMenu
   | ChangeAppearance of string
@@ -613,8 +728,6 @@ type logseq_action =
   | ChooseJournalTitleFormat of string
   | ToggleSpellCheck of bool
   | ToggleAutoCorrection of bool
-  | ToggleSidebarTab of string
-  | MoveSidebarTab of string * int
   | ChangeBaseURL of string
   | ApplySettings
   | ExportGraphDatabase
@@ -627,6 +740,7 @@ type logseq_action =
   | ApplyRuntimeLog of runtime_log_record list * runtime_log_record option
   | RefreshRuntimeLog
   | CopyRuntimeLog
+  | OpenAccountProfile
   | RequestSignOut
   | CancelSignOut
   | SignOut
@@ -707,11 +821,10 @@ val available_task_statuses : task_status list -> task_status list
 val string_vector_contains_ : string list -> string -> bool
 val graph_local_ : logseq_model -> string -> bool
 val remove_string : string list -> string -> string list
-val required_sidebar_tab_ : string -> bool
-val valid_sidebar_tab_ : string -> bool
-val normalize_sidebar_tabs : string list -> string list
-val toggle_sidebar_tab : string list -> string -> string list
-val move_sidebar_tab : string list -> string -> int -> string list
+val journal_task_disclosed_groups : logseq_model -> string list
+val task_group_toggle_allowed : logseq_model -> string -> bool
+val journal_task_retry_available_ : logseq_model -> bool
+val outliner_task_selection_ : logseq_model -> bool
 val bounded_url_delimiter : int -> int -> int
 val string_index_of_opt : string -> string -> int
 val valid_base_url_ : string -> bool
@@ -758,3 +871,12 @@ val graph_creation_password_invalid_ : logseq_model -> bool
 val wide_content_breakpoint : int
 
 val composer_tag_selection : sidebar_page list -> Yojson.Basic.t
+
+val collaboration_field : string -> Yojson.Basic.t -> Yojson.Basic.t
+val collaboration_string : string -> Yojson.Basic.t -> string
+val recent_reaction_ids : logseq_model -> string list
+val notification_items : logseq_model -> Yojson.Basic.t list
+val notification_count : logseq_model -> int
+val saving_push_preferences : logseq_model -> bool
+val notification_read : logseq_model -> string -> bool
+val posting_comment : logseq_model -> bool

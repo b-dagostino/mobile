@@ -33,7 +33,10 @@ val buildAndroidNativeCore = tasks.register("buildAndroidNativeCore") {
         "src/main/cpp/logseq_jni.c",
     )
     inputs.dir(File(repoRoot, "shared"))
-    inputs.files(File(repoRoot, "scripts/build-android-native.sh"))
+    inputs.files(
+        File(repoRoot, "scripts/build-android-native.sh"),
+        File(repoRoot, "scripts/build-android-sqlite.sh"),
+    )
     outputs.file(nativeLibrary)
     doLast {
         val output = providers.exec {
@@ -56,7 +59,7 @@ val sentryUpload = providers.environmentVariable("SENTRY_AUTH_TOKEN").map(String
 sentry {
     org.set("logseq")
     projectName.set("logseq-android")
-    ignoredBuildTypes.set(setOf("debug", "profile"))
+    ignoredBuildTypes.set(setOf("debug", "profile", "benchmark"))
     autoInstallation.enabled.set(false)
     tracingInstrumentation.enabled.set(false)
     includeDependenciesReport.set(false)
@@ -84,6 +87,16 @@ android {
         buildConfigField("String", "GIT_REVISION", "\"${buildRevision.get()}\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "SENTRY_DEBUG", sentryDebug.get().toString())
+        val firebaseResources = mapOf(
+            "google_app_id" to "LOGSEQ_ANDROID_FIREBASE_APP_ID",
+            "google_api_key" to "LOGSEQ_ANDROID_FIREBASE_API_KEY",
+            "gcm_defaultSenderId" to "LOGSEQ_ANDROID_FIREBASE_SENDER_ID",
+            "project_id" to "LOGSEQ_ANDROID_FIREBASE_PROJECT_ID",
+        ).mapValues { (_, variable) -> providers.environmentVariable(variable).getOrElse("") }
+        if (firebaseResources.values.any(String::isNotEmpty)) {
+            check(firebaseResources.values.all(String::isNotEmpty)) { "Provide all four Firebase app configuration values" }
+            firebaseResources.forEach { (key, value) -> resValue("string", key, value) }
+        }
         // The JNI shim and prebuilt OCaml core must use the same ABI. Shipping
         // a shim for an unbuilt ABI lets installation succeed but startup fail.
         ndk {
@@ -98,6 +111,16 @@ android {
                 enable = true
             }
         }
+        // Release code without R8, so :baselineprofile records unobfuscated
+        // names for src/main/baseline-prof.txt.
+        create("benchmark") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+            optimization {
+                enable = false
+            }
+        }
         // E2E variant: debuggable like the previous profile APK the Maestro
         // flows install via scripts/test-android-e2e.sh.
         create("profile") {
@@ -109,6 +132,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        resValues = true
     }
 
     packaging {
@@ -175,7 +199,10 @@ dependencies {
     implementation("androidx.pdf:pdf-compose:1.0.0-beta01")
     implementation("androidx.pdf:pdf-document-service:1.0.0-beta01")
     implementation("com.google.mlkit:genai-speech-recognition:1.0.0-alpha1")
+    implementation("com.google.firebase:firebase-messaging:25.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+    // Installs src/main/baseline-prof.txt on sideloaded and Play installs.
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("ru.noties:jlatexmath-android:0.2.0")
 

@@ -285,6 +285,11 @@ let assets_are_stored_inside_the_open_graph () =
     Unix.mkdir legacy 0o700;
     ignore (Asset_files.write_file (Filename.concat legacy "legacy.png") "old-image");
     let graph = host.Mobile_session.database.Mobile_database.graph in
+    check_eq ~msg:"projection lookup reads the legacy image in place"
+      (Mobile_graph.resolve_asset_path ~migrate:false graph "Assets/legacy.png")
+      (Filename.concat legacy "legacy.png");
+    check ~msg:"projection lookup does not migrate file contents"
+      (not (Sys.file_exists (Filename.concat directory "Assets/legacy.png")));
     check_eq ~msg:"old upload references migrate to this graph"
       (Mobile_graph.resolve_asset_path graph "Assets/legacy.png")
       (Filename.concat directory "Assets/legacy.png");
@@ -352,6 +357,44 @@ let with_favorite_graphs f =
         "ok", `Bool true; "url", `String "snapshot"; "t", `Int 12;
         "schema-version", `String "1"; "row-count", `Int (List.length rows)]))] in
     f host call fields cache download)
+
+let shortcut_captures_without_an_open_graph () =
+  with_favorite_graphs (fun host call fields _ _ ->
+    let module Ds = Datascript in
+    let graph = host.Mobile_session.database.Mobile_database.graph in
+    check_eq !(graph.current) None;
+    let graph_fields = fields "graph-b" in
+    let path name = List.assoc name graph_fields |> Yojson.Basic.Util.to_string in
+    let active = path "activePath" in
+    Graph_sqlite.prepare_staging active;
+    ignore (Ds.store (Graph_bootstrap.install_canonical_entities
+      (Ds.parse_tx_data_string Graph_bootstrap_data.transaction_edn
+       |> List.map Graph_bootstrap.normalize_scalar_maps) (Graph_store.storage active)));
+    (match Sync_checkpoint.save_checkpoint_atomic (path "checkpointPath")
+       (Sync_checkpoint.create "graph-b" "1" 12) with
+     | Ok () -> () | Error message -> fail message);
+    let uuid = "00000000-0000-4000-8000-000000000311" in
+    let alice = "00000000-0000-4000-8000-000000000001" in
+    let token = "header.eyJzdWIiOiAiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwgImNvZ25pdG86dXNlcm5hbWUiOiAiQWxpY2UiLCAiZW1haWwiOiAiYWxpY2VAZXhhbXBsZS5jb20ifQ.signature" in
+    ignore (call "captureLocalShortcutText" (graph_fields @ [
+      "catalogPath", `String (Filename.concat (Filename.dirname active) "catalog.sqlite");
+      "baseUrl", `String "https://example.com";
+      "token", `String token;
+      "uuid", `String uuid;
+      "text", `String "Captured from Shortcuts";
+    ]));
+    check_eq ~msg:"capture leaves the app graph closed" !(graph.current) None;
+    ignore (call "configure" ["graphId", `String "graph-b"; "baseUrl", `String "https://example.com";
+      "token", `String ""]);
+    ignore (call "openGraph" graph_fields);
+    let db = Option.get (Mobile_graph.projected_db graph) in
+    let eid = Option.get (Ds.entid db "block/uuid" (Ds.Uuid uuid)) in
+    let block = Option.get (Graph_read.block (fun value -> Ok value) db eid) in
+    check_eq block.title "Captured from Shortcuts";
+    let authors = Graph_read.ref_eids db eid "logseq.property/created-by-ref" in
+    check_eq ~msg:"capture retains its author after reopening without a token"
+      (List.map (fun author -> Graph_read.value db author "block/uuid") authors)
+      [Some (Ds.Uuid alice)])
 
 let favorite_ids response =
   let open Yojson.Basic.Util in
@@ -878,7 +921,8 @@ let cold_launch_favorite_edits_publish_the_sidebar () =
       (favorite_ids (favorite true "cold-favorite")) ["graph-a-page"])
 
 let cases =
-  [ case "local graph removal allows redownload in the same session" local_graph_removal_allows_redownload_in_the_same_session;
+  [ case "shortcut capture persists in a graph without opening it in the app" shortcut_captures_without_an_open_graph;
+    case "local graph removal allows redownload in the same session" local_graph_removal_allows_redownload_in_the_same_session;
     case "offline edits survive logout restart and sync with new credentials" offline_edits_survive_logout_restart_and_sync_with_new_credentials;
     case "configured task statuses survive snapshots edits and reopen" configured_task_statuses_survive_snapshots_edits_and_reopen;
     case "editor task status cycles in a persisted graph" editor_task_status_cycles_in_a_persisted_graph;

@@ -10,7 +10,10 @@ let check connection operation code =
   | _ -> fail connection operation
 
 let open_db path =
-  try Db.db_open path
+  try
+    let connection = Db.db_open path in
+    Db.busy_timeout connection 5000;
+    connection
   with Db.Error message ->
     failwith ("SQLite error while opening graph database: " ^ message)
 
@@ -76,25 +79,38 @@ let query connection sql values decode =
     loop [])
 
 let ensure_app_schema connection =
-  List.iter
-    (execute connection)
-    [
-      "CREATE TABLE IF NOT EXISTS logseq_pending_ops (sequence INTEGER \
-       PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, base_t \
-       INTEGER NOT NULL, state TEXT NOT NULL, intent TEXT NOT NULL)";
-      "CREATE TABLE IF NOT EXISTS logseq_pending_op_dependencies \
-       (operation_id TEXT NOT NULL, depends_on_operation_id TEXT NOT NULL, \
-       PRIMARY KEY (operation_id, depends_on_operation_id), FOREIGN KEY \
-       (operation_id) REFERENCES logseq_pending_ops(operation_id) ON \
-       DELETE CASCADE, FOREIGN KEY (depends_on_operation_id) REFERENCES \
-       logseq_pending_ops(operation_id) ON DELETE CASCADE)";
-      "CREATE TABLE IF NOT EXISTS logseq_sync_state (key TEXT PRIMARY \
-       KEY, value TEXT NOT NULL)";
-      "CREATE TABLE IF NOT EXISTS logseq_pending_txs (operation_id TEXT \
-       PRIMARY KEY, tx TEXT NOT NULL, reversed_tx TEXT NOT NULL)";
-      "CREATE TABLE IF NOT EXISTS logseq_local_properties (uuid TEXT NOT NULL, \
-       attr TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (uuid, attr))";
-    ]
+  let existing =
+    match
+      query connection
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN \
+         ('logseq_pending_ops', 'logseq_pending_op_dependencies', \
+         'logseq_sync_state', 'logseq_pending_txs', 'logseq_local_properties')"
+        []
+        (fun row -> Db.column_int row 0)
+    with
+    | count :: _ -> count
+    | [] -> 0
+  in
+  if existing < 5 then
+    List.iter
+      (execute connection)
+      [
+        "CREATE TABLE IF NOT EXISTS logseq_pending_ops (sequence INTEGER \
+         PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL UNIQUE, base_t \
+         INTEGER NOT NULL, state TEXT NOT NULL, intent TEXT NOT NULL)";
+        "CREATE TABLE IF NOT EXISTS logseq_pending_op_dependencies \
+         (operation_id TEXT NOT NULL, depends_on_operation_id TEXT NOT NULL, \
+         PRIMARY KEY (operation_id, depends_on_operation_id), FOREIGN KEY \
+         (operation_id) REFERENCES logseq_pending_ops(operation_id) ON \
+         DELETE CASCADE, FOREIGN KEY (depends_on_operation_id) REFERENCES \
+         logseq_pending_ops(operation_id) ON DELETE CASCADE)";
+        "CREATE TABLE IF NOT EXISTS logseq_sync_state (key TEXT PRIMARY \
+         KEY, value TEXT NOT NULL)";
+        "CREATE TABLE IF NOT EXISTS logseq_pending_txs (operation_id TEXT \
+         PRIMARY KEY, tx TEXT NOT NULL, reversed_tx TEXT NOT NULL)";
+        "CREATE TABLE IF NOT EXISTS logseq_local_properties (uuid TEXT NOT NULL, \
+         attr TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (uuid, attr))";
+      ]
 
 let with_app_db path f =
   with_db path (fun connection ->
@@ -234,6 +250,22 @@ let write_pending connection operation_id base_t state intent =
 let store_pending path operation_id base_t state intent =
   with_app_db path (fun connection -> write_pending connection operation_id base_t state intent)
 
+let find_pending path operation_id =
+  with_app_db path (fun connection ->
+    match
+      query connection
+        "SELECT operation_id, base_t, state, intent FROM \
+         logseq_pending_ops WHERE operation_id = ? LIMIT 1"
+        [ Db.Data.TEXT operation_id ]
+        (fun statement ->
+          ( Db.column_text statement 0
+          , Db.column_int statement 1
+          , Db.column_text statement 2
+          , Db.column_text statement 3 ))
+    with
+    | row :: _ -> Some row
+    | [] -> None)
+
 let list_pending path =
   with_app_db path (fun connection ->
     query connection
@@ -319,24 +351,39 @@ let pending_tx path operation_id =
     | value :: _ -> Some value)
 
 let ensure_search_schema connection =
-  List.iter
-    (execute connection)
-    [
-      "CREATE TABLE IF NOT EXISTS search_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
-      "CREATE TABLE IF NOT EXISTS blocks (id TEXT NOT NULL PRIMARY KEY, \
-       title TEXT NOT NULL, page TEXT)";
-      "CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(id, title, \
-       page, tokenize=\"trigram\")";
-      "DROP INDEX IF EXISTS blocks_title_nocase_idx";
-      "CREATE TRIGGER IF NOT EXISTS blocks_ad AFTER DELETE ON blocks BEGIN \
-       DELETE FROM blocks_fts WHERE id = old.id; END";
-      "CREATE TRIGGER IF NOT EXISTS blocks_ai AFTER INSERT ON blocks BEGIN \
-       INSERT INTO blocks_fts (id, title, page) VALUES (new.id, new.title, \
-       new.page); END";
-      "CREATE TRIGGER IF NOT EXISTS blocks_au AFTER UPDATE ON blocks BEGIN \
-       DELETE FROM blocks_fts WHERE id = old.id; INSERT INTO blocks_fts (id, \
-       title, page) VALUES (new.id, new.title, new.page); END";
-    ]
+  let existing =
+    match
+      query connection
+        "SELECT coalesce(sum(CASE WHEN name = 'blocks_title_nocase_idx' THEN -10 ELSE 1 END), 0) \
+         FROM sqlite_master WHERE (type = 'table' AND name IN \
+         ('search_metadata', 'blocks', 'blocks_fts')) OR (type = 'trigger' \
+         AND name IN ('blocks_ad', 'blocks_ai', 'blocks_au')) OR (type = 'index' \
+         AND name = 'blocks_title_nocase_idx')"
+        []
+        (fun row -> Db.column_int row 0)
+    with
+    | count :: _ -> count
+    | [] -> 0
+  in
+  if existing < 6 then
+    List.iter
+      (execute connection)
+      [
+        "CREATE TABLE IF NOT EXISTS search_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+        "CREATE TABLE IF NOT EXISTS blocks (id TEXT NOT NULL PRIMARY KEY, \
+         title TEXT NOT NULL, page TEXT)";
+        "CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(id, title, \
+         page, tokenize=\"trigram\")";
+        "DROP INDEX IF EXISTS blocks_title_nocase_idx";
+        "CREATE TRIGGER IF NOT EXISTS blocks_ad AFTER DELETE ON blocks BEGIN \
+         DELETE FROM blocks_fts WHERE id = old.id; END";
+        "CREATE TRIGGER IF NOT EXISTS blocks_ai AFTER INSERT ON blocks BEGIN \
+         INSERT INTO blocks_fts (id, title, page) VALUES (new.id, new.title, \
+         new.page); END";
+        "CREATE TRIGGER IF NOT EXISTS blocks_au AFTER UPDATE ON blocks BEGIN \
+         DELETE FROM blocks_fts WHERE id = old.id; INSERT INTO blocks_fts (id, \
+         title, page) VALUES (new.id, new.title, new.page); END";
+      ]
 
 let with_search_db path f =
   with_db path (fun connection ->
@@ -400,3 +447,35 @@ let set_search_version path version =
     | Some value -> command connection
         "INSERT INTO search_metadata(key, value) VALUES ('source', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         [Db.Data.TEXT value])
+
+let search_apply_and_set_version path ~removed ~updated ~version =
+  with_search_db path (fun connection ->
+    transaction connection (fun () ->
+      if removed <> [] then
+        with_statement connection "DELETE FROM blocks WHERE id = ?" (fun statement ->
+          List.iter
+            (fun id ->
+              bind_values connection statement [ Db.Data.TEXT id ];
+              check connection "deleting search row" (Db.step statement);
+              check connection "resetting search statement" (Db.reset statement);
+              check connection "clearing search bindings" (Db.clear_bindings statement))
+            removed);
+      if updated <> [] then
+        with_statement connection
+          "INSERT INTO blocks (id, title, page) VALUES (?, ?, ?) ON \
+           CONFLICT(id) DO UPDATE SET (title, page) = (excluded.title, \
+           excluded.page)"
+          (fun statement ->
+            List.iter
+              (fun (id, title, page) ->
+                bind_values connection statement
+                  [ Db.Data.TEXT id; Db.Data.TEXT title; Db.Data.TEXT page ];
+                check connection "upserting search row" (Db.step statement);
+                check connection "resetting search statement" (Db.reset statement);
+                check connection "clearing search bindings" (Db.clear_bindings statement))
+              updated);
+      match version with
+      | None -> command connection "DELETE FROM search_metadata WHERE key = 'source'" []
+      | Some value -> command connection
+          "INSERT INTO search_metadata(key, value) VALUES ('source', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+          [ Db.Data.TEXT value ]))

@@ -31,6 +31,7 @@ type outliner_state =
   ; pending_deletion : string list
   ; autocomplete : reducer_autocomplete option
   ; completion_dismissed : bool
+  ; composition_started_empty : bool option
   ; collapsed : Sset.t
   ; zoomed : string list
   }
@@ -48,7 +49,9 @@ type outliner_toolbar =
   | Attachment
   | Hide_keyboard
   | New_block
+  | Line_break
   | Copy
+  | Cut
   | Delete
   | Copy_reference
   | Copy_url
@@ -89,8 +92,11 @@ type outliner_message =
   | Tap_block of string
   | Tap_block_at of string * int
   | Long_press_block of string
+  | Toggle_block_selection of string
+  | Block_toolbar of string * outliner_toolbar
   | Paste_content of Block_clipboard.content
   | Text_pasted of outliner_text
+  | Text_composing of outliner_text
   | Text_changed of outliner_text
   | Caret_moved of int
   | Return_pressed
@@ -162,6 +168,7 @@ type outliner_command =
   | Record_audio of string
   | Insert_root_block of outliner_root
   | Copy_blocks of string list
+  | Copy_images of (string * string) list
   | Paste_blocks of Block_clipboard.content
   | Copy_text of string
   | Copy_references of string list
@@ -227,6 +234,9 @@ val replace_range : string -> int -> int -> string -> string
 val candidate_label :
   outliner_context -> outliner_candidate list -> string -> string option
 val reference_token_end : string -> int -> int
+val node_completion_context : outliner_context -> string -> outliner_context
+val node_completion_text : outliner_context -> string -> string
+val complete_node_text : string -> int -> string -> (string * int) option
 val complete :
   outliner_context ->
   editor_draft ->

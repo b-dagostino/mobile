@@ -27,10 +27,7 @@ internal object NativeEditorInput {
 internal fun dispatchLuiEvent(event: LuiEvent, native: LogseqNativeBridge) {
     when (event) {
         is LuiEvent.Appear -> native.appear(event.node)
-        is LuiEvent.Press -> {
-            NativeEditorInput.flush()
-            native.press(event.node)
-        }
+        is LuiEvent.Press -> native.press(event.node)
         is LuiEvent.LongPress -> native.longPress(event.node)
         is LuiEvent.DoublePress -> native.doublePress(event.node)
         is LuiEvent.Change -> native.change(event.node)
@@ -48,7 +45,9 @@ internal fun dispatchLuiEvent(event: LuiEvent, native: LogseqNativeBridge) {
             event.identifier,
             event.name,
             extensionText(event.values),
-            extensionValue(event.values),
+            if (event.identifier == "outliner-block-row" && event.name == "edit" &&
+                !event.values.containsKey("caret-utf16-offset")
+            ) -1L else extensionValue(event.values),
         )
         // Only events backed by shared/native/logseq_core_ffi.h are forwarded.
         // Backend-only events, including sparse virtual windows, remain ignored
@@ -58,14 +57,14 @@ internal fun dispatchLuiEvent(event: LuiEvent, native: LogseqNativeBridge) {
 }
 
 internal fun extensionText(values: Map<String, Any?>): String {
-    for (key in listOf("uuid", "title", "query", "value", "payload")) {
+    for (key in listOf("uuid", "title", "query", "value", "payload", "priority")) {
         (values[key] as? String)?.let { return it }
     }
     return (values["offset"] as? Number)?.toLong()?.toString() ?: ""
 }
 
 internal fun extensionValue(values: Map<String, Any?>): Long {
-    for (key in listOf("caret-utf16-offset", "selection-length", "count", "width")) {
+    for (key in listOf("caret-utf16-offset", "selection-length", "count", "width", "index")) {
         (values[key] as? Number)?.let { return it.toLong() }
     }
     return when (values["placement"]) {

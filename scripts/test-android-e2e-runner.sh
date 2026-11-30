@@ -103,9 +103,9 @@ grep -Fq 'button.outliner.selection.indent' "$repo_root/tests/e2e/android-outlin
   || die "Android outliner E2E does not cover selection indent"
 grep -Fq 'button.outliner.selection.outdent' "$repo_root/tests/e2e/android-outliner-interactions.yaml" \
   || die "Android outliner E2E does not cover selection outdent"
-grep -Fq 'toolbars/editor-trailing' "$repo_root/tests/e2e/android-outliner-interactions.yaml" \
+grep -Fq 'takeScreenshot: tests/e2e/screenshots/android-editor-trailing' "$repo_root/tests/e2e/android-outliner-interactions.yaml" \
   || die "Android outliner E2E does not retain editor toolbar visual evidence"
-grep -Fq 'toolbars/selection-trailing' "$repo_root/tests/e2e/android-outliner-interactions.yaml" \
+grep -Fq 'takeScreenshot: tests/e2e/screenshots/android-selection-trailing' "$repo_root/tests/e2e/android-outliner-interactions.yaml" \
   || die "Android outliner E2E does not retain selection toolbar visual evidence"
 grep -Fq 'id: "button.outliner-delete.confirm"' "$repo_root/tests/e2e/android-outliner-interactions.yaml" \
   || die "Android outliner E2E does not confirm block deletion"
@@ -409,6 +409,9 @@ if [[ -n ${LOGSEQ_ADB_ARGS:-} ]]; then
   printf '%s\n' "$*" >>"$LOGSEQ_ADB_ARGS"
 fi
 case "$*" in
+  *"shell dumpsys -t 3 window displays"*)
+    printf '%s\n' '  mCurrentFocus=Window{1a2b3c u0 Application Not Responding: com.google.android.apps.nexuslauncher}'
+    ;;
   *"exec-out uiautomator dump"*)
     printf '%s\n' \
       '<hierarchy><node text="Pixel Launcher isn'"'"'t responding" bounds="[28,979][1052,1485]"/><node text="Close app" bounds="[136,879][314,945]"/><node text="Wait" bounds="[400,879][578,945]"/></hierarchy>'

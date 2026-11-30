@@ -1,10 +1,12 @@
 package com.logseq.logseq.runtime
 
+import com.logseq.logseq.E2EE_AUTHENTICATION_FAILURE
 import com.logseq.logseq.NETWORK_UNAVAILABLE
 import com.logseq.logseq.isNetworkUnavailable
 
 import org.json.JSONObject
 import com.logseq.logseq.AndroidGraphLocalStorage
+import com.logseq.logseq.AndroidGraphSnapshotException
 import java.io.File
 
 internal interface AndroidGraphStorage {
@@ -77,17 +79,25 @@ internal class AndroidGraphLifecycle(
 
     // Execute the core's snapshot recovery command without resetting editor state.
     // The core validates editing and graph ownership immediately before import.
-    suspend fun openGraphForResync(graphId: String): NativeEffectResolution =
-        openGraph(graphId, forceSnapshot = true)
+    suspend fun openGraphForResync(graphId: String): NativeEffectResolution = try {
+        openGraphWithProgress(graphId, forceSnapshot = true, reportProgress = {})
+    } catch (error: AndroidGraphSnapshotException) {
+        NativeEffectResolution.Failure(error.message.orEmpty())
+    }
 
     // The first snapshots after open ship an empty sidebar so the scan
     // stays off the launch path; this fills favorites/recent afterwards.
     suspend fun loadSidebar(): String = call("loadSidebar")
 
-    private suspend fun openGraph(graphId: String, forceSnapshot: Boolean = false): NativeEffectResolution =
-        try { openGraphWithProgress(graphId, forceSnapshot) } finally { onProgress(null) }
+    private suspend fun openGraph(graphId: String): NativeEffectResolution =
+        try { openGraphWithProgress(graphId, forceSnapshot = false, reportProgress = onProgress) }
+        finally { onProgress(null) }
 
-    private suspend fun openGraphWithProgress(graphId: String, forceSnapshot: Boolean): NativeEffectResolution {
+    private suspend fun openGraphWithProgress(
+        graphId: String,
+        forceSnapshot: Boolean,
+        reportProgress: (AndroidGraphProgress) -> Unit,
+    ): NativeEffectResolution {
         trace("open.start graphId=$graphId")
         val selected = if (forceSnapshot) {
             callCore("""{"apiVersion":1,"method":"snapshot","params":{}}""")
@@ -111,7 +121,7 @@ internal class AndroidGraphLifecycle(
         if (plan.getString("kind") != "download") {
             opened = bootstrap
         } else {
-            onProgress(AndroidGraphProgress(graphId, graphName, "downloading"))
+            reportProgress(AndroidGraphProgress(graphId, graphName, "downloading"))
             val token = accessTokenProvider() ?: ""
             trace("snapshot.download.start graphId=$graphId baseUrl=${state.baseUrl}")
             val artifact = effects.downloadGraphSnapshot(
@@ -121,13 +131,13 @@ internal class AndroidGraphLifecycle(
                 workingDirectory = directory,
                 callCore = callCore,
                 onProgress = { phase, done, total ->
-                    onProgress(AndroidGraphProgress(graphId, graphName, phase, done, total))
+                    reportProgress(AndroidGraphProgress(graphId, graphName, phase, done, total))
                 },
             )
             trace("snapshot.download.complete graphId=$graphId path=${artifact.filePath}")
             try {
                 trace("snapshot.import.start graphId=$graphId")
-                onProgress(AndroidGraphProgress(graphId, graphName, "importing"))
+                reportProgress(AndroidGraphProgress(graphId, graphName, "importing"))
                 opened = call(
                     "importSnapshot",
                     payload = JSONObject()
@@ -137,12 +147,13 @@ internal class AndroidGraphLifecycle(
                         .put("metadataBody", artifact.metadataBody)
                         .put("downloadPath", artifact.filePath)
                         .put("forceSnapshot", forceSnapshot)
+                        .put("generation", plan.getInt("generation"))
                         .put("isEncrypted", isEncrypted)
                         .toString(),
                 )
                 trace("snapshot.import.complete graphId=$graphId")
                 if (decodedResponse(opened).optBoolean("ok"))
-                    onProgress(AndroidGraphProgress(graphId, graphName, "opening"))
+                    reportProgress(AndroidGraphProgress(graphId, graphName, "opening"))
             } finally {
                 effects.deleteTemporaryFile(artifact.filePath)
             }
@@ -178,7 +189,9 @@ internal class AndroidGraphLifecycle(
         val message = error?.optString("message")?.takeIf(String::isNotEmpty)
             ?: "The OCaml core rejected the graph operation"
         return NativeEffectResolution.Discard(succeeded = false,
-            message = if (message == NETWORK_UNAVAILABLE) message else "$code\n$message")
+            message = if (message == NETWORK_UNAVAILABLE ||
+                code == "graph_unlock_failed" && message == E2EE_AUTHENTICATION_FAILURE
+            ) message else "$code\n$message")
     }
 
     private fun selectedGraphId(response: String): String =

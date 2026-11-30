@@ -32,7 +32,7 @@ let flashcard_rating_button rating title foreground background send : t =
     ~on_press:(press send (Model.ReviewFlashcard rating))
     ~text:title []
 
-let flashcard_review_content model_source send : t =
+let flashcard_review_content ~bottom_spacing model_source send : t =
   column ~accessibility_identifier:"layout.flashcards.review" ~grow:1.0
     ~gap:0 ~padding_horizontal:20
     [
@@ -144,11 +144,16 @@ let flashcard_review_content model_source send : t =
                    ];
                ]);
         ];
-      box ~height:24 ~accessibility_identifier:"spacer.flashcards.bottom"
+      box ~height:bottom_spacing ~accessibility_identifier:"spacer.flashcards.bottom"
         [];
     ]
 
-let flashcard_group_controls model_source send : t = custom (fun context parent ->
+type group_controls_layout =
+  | In_body
+  | In_ios_toolbar
+  | In_android_header of (t -> t -> t)
+
+let flashcard_group_controls layout model_source send : t = custom (fun context parent ->
   let own source = Signal.own_signal context.ui_scope source in
   let graphs = own (Signal.map (fun (model : Model.logseq_model) -> [model.selected_graph_id]) model_source) in
   mount context ?parent
@@ -159,17 +164,21 @@ let flashcard_group_controls model_source send : t = custom (fun context parent 
     let choices = own (Signal.map (fun json -> json_items (json_field "items" json)) metadata) in
     let emit fields = deck_request model_source send fields in
     let adding = Signal.state context.ui_scheduler false in
-    let controls = row ~cross:`center ~padding_horizontal:20 ~height:48 [
+    let title = own (Signal.map (fun json ->
+      let current = Signal.sample model_source in
+      let selected = json_field "selectedUuid" json in
+      if selected = `Null then View_base.tr current "All cards" else
+      match List.find_opt (fun item -> json_field "uuid" item = selected)
+        (json_items (json_field "items" json)) with
+      | Some item -> json_text (json_field "title" item)
+      | None -> View_base.tr current "Unavailable group") metadata) in
+    let all_selected = own (Signal.map ((=) `Null) selected) in
+    let deck_menu show_hint =
       View_base.with_string_prop TextAlignment "start"
-        (menu ~text_signal:(own (Signal.map (fun json ->
-          let selected = json_field "selectedUuid" json in
-          if selected = `Null then "All cards" else
-          match List.find_opt (fun item -> json_field "uuid" item = selected)
-            (json_items (json_field "items" json)) with
-          | Some item -> json_text (json_field "title" item)
-          | None -> "Unavailable group") metadata))
+        (menu ?icon:(if show_hint then Some (`app "chevron-down") else None)
+          ~text_signal:title
           ~label:(View_base.tr (Signal.sample model_source) "Card group") ~accessibility_identifier:"menu.flashcards.deck" [
-          dropdown_menu_item ~text:(View_base.tr (Signal.sample model_source) "All cards") ~selected_signal:(own (Signal.map ((=) `Null) selected))
+          dropdown_menu_item ~text:(View_base.tr (Signal.sample model_source) "All cards") ~selected_signal:all_selected
             ~accessibility_identifier:"flashcards.deck.select.all"
             ~on_press:(fun _ -> emit ["action", `String "select"; "uuid", `Null]) [];
           keyed_dropdown_menu_item ~source:choices ~key:(fun item -> json_text (json_field "uuid" item)) ~cmp:String.compare
@@ -179,12 +188,13 @@ let flashcard_group_controls model_source send : t = custom (fun context parent 
                 ~selected_signal:(own (Signal.map ((=) uuid) selected))
                 ~accessibility_identifier:("flashcards.deck.select." ^ json_text uuid)
                 ~on_press:(fun _ -> emit ["action", `String "select"; "uuid", uuid]) []);
-        ]);
-      spacer ~grow:1.0 [];
-      icon_button ~icon:(`app "add") ~variant:`ghost ~width:44 ~height:44 ~label:(View_base.tr (Signal.sample model_source) "New card group")
+        ]) in
+    let add =
+      icon_button ~icon:(`app "add") ~variant:`ghost ~width:44 ~height:44
+        ?style_class:(match layout with In_ios_toolbar -> Some "system-toolbar-icon" | _ -> None)
+        ~label:(View_base.tr (Signal.sample model_source) "New card group")
         ~accessibility_identifier:"button.flashcards.deck.add"
-        ~on_press:(fun _ -> Signal.set adding true) [];
-    ] in
+        ~on_press:(fun _ -> Signal.set adding true) [] in
     let picker = if_ ~test:(Signal.value adding) (custom (fun context parent ->
       let own source = Signal.own_signal context.ui_scope source in
       let name = Signal.state context.ui_scheduler "" in
@@ -248,18 +258,18 @@ let flashcard_group_controls model_source send : t = custom (fun context parent 
               list_section_item [tabs ~label:(View_base.tr (Signal.sample model_source) "Filter by") ~grow:1.0 ~accessibility_identifier:"picker.flashcards.deck.kind"
                 (List.map (fun (value, label) ->
                   View_base.with_selected_signal (own (Signal.map ((=) value) (Signal.value kind)))
-                    (button ~text:label ~grow:1.0 ~disabled_signal:(Signal.value submitting)
+                    (button ~text:(View_base.tr (Signal.sample model_source) label) ~grow:1.0 ~disabled_signal:(Signal.value submitting)
                       ~accessibility_identifier:("flashcards.deck.kind." ^ value)
                       ~on_press:(fun _ ->
                         Signal.set kind value; Signal.set query ""; Signal.set target None;
                         request_search value "") [])) ["page", "Page reference"; "tag", "Tag"])];
             ];
             list_section [
-              list_section_item [search_field ~label:(View_base.tr (Signal.sample model_source) "Find a page or tag") ~placeholder:(View_base.tr (Signal.sample model_source) "Search pages or tags")
+              list_section_item [View_base.filter_search_field ~model_source ~label:(View_base.tr (Signal.sample model_source) "Find a page or tag") ~placeholder:(View_base.tr (Signal.sample model_source) "Search pages or tags")
                 ~text_signal:(Signal.value query) ~accessibility_identifier:"field.flashcards.deck.search"
                 ~disabled_signal:(Signal.value submitting)
                 ~on_input:(fun value -> Signal.set query value;
-                  request_search (Signal.sample (Signal.value kind)) value ) []];
+                  request_search (Signal.sample (Signal.value kind)) value ) ()];
               keyed_list_section_item ~source:targets ~key:(fun item -> json_text (json_field "uuid" item)) ~cmp:String.compare
                 ~mount:(fun source ->
                   let uuid = json_text (json_field "uuid" (Signal.sample source)) in
@@ -278,13 +288,37 @@ let flashcard_group_controls model_source send : t = custom (fun context parent 
           (if Lui_ui.host context = KotlinHost then row ~main:`space_between ~padding:12 [cancel; create]
            else toolbar ~label:(View_base.tr (Signal.sample model_source) "Card group actions") ~style_class:"navigation-actions" [toolbar_cancel; toolbar_create]);
         ]))) in
-    mount context ?parent (column ~gap:0 [controls; picker])))))
+    let header_menu () =
+      let show_hint = own (Signal.map (fun groups -> groups <> []) choices) in
+      dyn deck_menu show_hint in
+    match layout with
+    | In_ios_toolbar ->
+      let node = Lui_ui.extension context "native-flashcards-toolbar" in
+      attach context parent node;
+      List.iter (fun view -> ignore (mount context ~parent:node view))
+        [header_menu (); add; box [picker]];
+      node
+    | In_android_header render ->
+      mount context ?parent (column ~gap:0 [render (header_menu ()) add; picker])
+    | In_body ->
+      mount context ?parent (column ~gap:0 [
+        row ~cross:`center ~padding_horizontal:20 ~height:48
+          [deck_menu false; spacer ~grow:1.0 []; add];
+        picker])))))
 
-let flashcard_screen model_source send : t =
+let flashcard_toolbar model_source send =
+  flashcard_group_controls In_ios_toolbar model_source send
+
+let android_flashcard_header ~render model_source send =
+  flashcard_group_controls (In_android_header render) model_source send
+
+let flashcard_screen ~uses_header ~bottom_spacing model_source send : t =
+  let controls =
+    if uses_header then []
+    else [flashcard_group_controls In_body model_source send] in
   column ~accessibility_identifier:"screen.flashcards" ~grow:1.0 ~gap:0
     ~background:"background"
-    [
-      flashcard_group_controls model_source send;
+    (controls @ [
       if_
         ~test:(Signal.map View_base.flashcards_empty_ model_source)
         (custom (fun context parent ->
@@ -324,5 +358,5 @@ let flashcard_screen model_source send : t =
              else content)));
       if_
         ~test:(Signal.map View_base.flashcards_present_ model_source)
-        (flashcard_review_content model_source send);
-    ]
+        (flashcard_review_content ~bottom_spacing model_source send);
+    ])

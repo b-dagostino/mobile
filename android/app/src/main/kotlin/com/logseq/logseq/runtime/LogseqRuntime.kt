@@ -2,8 +2,9 @@ package com.logseq.logseq.runtime
 
 import android.app.Activity
 import android.graphics.BitmapFactory
-import android.os.SystemClock
 import android.util.Log
+import androidx.core.view.HapticFeedbackConstantsCompat
+import androidx.core.view.ViewCompat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -12,6 +13,7 @@ import com.logseq.logseq.AndroidAssetImporter
 import com.logseq.logseq.AndroidAudioPlayer
 import com.logseq.logseq.AndroidAudioRecorder
 import com.logseq.logseq.AndroidAudioTranscriber
+import com.logseq.logseq.AndroidWidgetContent
 import com.logseq.logseq.AndroidPlatformServices
 import com.logseq.logseq.CognitoAuthProvider
 import com.logseq.logseq.DEFAULT_DARK_THEME
@@ -19,10 +21,12 @@ import com.logseq.logseq.isNetworkUnavailable
 import com.logseq.logseq.ui.extensions.LogseqDialogs
 import dev.lui.LuiBackend
 import dev.lui.LuiEvent
+import dev.lui.LuiPatchBatch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -40,12 +44,14 @@ import com.logseq.logseq.AndroidAppEntryParser
 internal class LogseqRuntime(
     private val activity: Activity,
     parentScope: CoroutineScope,
-    private val patchDispatcher: kotlinx.coroutines.CoroutineDispatcher =
-        Dispatchers.Default.limitedParallelism(1),
 ) {
     private val runtimeJob = SupervisorJob(parentScope.coroutineContext[kotlinx.coroutines.Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + runtimeJob)
     private var ownsCore = false
+    private var widgetRefreshJob: Job? = null
+    private var activityStopped = false
+    private var widgetRefreshPending = false
+    private var clipboardImageJob: Job? = null
 
     val platformServices = AndroidPlatformServices(activity)
     val authentication = CognitoAuthProvider(activity.applicationContext)
@@ -57,12 +63,51 @@ internal class LogseqRuntime(
         private const val LOGO_IMAGE_ID = 1
     }
 
+    private data class InitialState(
+        val storage: AndroidStorageState,
+        val rootNode: Long,
+        val hasStoredSession: Boolean,
+        val hasInitialWidgetBlock: Boolean,
+    )
+
+    private val discussionPush = com.logseq.logseq.AndroidDiscussionPush(activity)
+    private val uiSession = activity.getSharedPreferences("logseq.uiSession", android.content.Context.MODE_PRIVATE)
+    private var pendingDiscussionPush: String? = null
+
+    fun openDiscussionPush(graph: String, event: String) {
+        if (runCatching { java.util.UUID.fromString(graph); java.util.UUID.fromString(event) }.isFailure) return
+        pendingDiscussionPush = JSONObject().put("graphId", graph).put("eventId", event).toString()
+        deliverDiscussionPush()
+    }
+
+    private fun deliverDiscussionPush() {
+        if (!hasAuthenticatedSession || !hasOpenGraph) return
+        val payload = pendingDiscussionPush ?: return
+        pendingDiscussionPush = null
+        hostUpdateAsync("open-pushed-discussion", payload)
+        launchDrain()
+    }
+
     private val platformEffects = AndroidPlatformEffects(
         authentication = CognitoAndroidAuthentication(authentication),
         platform = platformServices,
         attachmentsImporter = assetImporter::import,
         syncNow = ::requestSyncNow,
         presentJournalCalendar = ::presentJournalCalendar,
+        setDiscussionPush = { value ->
+            val token = if (value.enabled || discussionPush.preferences.enabled) authentication.apiToken() else null
+            discussionPush.setPreferences(value, storageBaseUrl, token)
+        },
+        revokeDiscussionPush = {
+            try {
+                authentication.apiToken()?.let { discussionPush.signOut(storageBaseUrl, it) }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A provider token can also expire while the app is offline.
+            }
+        },
+        persistUISession = { encoded -> uiSession.edit().putString("session", encoded).apply() },
     )
 
     val backend = LuiBackend(
@@ -71,6 +116,10 @@ internal class LogseqRuntime(
             resolveAssetPath = platformServices::resolveAssetPath,
             onOpenImage = ::openImageGallery,
             loadImage = { uuid, type -> graphAssetLoader.load(uuid, type) },
+            importPastedImage = { uri ->
+                val asset = checkNotNull(assetImporter.importShared(uri)) { "The image could not be imported" }
+                AndroidImportedAsset.fromMap(asset).payload()
+            },
         ),
         icons = logseqIconResolver,
     )
@@ -88,7 +137,8 @@ internal class LogseqRuntime(
         )
     }
     private val patchFilter = LuiPatchFilter(backend)
-    private val bridge = LogseqNativeBridge(onPatch = ::applyPatch)
+    private val bridge = LogseqNativeBridge(onPatch = ::deliverPatch)
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var awaitingRendererSnapshot = false
     private var rendererSnapshotPending = false
 
@@ -100,7 +150,7 @@ internal class LogseqRuntime(
     private var effectDrain: NativeEffectDrain? = null
     private var graphCatalogAutoRefresh: GraphCatalogAutoRefresh? = null
     private val appEntries = AndroidAppEntryCoordinator(
-        scope, ::handleAppEntry, ::reportError, java.io.File(activity.filesDir, "incoming-shares"),
+        scope, ::handleAppEntry, ::reportQueuedAppEntryError, java.io.File(activity.filesDir, "incoming-shares"),
     )
     private val outlinerCommands = OutlinerPlatformCommandDispatcher(
         onBatch = ::handleOutlinerCommandBatch,
@@ -111,6 +161,10 @@ internal class LogseqRuntime(
     )
 
     var rootNodeId by mutableStateOf<Long?>(null)
+        private set
+    var isRestoringInitialGraph by mutableStateOf(false)
+        private set
+    var isOpeningInitialWidgetBlock by mutableStateOf(false)
         private set
     var startupError by mutableStateOf<Throwable?>(null)
         private set
@@ -139,23 +193,56 @@ internal class LogseqRuntime(
     private var appearance by mutableStateOf("system")
     private var darkTheme by mutableStateOf(DEFAULT_DARK_THEME)
 
+    private val drainDispatcher = NativeCoreThread.dispatcher
+
+    private fun launchDrain() {
+        val drain = effectDrain ?: return
+        scope.launch(drainDispatcher) { drain.drain(this) }
+    }
+
     init {
-        bridge.onCoreIdle = { scope.launch { effectDrain?.drain(scope) } }
+        bridge.onCoreIdle = { launchDrain() }
         logRuntime("info", "ui", "Kotlin host initialized")
     }
 
-    fun start() {
+    fun start(initialWidgetLink: Map<String, Any?>?, onInitialWidgetRetained: () -> Unit) {
+        isOpeningInitialWidgetBlock = initialWidgetLink != null
         scope.launch {
             try {
                 NativeCoreSession.gate.lock(this@LogseqRuntime)
                 ownsCore = true
+                if (initialWidgetLink != null) {
+                    try {
+                        appEntries.publish(initialWidgetLink, initialWidgetBlock = true)
+                        onInitialWidgetRetained()
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        reportWidgetLinkError(error)
+                    }
+                }
                 AndroidGraphImportProgress.listener = { graphId, phase, completed, total ->
                     val current = graphProgress
                     if (current?.graphId == graphId && phase in setOf("importing", "opening"))
                         graphProgress = current.copy(phase = phase, completed = completed, total = total)
                 }
-                val authenticationCode = platformEffects.initialAuthenticationCode()
-                val storage = platformEffects.loadStorageState()
+                // Prepare the retained tree while the activity draws its first frame.
+                val (storage, rootNode, hasStoredSession, hasInitialWidgetBlock) = withContext(NativeCoreThread.dispatcher) {
+                    val (authenticationCode, savedStorage, pendingWidgetBlock) = withContext(Dispatchers.IO) {
+                        Triple(
+                            platformEffects.initialAuthenticationCode(),
+                            platformEffects.loadStorageState(),
+                            appEntries.hasInitialWidgetBlocks(),
+                        )
+                    }
+                    val root = bridge.initialize(authenticationCode = authenticationCode)
+                    for (update in savedStorage.startupHostUpdates) {
+                        deliverPatch(bridge.applyHostUpdate(update.kind, update.payload))
+                    }
+                    InitialState(savedStorage, root, authenticationCode == 3, pendingWidgetBlock)
+                }
+                isOpeningInitialWidgetBlock = hasInitialWidgetBlock
+                isRestoringInitialGraph = hasStoredSession && storage.selectedGraphId in storage.localGraphIds
                 appearance = storage.settings.appearance
                 darkTheme = storage.settings.darkTheme
                 storageBaseUrl = storage.baseUrl
@@ -174,8 +261,21 @@ internal class LogseqRuntime(
                 graphLifecycle = lifecycle
                 val executor = CoreEffectExecutor(
                     callCore = bridge::callCore,
-                    executePlatformEffect = NativeEffectExecutor(platformEffects::execute),
-                    executeGraphEffect = NativeEffectExecutor(lifecycle::execute),
+                    executePlatformEffect = NativeEffectExecutor { effect ->
+                        if (effect.kind == "sync-pending") {
+                            if (!graphSyncEligibility.canSync(hasAuthenticatedSession, hasOpenGraph)) {
+                                NativeEffectResolution.Discard(succeeded = false)
+                            } else {
+                                mainHandler.post { requestSyncNow() }
+                                NativeEffectResolution.Discard(succeeded = true)
+                            }
+                        } else {
+                            withContext(Dispatchers.Main) { platformEffects.execute(effect) }
+                        }
+                    },
+                    executeGraphEffect = NativeEffectExecutor { effect ->
+                        withContext(Dispatchers.Main) { lifecycle.execute(effect) }
+                    },
                 )
                 coreEffects = executor
                 graphCatalogAutoRefresh = GraphCatalogAutoRefresh(
@@ -186,37 +286,53 @@ internal class LogseqRuntime(
                 )
                 val drain = NativeEffectDrain(
                     runtime = object : NativeEffectRuntime {
-                        override fun takeEffect() = bridge.takeEffect()
-                        override fun resolveEffect(id: Long, succeeded: Boolean, message: String) =
-                            bridge.resolveEffect(id, succeeded, message)
-                        override fun applySnapshot(response: String) = bridge.applySnapshot(response)
-                        override fun applyHostUpdate(kind: String, payload: String) =
-                            bridge.applyHostUpdate(kind, payload)
+                        override suspend fun takeEffect() = onCore { deliverDispatchPatch(bridge.takeEffect()) }
+                        // Patches decode on the core thread and reach the main thread
+                        // before the drain resumes, so the returned string is empty.
+                        override suspend fun resolveEffect(id: Long, succeeded: Boolean, message: String) =
+                            onCore { deliverPatch(bridge.resolveEffect(id, succeeded, message)); "" }
+                        override suspend fun applySnapshot(response: String) =
+                            onCore { deliverPatch(bridge.applySnapshot(response)); "" }
+                        override suspend fun completeEffectWithResponse(id: Long, response: String) =
+                            onCore { deliverPatch(bridge.completeEffectWithResponse(id, response)); "" }
+                        override suspend fun applyHostUpdate(kind: String, payload: String) =
+                            onCore { deliverPatch(bridge.applyHostUpdate(kind, payload)); "" }
                     },
                     execute = NativeEffectExecutor(::executeEffect),
-                    applyPatch = ::applyPatch,
-                    onError = ::reportError,
+                    applyPatch = { patch -> if (patch.isNotEmpty()) mainHandler.post { applyPatch(patch) } },
+                    onError = { error -> mainHandler.post { reportError(error) } },
                     trace = ::traceNativeEffect,
                     afterCoreResponseApplied = { response ->
-                        outlinerCommands.deliver(response)
-                        trackSyncState(response)
-                        ensureGraphEventsSync()
+                        val hasMetadata = response.contains("\"outlinerCommands\"") ||
+                            response.contains("\"selectedGraphId\"") ||
+                            response.contains("\"appliedServerT\"") ||
+                            response.contains("\"graphBootstrap\"") ||
+                            response.contains("\"isGraphUnlocked\"")
+                        if (hasMetadata || !graphEventsSession.isActive) {
+                            scope.launch {
+                                outlinerCommands.deliver(response)
+                                trackSyncState(response)
+                                ensureGraphEventsSync()
+                            }
+                        }
                     },
                 )
                 effectDrain = drain
 
-                val rootNode = bridge.initialize(authenticationCode = authenticationCode)
-                for (update in storage.startupHostUpdates) {
-                    applyPatch(bridge.applyHostUpdate(update.kind, update.payload))
-                }
                 rootNodeId = rootNode
                 NativeCoreSession.syncActive = ::syncInBackground
-                scope.launch { drain.drain(scope) }
-                restoreCore(hasStoredSession = authenticationCode == 3, storage = storage)
+                NativeCoreSession.updateActiveWidgetTask = ::setWidgetTaskStatus
+                NativeCoreSession.refreshActiveRandomWidget = {
+                    AndroidWidgetContent.refresh(activity.applicationContext, bridge::callCore, resampleRandom = true)
+                }
+                launchDrain()
+                restoreCore(hasStoredSession, storage)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
                 startupError = error
+                isRestoringInitialGraph = false
+                isOpeningInitialWidgetBlock = false
                 reportError(error)
             }
         }
@@ -241,12 +357,19 @@ internal class LogseqRuntime(
         appIsForeground = resumed
         updateCatalogPolling("lifecycle")
         ensureGraphEventsSync()
-        if (resumed && hasOpenGraph) appEntries.markReady()
+        if (resumed && hasOpenGraph) {
+            appEntries.markReady()
+            deliverDiscussionPush()
+            if (discussionPush.preferences.enabled) scope.launch {
+                runCatching { authentication.apiToken()?.let { discussionPush.refresh(storageBaseUrl, it) } }
+                hostUpdate("push-preference", discussionPush.preferences.json().toString())
+            }
+        }
         journalDayJob?.cancel()
         journalDayJob = if (resumed) scope.launch {
             while (true) {
                 if (hasOpenGraph) {
-                    val key = selectedGraphId + ":" + java.time.LocalDate.now().toString()
+                    val key = selectedGraphId + ":" + java.time.ZoneId.systemDefault().id + ":" + java.time.LocalDate.now()
                     if (key != refreshedJournalDay) {
                         val response = bridge.callCore("""{"apiVersion":1,"method":"snapshot","params":{}}""")
                         if (JSONObject(response).optBoolean("ok")) {
@@ -265,23 +388,50 @@ internal class LogseqRuntime(
     // --- LUI event dispatch ---
 
     private fun dispatch(event: LuiEvent) {
-        dispatchLuiEvent(event, bridge)
-        val drain = effectDrain ?: return
-        scope.launch { drain.drain(scope) }
+        // Pending editor text must reach the core before the press it precedes.
+        if (event is LuiEvent.Press) NativeEditorInput.flush()
+        NativeCoreThread.execute { dispatchLuiEvent(event, bridge) }
+        launchDrain()
     }
 
-    @Synchronized
-    private fun applyPatch(patch: String) {
+    private suspend fun <T> onCore(block: () -> T): T = withContext(NativeCoreThread.dispatcher) { block() }
+
+    /** Apply a host update on the core thread and queue its patch for the main thread. */
+    private suspend fun hostUpdate(kind: String, payload: String) =
+        onCore { deliverPatch(bridge.applyHostUpdate(kind, payload)) }
+
+    private fun hostUpdateAsync(kind: String, payload: String) {
+        NativeCoreThread.execute { deliverPatch(bridge.applyHostUpdate(kind, payload)) }
+    }
+
+    // Core thread: hand a dequeued effect's patch to deliverPatch in this same core
+    // task, so later events cannot overtake it. The drain sees an empty patch.
+    private fun deliverDispatchPatch(encoded: String): String {
+        val envelope = runCatching { JSONObject(encoded) }.getOrNull() ?: return encoded
+        val patch = envelope.optString("patch")
+        if (patch.isEmpty()) return encoded
+        deliverPatch(patch)
+        return envelope.put("patch", "").toString()
+    }
+
+    // Core thread: decode here, then apply on the main thread in production order.
+    private fun deliverPatch(patch: String) {
         if (patch.isEmpty()) return
+        val batch = runCatching { traced("lui.parsePatch") { LuiPatchBatch.parse(patch) } }
+        mainHandler.post { applyPatch(batch) }
+    }
+
+    private fun applyPatch(patch: String) {
+        if (patch.isNotEmpty()) applyPatch(runCatching { LuiPatchBatch.parse(patch) })
+    }
+
+    private fun applyPatch(batch: Result<LuiPatchBatch>) {
         if (awaitingRendererSnapshot) {
             requestRendererSnapshot()
             return
         }
         try {
-            val t0 = SystemClock.elapsedRealtimeNanos()
-            patchFilter.applyJson(patch)
-            val ms = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
-            if (ms > 20) Log.d("GraphLifecycle", "applyJson took ${"%.1f".format(ms)}ms for ${patch.length} chars")
+            traced("lui.applyPatch") { patchFilter.apply(batch.getOrThrow()) }
         } catch (error: Throwable) {
             awaitingRendererSnapshot = true
             Log.w("LogseqRuntime", "Rejected UI delta; requesting authoritative snapshot", error)
@@ -292,16 +442,19 @@ internal class LogseqRuntime(
     private fun requestRendererSnapshot() {
         if (rendererSnapshotPending) return
         rendererSnapshotPending = true
-        try {
-            bridge.resync(::applyRendererSnapshot)
-        } catch (failure: Throwable) {
-            rendererSnapshotPending = false
-            reportError(failure)
-            startupError = failure
+        NativeCoreThread.execute {
+            try {
+                bridge.resync { snapshot -> mainHandler.post { applyRendererSnapshot(snapshot) } }
+            } catch (failure: Throwable) {
+                mainHandler.post {
+                    rendererSnapshotPending = false
+                    reportError(failure)
+                    startupError = failure
+                }
+            }
         }
     }
 
-    @Synchronized
     private fun applyRendererSnapshot(snapshot: String) {
         rendererSnapshotPending = false
         try {
@@ -315,14 +468,17 @@ internal class LogseqRuntime(
     }
 
     private suspend fun applyCoreResponse(response: String) {
-        // Patch decode + retained-tree mutation are expensive on big graphs
-        // (~0.5s for a 461KB journal patch); keep them off the main thread on a
-        // single-threaded dispatcher so patch ordering stays serial.
-        withContext(patchDispatcher) { applyPatch(bridge.applySnapshot(response)) }
+        // Decode big snapshot patches (~0.5s for a 461KB journal) on the core
+        // thread; the retained tree is only mutated on the main thread.
+        onCore { deliverPatch(bridge.applySnapshot(response)) }
+        finishAppliedCoreResponse(response)
+    }
+
+    private suspend fun finishAppliedCoreResponse(response: String) {
         outlinerCommands.deliver(response)
         trackSyncState(response)
         ensureGraphEventsSync()
-        effectDrain?.let { drain -> scope.launch { drain.drain(scope) } }
+        launchDrain()
     }
 
     // The core reports the sync cursor and selected graph on every
@@ -334,6 +490,7 @@ internal class LogseqRuntime(
             pendingSyncRequested = false
             pendingSyncJob?.cancel()
         }
+        if (!response.contains("\"appliedServerT\"") && !response.contains("\"selectedGraphId\"")) return
         runCatching {
             val result = JSONObject(response).optJSONObject("result") ?: return
             if (result.has("appliedServerT") && !result.isNull("appliedServerT")) {
@@ -345,10 +502,45 @@ internal class LogseqRuntime(
         }
     }
 
+    fun onActivityStarted() {
+        activityStopped = false
+        widgetRefreshJob?.cancel()
+    }
+
+    fun onActivityStopped() {
+        activityStopped = true
+        scheduleStoppedWidgetRefresh()
+    }
+
+    private fun scheduleStoppedWidgetRefresh() {
+        if (!activityStopped || !ownsCore) return
+        widgetRefreshPending = true
+        if (widgetRefreshJob?.isActive == true) return
+        widgetRefreshJob = scope.launch {
+            while (activityStopped && widgetRefreshPending) {
+                widgetRefreshPending = false
+                AndroidWidgetContent.refresh(activity.applicationContext, bridge::callCore)
+            }
+        }
+    }
+
+    private suspend fun setWidgetTaskStatus(change: WidgetTaskStatusChange): Boolean {
+        val response = bridge.callCore(change.request())
+        val saved = JSONObject(response).optBoolean("ok")
+        AndroidWidgetContent.refresh(activity.applicationContext, bridge::callCore)
+        if (saved) {
+            applyCoreResponse(response)
+            requestSyncNow()
+        }
+        return saved
+    }
+
     // --- Graph events WebSocket (port of iOS startSync/runGraphEventsOnce) ---
 
     private suspend fun restoreCoreAccessToken(): String? {
-        val token = platformEffects.restoreAccessToken()?.takeIf { it.isNotBlank() } ?: return null
+        val token = withContext(Dispatchers.IO) {
+            platformEffects.restoreAccessToken()
+        }?.takeIf { it.isNotBlank() } ?: return null
         if (token == configuredAccessToken) return token
         val response = bridge.callCore(JSONObject()
             .put("apiVersion", 1).put("method", "dispatch")
@@ -397,8 +589,8 @@ internal class LogseqRuntime(
                 }
                 if (token.isNullOrBlank() || !isActive) break
                 val sync = AndroidGraphEventsSync(
-                    callCore = bridge::callCore,
-                    applyResponse = ::applyCoreResponse,
+                    callCore = bridge::callCoreAndApplySnapshot,
+                    applyResponse = ::finishAppliedCoreResponse,
                     onChangesApplied = { requestSyncNow() },
                     isCancelled = { !isActive },
                 )
@@ -416,12 +608,20 @@ internal class LogseqRuntime(
                 when (outcome) {
                     is AndroidGraphEventsSync.SessionOutcome.SnapshotRequired -> {
                         logRuntime("info", "core", "snapshot required for $graphId")
-                        val recovery = runCatching { graphLifecycle?.openGraphForResync(graphId) }.getOrNull()
+                        val recovery = runCatching { graphLifecycle?.openGraphForResync(graphId) }.getOrElse {
+                            if (it is kotlinx.coroutines.CancellationException) throw it
+                            null
+                        }
                         if (recovery is NativeEffectResolution.CoreResponse) {
                             applyCoreResponse(recovery.response)
                         }
                         if (!graphSyncEligibility.canSync(hasAuthenticatedSession, hasOpenGraph)) break
-                        val wait = sync.completeSnapshot(recovery?.succeeded == true)
+                        val failureMessage = when (recovery) {
+                            is NativeEffectResolution.Failure -> recovery.message
+                            is NativeEffectResolution.Discard -> recovery.message.substringAfter('\n')
+                            else -> null
+                        }
+                        val wait = sync.completeSnapshot(recovery?.succeeded == true, failureMessage)
                         if (wait > 0) kotlinx.coroutines.delay(wait)
                     }
                     is AndroidGraphEventsSync.SessionOutcome.Retry -> {
@@ -458,8 +658,8 @@ internal class LogseqRuntime(
             pendingSyncRequested = false
             if (restoreCoreAccessToken().isNullOrBlank()) return
             AndroidPendingSyncPump(
-                callCore = bridge::callCore,
-                applyResponse = ::applyCoreResponse,
+                callCore = bridge::callCoreAndApplySnapshot,
+                applyResponse = ::finishAppliedCoreResponse,
                 isCancelled = { !job.isActive },
                 log = { level, message -> logRuntime(level, "core", message) },
                 sendWebSocket = { graphEventsSync?.sendPending(it) },
@@ -494,7 +694,50 @@ internal class LogseqRuntime(
         }
     }
 
+    var accountProfileOpen by androidx.compose.runtime.mutableStateOf(false)
+        private set
+
+    fun closeAccountProfile() {
+        accountProfileOpen = false
+        scope.launch { hostUpdate("resume-settings", "null") }
+    }
+
+    suspend fun refreshAccountProfileToken() {
+        try { restoreCoreAccessToken() }
+        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (_: Exception) { logRuntime("warn", "sync", "Profile saved. Sync authentication will refresh on retry.") }
+    }
+
+    private val mainThreadEffectKinds = setOf(
+        "present-account-profile",
+        "present-attachment",
+        "delete-local-graph",
+        "save-settings",
+        "sign-in",
+        "sign-out",
+    )
+
     private suspend fun executeEffect(effect: NativeEffect): NativeEffectResolution {
+        if (effect.kind in mainThreadEffectKinds) {
+            return withContext(Dispatchers.Main) { executeEffectOnMain(effect) }
+        }
+        val executor = coreEffects
+            ?: return NativeEffectResolution.Discard(
+                succeeded = false,
+                message = "The native core effect executor is unavailable",
+            )
+        val resolution = executor.execute(effect)
+        if (effect.kind == "save-outliner-editing" && resolution.succeeded) {
+            mainHandler.post { scheduleStoppedWidgetRefresh() }
+        }
+        return resolution
+    }
+
+    private suspend fun executeEffectOnMain(effect: NativeEffect): NativeEffectResolution {
+        if (effect.kind == "present-account-profile") {
+            accountProfileOpen = true
+            return NativeEffectResolution.Discard()
+        }
         if (effect.kind == "present-attachment") {
             return try {
                 if (effect.text == "audio") {
@@ -538,6 +781,7 @@ internal class LogseqRuntime(
         }
         val resolution = executor.execute(effect)
         if (resolution is NativeEffectResolution.CoreResponse) trackSyncState(resolution.response)
+        if (effect.kind == "save-outliner-editing" && resolution.succeeded) scheduleStoppedWidgetRefresh()
         if (deletingOpenGraph) {
             if (resolution.succeeded) {
                 platformEffects.persistSelectedGraphId("")
@@ -652,14 +896,12 @@ internal class LogseqRuntime(
             val restoredAuthentication = restoreAndroidAuthentication(hasStoredSession, platformEffects::restoreAccessToken)
             hasAuthenticatedSession = restoredAuthentication.hasSession
             if (hasStoredSession && !restoredAuthentication.hasSession) {
-                applyPatch(
-                    bridge.applyHostUpdate(
-                        kind = "authentication",
-                        payload = JSONObject()
-                            .put("state", "signedOut")
-                            .put("errorMessage", JSONObject.NULL)
-                            .toString(),
-                    )
+                hostUpdate(
+                    kind = "authentication",
+                    payload = JSONObject()
+                        .put("state", "signedOut")
+                        .put("errorMessage", JSONObject.NULL)
+                        .toString(),
                 )
                 AndroidLaunchMetrics.report("authentication_published")
             }
@@ -675,15 +917,27 @@ internal class LogseqRuntime(
             configuredAccessToken = restoredAuthentication.accessToken
             applyCoreResponse(restored.catalogResponse)
             graphCatalogAutoRefresh?.rememberCatalog(restored.catalogResponse)
-            applyPatch(
-                bridge.applyHostUpdate(
-                    kind = "local-graph-ids",
-                    payload = org.json.JSONArray(restored.localGraphIds).toString(),
-                )
+            hostUpdate(
+                kind = "local-graph-ids",
+                payload = org.json.JSONArray(restored.localGraphIds).toString(),
             )
             hasOpenGraph = restored.graphResponse != null
             restored.graphResponse?.let { applyCoreResponse(it) }
-            applyPatch(bridge.applyHostUpdate("graph-loading", "false"))
+            uiSession.getString("session", null)?.let { session ->
+                hostUpdate("restore-ui-session", session)
+            }
+            hostUpdate("push-preference", discussionPush.preferences.json().toString())
+            deliverDiscussionPush()
+            if (isOpeningInitialWidgetBlock) {
+                try {
+                    appEntries.deliverInitialWidgetBlocks(::reportWidgetLinkError)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    reportWidgetLinkError(error)
+                }
+            }
+            hostUpdate("graph-loading", "false")
             // The catalog patch carries the authentication snapshot the UI
             // renders against; by now auth state is published either way.
             AndroidLaunchMetrics.report("authentication_published")
@@ -699,7 +953,10 @@ internal class LogseqRuntime(
             throw cancelled
         } catch (error: Throwable) {
             reportError(error)
-            applyPatch(bridge.applyHostUpdate("graph-loading", "false"))
+            hostUpdate("graph-loading", "false")
+        } finally {
+            isRestoringInitialGraph = false
+            isOpeningInitialWidgetBlock = false
         }
     }
 
@@ -714,11 +971,26 @@ internal class LogseqRuntime(
 
     // --- App entries (deep links + share intents) ---
 
+    private fun reportQueuedAppEntryError(error: Throwable) {
+        if (error is AndroidAppEntryRejected &&
+            (error.code == "outliner_effect_failed" || error.code == "outliner_command_failed")
+        ) {
+            reportWidgetLinkError(error)
+        } else {
+            reportError(error)
+        }
+    }
+
+    private fun reportWidgetLinkError(error: Throwable) {
+        reportError(error)
+        LogseqDialogs.notifyError(error.message ?: "The linked block could not be opened.")
+    }
+
     private suspend fun handleAppEntry(entry: AndroidAppEntry) {
         logRuntime("info", "ui", "Handling Android app entry ${entry.kind}")
         when (entry.kind) {
             AndroidAppEntryKind.OpenCapture ->
-                applyPatch(bridge.applyHostUpdate("open-capture", "{}"))
+                hostUpdate("open-capture", "{}")
             AndroidAppEntryKind.OpenJournal -> applyAppEntryCoreRequest(
                 JSONObject()
                     .put("apiVersion", 1)
@@ -758,7 +1030,9 @@ internal class LogseqRuntime(
         val response = bridge.callCore(request)
         val decoded = JSONObject(response)
         if (!decoded.optBoolean("ok")) {
-            throw AndroidAppEntryRejected("The native core rejected the Android app entry")
+            val error = decoded.optJSONObject("error")
+            val message = error?.optString("message")?.takeIf(String::isNotBlank)
+            throw AndroidAppEntryRejected(message ?: "The native core rejected the Android app entry", error?.optString("code"))
         }
         applyCoreResponse(response)
         val result = decoded.optJSONObject("result")
@@ -772,10 +1046,10 @@ internal class LogseqRuntime(
             return
         }
         result?.optString("deepLinkNodeUuid")?.takeIf { it.isNotEmpty() && it != "null" }?.let { uuid ->
-            applyPatch(bridge.applyHostUpdate("open-node", JSONObject.quote(uuid)))
+            hostUpdate("open-node", JSONObject.quote(uuid))
         }
         decoded.optJSONObject("result")?.optString("deepLinkQuickAction")?.takeIf(String::isNotEmpty)?.let { action ->
-            applyPatch(bridge.applyHostUpdate("open-quick-action", JSONObject.quote(action)))
+            hostUpdate("open-quick-action", JSONObject.quote(action))
         }
     }
 
@@ -840,11 +1114,13 @@ internal class LogseqRuntime(
 
     private suspend fun handleOutlinerCommandBatch(batch: OutlinerPlatformCommandBatch) {
         for (command in batch.commands) {
+            if (command.type.startsWith("setClipboard")) clipboardImageJob?.cancel()
             when (command.type) {
                 "haptic" -> performHaptic(command.style)
                 "confirmDelete" -> confirmDeletion(command.uuids)
                 "setClipboardText" -> platformServices.copyText(command.text.orEmpty())
                 "setClipboardBlocks" -> com.logseq.logseq.AndroidBlockClipboard.copy(activity, command.text.orEmpty())
+                "setClipboardImages" -> command.imageClipboard?.let(::copyImages)
                 "setClipboardReferences" -> platformServices.copyText(
                     command.uuids.joinToString("\n") { "[[$it]]" }
                 )
@@ -861,13 +1137,30 @@ internal class LogseqRuntime(
         }
     }
 
+    private fun copyImages(clipboard: OutlinerPlatformCommand.ImageClipboard) {
+        val timestamp = platformServices.clipboardTimestamp()
+        clipboardImageJob = scope.launch {
+            try {
+                val paths = clipboard.images.map { image ->
+                    graphAssetLoader.load(image.uuid, image.assetType, clipboard.graphId)
+                }
+                platformServices.copyImages(paths, replacing = timestamp)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                reportError(error)
+                LogseqDialogs.notifyError(error.message ?: "The image could not be copied")
+            }
+        }
+    }
+
     private fun performHaptic(style: String?) {
         val view = activity.window.decorView
         val constant = when (style) {
-            "selection" -> android.view.HapticFeedbackConstants.CLOCK_TICK
-            else -> android.view.HapticFeedbackConstants.LONG_PRESS
+            "selection" -> HapticFeedbackConstantsCompat.CONFIRM
+            else -> HapticFeedbackConstantsCompat.LONG_PRESS
         }
-        view.performHapticFeedback(constant)
+        ViewCompat.performHapticFeedback(view, constant)
     }
 
     private suspend fun confirmDeletion(blockIds: List<String>) {
@@ -875,8 +1168,8 @@ internal class LogseqRuntime(
         val confirmed = com.logseq.logseq.ui.extensions.LogseqDialogs
             .confirmDeletion(blockIds.size > 1)
         if (confirmed) {
-            applyPatch(bridge.applyHostUpdate("confirm-outliner-delete", "null"))
-            effectDrain?.let { drain -> scope.launch { drain.drain(scope) } }
+            hostUpdate("confirm-outliner-delete", "null")
+            launchDrain()
         }
     }
 
@@ -921,14 +1214,18 @@ internal class LogseqRuntime(
         graphCatalogAutoRefresh?.dispose()
         effectDrain?.dispose()
         bridge.onCoreIdle = null
-        if (ownsCore) NativeCoreSession.syncActive = null
+        if (ownsCore) {
+            NativeCoreSession.syncActive = null
+            NativeCoreSession.updateActiveWidgetTask = null
+            NativeCoreSession.refreshActiveRandomWidget = null
+        }
         runtimeJob.cancel()
         NativeCoreSession.cleanupScope.launch {
             runtimeJob.join()
             graphProgress = null
             if (ownsCore) {
                 AndroidGraphImportProgress.listener = null
-                try { bridge.close() }
+                try { withContext(NativeCoreThread.dispatcher) { bridge.close() } }
                 finally {
                     ownsCore = false
                     NativeCoreSession.gate.unlock(this@LogseqRuntime)

@@ -53,6 +53,7 @@ type pending_property =
 type pending_properties =
   { uuid : string
   ; changes : property_change list
+  ; updated_at : int option
   }
 
 type pending_insert =
@@ -74,8 +75,11 @@ type pending_asset =
   ; asset_type : string
   ; asset_size : int
   ; asset_checksum : string
+  ; image_dimensions : (int * int) option
   ; transcript : pending_insert option
   }
+
+val image_dimensions_of_json : Yojson.Basic.t -> (int * int) option
 
 type pending_moves =
   { moves : pending_move list
@@ -148,6 +152,8 @@ type pending_property_value =
 
 type pending_intent =
   | Atomic of pending_intent list
+  | Add_comment of Collaboration.comment_write
+  | Set_reaction of Collaboration.reaction_write
   | Set_key_value of { key : string; value : semantic_value option }
   | Create_property_value of pending_property_value
   | Save_title of pending_title
@@ -182,6 +188,8 @@ val normalize_operation :
 val subtree_uuids : Datascript.db -> string list -> string list
 val search_visible_property : string -> bool
 val affected_uuids : Datascript.db -> pending_intent -> string list
+val task_status_edit : now:int -> uuid:string -> expected:semantic_value option ->
+  value:semantic_value option -> pending_intent
 val safe_to_rebase : pending_intent -> bool
 val committed_despite_later_changes :
   int -> Datascript.db -> pending_operation -> bool
@@ -198,6 +206,7 @@ val json_object : (string * Yojson.Basic.t) list -> Yojson.Basic.t
 val option_json : ('a -> Yojson.Basic.t) -> 'a option -> Yojson.Basic.t
 val option_value : (Yojson.Basic.t -> 'a) -> Yojson.Basic.t -> 'a option
 val save : string -> pending_operation -> unit
+val find_opt : string -> string -> pending_operation option
 val list : string -> pending_operation list
 val set_state : string -> string -> pending_state -> unit
 val remove : string -> string -> unit

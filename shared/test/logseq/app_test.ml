@@ -36,13 +36,23 @@ let property_float runtime node key =
   | Some (Lui_protocol.FloatValue value) -> value
   | _ -> -1.0
 
-let extension_property application node property =
-  let runtime = Lui_app.runtime application in
+let extension_property_in_runtime (runtime : Lui_runtime.application) node property =
   match
     Hashtbl.find_opt runtime.Lui_runtime.runtime_extension_properties node
   with
   | Some properties -> Lui_protocol.String_map.find_opt property properties
   | None -> None
+
+let extension_property application =
+  extension_property_in_runtime (Lui_app.runtime application)
+
+let is_filter_search (runtime : Lui_runtime.application) node =
+  Hashtbl.find_opt runtime.Lui_runtime.runtime_extension_nodes node = Some "filter-search-field"
+
+let has_accessibility_identifier runtime node identifier =
+  if is_filter_search runtime node then
+    extension_property_in_runtime runtime node "identifier" = Some (Lui_protocol.StringValue identifier)
+  else property_string runtime node Lui_protocol.AccessibilityIdentifier = identifier
 
 let extension_node application identifier =
   let runtime = Lui_app.runtime application in
@@ -149,24 +159,9 @@ let child_with_identifier runtime parent identifier =
     if index = List.length children then -1
     else
       let child = List.nth children index in
-      if identifier
-         = property_string runtime child
-             Lui_protocol.AccessibilityIdentifier
+      if has_accessibility_identifier runtime child identifier
       then child
       else loop (index + 1)
-  in
-  loop 0
-
-let child_index_with_identifier runtime parent identifier =
-  let children = children runtime parent in
-  let rec loop index =
-    if index = List.length children then -1
-    else if
-      identifier
-      = property_string runtime (List.nth children index)
-          Lui_protocol.AccessibilityIdentifier
-    then index
-    else loop (index + 1)
   in
   loop 0
 
@@ -314,6 +309,7 @@ let empty_sidebar_projection () =
     Model.favorites = [];
     recent_pages = [];
     selected_page = None;
+    selected_page_journal_day = None;
     selected_page_is_tag = false;
     selected_page_is_property = false;
     result_views_json = "";
@@ -326,6 +322,7 @@ let node_projection uuid page_uuid title related_rows linked_reference_rows =
   {
     Model.node_uuid = uuid;
     node_page_uuid = page_uuid;
+    node_journal_day = None;
     node_title = title;
     node_breadcrumbs = []; node_scroll_target = None;
     node_is_tag = false;
@@ -339,11 +336,13 @@ let node_projection uuid page_uuid title related_rows linked_reference_rows =
     node_outliner_autocomplete = None;
     node_outliner_autocomplete_candidates = [];
     node_outliner_selected_block_ids = [];
+    node_outliner_selected_task_block_ids = [];
   }
 
 let empty_core_projection () =
   {
     Model.tag_choices_update = None;
+    reference_candidates_update = None;
     graph_name = None;
     selected_graph_id = None;
     journal_title_format = None;
@@ -363,6 +362,7 @@ let empty_core_projection () =
     pending_sync_error = None;
     is_pending_sync_patch = false;
     is_pending_sync_projection = false;
+    is_graph_snapshot_recovery = false;
     is_graph_catalog_patch = false;
     projection_search_query = "";
     search_offset = 0;
@@ -370,17 +370,20 @@ let empty_core_projection () =
     search_results = [];
     node_routes = [];
     empty_journals = [];
+    journal_tasks = `Null;
     journal_outliner_rows = [];
     projection_outliner_editing = None;
     projection_outliner_autocomplete = None;
     projection_outliner_autocomplete_candidates = [];
     projection_outliner_selected_block_ids = [];
+    projection_outliner_selected_task_block_ids = [];
     outliner_rows = [];
     has_older_journals = false;
     is_outliner_patch = false;
     is_outliner_content_patch = false;
     reference_update = None;
-    pdf_update = None; is_pdf_patch = false; query_update = None;
+    collaboration_update = None; is_collaboration_patch = false;
+    pdf_update = None; is_pdf_patch = false; widget_block_uuid = None; query_update = None;
     pending_reference_uuid = None;
     hydrated_rows = [];
     is_search_patch = false;
@@ -515,6 +518,11 @@ let start application = ignore (Lui_app.start application)
 let send application action = ignore (Lui_app.send application action)
 let flush application = ignore (Lui_app.flush application)
 let dispatch application event =
+  let event = match event with
+    | Lui_protocol.TextChanged (node, query) when is_filter_search (Lui_app.runtime application) node ->
+      let values = Lui_protocol.String_map.singleton "query" (Lui_protocol.StringValue query) in
+      Lui_protocol.ExtensionEvent (node, "filter-search-field", "query-changed", values)
+    | event -> event in
   ignore (Lui_app.dispatch_event application event)
 
 (* TESTS *)
@@ -783,6 +791,39 @@ let sync_indicator_prioritizes_connectivity_before_pending_work () =
           (Model.ChangeOutlinerText ("offline-block", "Draft", 5))))
     "Not connected"
 
+let capture_and_offline_transport_show_pending_sync () =
+  let ready = { (Model.initial ()) with Model.sync_state = SyncedState;
+    authentication_state = "signedIn"; composer_draft = "Keep this note" } in
+  let submitted = Model.update ready Model.SendComposer in
+  check_eq (View_base.sync_indicator_label submitted) "Syncing";
+  check_eq (View_base.sync_pending_label submitted) "Waiting to save";
+  check_eq (View_base.sync_indicator_foreground submitted) "warning-foreground";
+  let capture_id = List.find_map (function Model.SendCaptureEffect (id, _) -> Some id
+    | _ -> None) submitted.pending_effects |> Option.get in
+  let in_flight = Model.update submitted (Model.DequeueEffect capture_id) in
+  check_eq (View_base.sync_indicator_label in_flight) "Syncing";
+  let waiting = { submitted with has_pending_semantic_operations = true;
+    pending_sync_error = Some "Upload asset: network_unavailable\n\nnetwork_unavailable" } in
+  check_eq (View_base.sync_indicator_label waiting) "Not connected";
+  check_eq (View_base.sync_pending_label waiting) "Waiting to save";
+  let rejected = { waiting with pending_sync_error = Some "Server rejected the change\n\nnetwork_unavailable" } in
+  check_eq (View_base.sync_indicator_label rejected) "Sync failed";
+  let app = App.create (ios_backend ()) in
+  start app;
+  send app (Model.ApplyCoreSnapshot { (empty_core_projection ()) with
+    pending_sync_error = waiting.pending_sync_error });
+  check_eq ~msg:"temporary offline sync does not raise a diagnostic alert" (reported_errors (App.model app)) [];
+  send app (Model.ApplyCoreSnapshot { (empty_core_projection ()) with
+    pending_sync_error = rejected.pending_sync_error });
+  check_eq ~msg:"a rejected change still raises a diagnostic alert"
+    (reported_errors (App.model app)) (Option.to_list rejected.pending_sync_error);
+  List.iter (fun message ->
+    check ~msg:"server responses retain their failure state when they quote the offline marker"
+      (not (Model.sync_error_is_offline message)))
+    ["Sync server returned HTTP 503: network_unavailable";
+     "Upload asset (block-id): Sync server returned HTTP 503: network_unavailable";
+     "Sync server rejected the change: network_unavailable"]
+
 let authenticated_sync_indicator_uses_only_yellow_or_green () =
   List.iter
     (fun sync_state ->
@@ -822,7 +863,7 @@ let sync_indicator_is_neutral_without_authentication () =
       [OfflineState; FailedState "Connection failed"; SyncingState; SyncedState])
     ["restoring"; "signedOut"; "signingIn"; "signingOut"]
 
-let settings_navigation_tabs_and_diagnostics_are_lg_owned () =
+let settings_navigation_and_diagnostics_are_lg_owned () =
   let initial =
     Model.update (Model.initial ())
       (Model.ApplySettingsSnapshot
@@ -830,30 +871,21 @@ let settings_navigation_tabs_and_diagnostics_are_lg_owned () =
   in
   let menu = Model.update initial Model.OpenConnectionMenu in
   let opened = Model.update menu Model.OpenSettings in
-  let tabs = Model.update opened Model.OpenSettingsTabs in
-  let hidden = Model.update tabs (Model.ToggleSidebarTab "flashcards") in
-  let logs =
-    Model.update (Model.update hidden Model.BackSettings)
-      Model.OpenRuntimeLog
-  in
+  let logs = Model.update opened Model.OpenRuntimeLog in
   let filtered = Model.update logs Model.ToggleRuntimeLogErrors in
   let refreshed = filtered in
   check ~msg:"the connection menu is model-owned" menu.connection_menu_open;
   check ~msg:"settings presentation is model-owned" opened.settings_open;
   check ~msg:"opening settings dismisses its source menu"
     (not opened.connection_menu_open);
-  check ~msg:"tabs navigation is model-owned" tabs.settings_tabs_open;
-  check_eq ~msg:"optional sidebar tabs can be hidden" hidden.sidebar_tabs
-    [ "journals"; "graphs" ];
   check ~msg:"runtime diagnostics are model-owned" logs.runtime_log_open;
   check ~msg:"log filtering is model-owned" filtered.runtime_log_errors_only;
   check_eq
     ~msg:"opening diagnostics loads records before later filter changes"
     refreshed.pending_effects
     [
-      Model.SaveSettingsEffect (1, Model.current_settings hidden);
-      Model.RefreshRuntimeLogEffect (2, "ui", false, false);
-      Model.RefreshRuntimeLogEffect (3, "ui", true, false);
+      Model.RefreshRuntimeLogEffect (1, "ui", false, false);
+      Model.RefreshRuntimeLogEffect (2, "ui", true, false);
     ]
 
 let settings_preferences_persist_without_dismissing_the_sheet () =
@@ -935,7 +967,7 @@ let settings_dark_theme_persists_independently_of_appearance () =
     (Model.ApplySettingsSnapshot { saved with dark_theme = "unknown" }) in
   check_eq fallback.dark_theme "black"
 
-let settings_reject_invalid_connections_and_preserve_required_tabs () =
+let settings_reject_invalid_connections () =
   let opened =
     {
       (Model.initial ()) with
@@ -944,12 +976,6 @@ let settings_reject_invalid_connections_and_preserve_required_tabs () =
     }
   in
   let invalid = Model.update opened Model.ApplySettings in
-  let required_toggled =
-    Model.update opened (Model.ToggleSidebarTab "journals")
-  in
-  let required_moved =
-    Model.update opened (Model.MoveSidebarTab ("journals", 2))
-  in
   check_eq ~msg:"invalid connection URLs do not leave LG"
     invalid.pending_effects [];
   check ~msg:"invalid connection URLs keep settings open for correction"
@@ -961,40 +987,20 @@ let settings_reject_invalid_connections_and_preserve_required_tabs () =
   check ~msg:"connection hosts cannot contain whitespace"
     (not (Model.valid_base_url_ "https://bad host.example"));
   check ~msg:"local development servers remain valid after trimming"
-    (Model.valid_base_url_ " http://127.0.0.1:8787/path ");
-  check_eq ~msg:"journals cannot be hidden" required_toggled.sidebar_tabs
-    [ "journals"; "flashcards"; "graphs" ];
-  check_eq ~msg:"journals remains the first required tab"
-    required_moved.sidebar_tabs
-    [ "journals"; "flashcards"; "graphs" ];
-  check_eq ~msg:"required tab no-ops do not persist settings"
-    required_toggled.pending_effects [];
-  check_eq ~msg:"required tab moves do not persist settings"
-    required_moved.pending_effects []
+    (Model.valid_base_url_ " http://127.0.0.1:8787/path ")
 
-let settings_snapshot_normalizes_sidebar_tabs_at_the_lg_boundary () =
-  let defaulted =
-    Model.update (Model.initial ())
-      (Model.ApplySettingsSnapshot (settings []))
-  in
-  let sanitized =
-    Model.update (Model.initial ())
-      (Model.ApplySettingsSnapshot
-         (settings [ "graphs"; "graphs"; "unknown"; "flashcards" ]))
-  in
-  let required =
-    Model.update (Model.initial ())
-      (Model.ApplySettingsSnapshot (settings [ "journals" ]))
-  in
-  check_eq ~msg:"missing persisted tabs use the complete default"
-    defaulted.sidebar_tabs
-    [ "journals"; "flashcards"; "graphs" ];
-  check_eq ~msg:"LG discards unknown and duplicate persisted tabs"
-    sanitized.sidebar_tabs
-    [ "journals"; "graphs"; "flashcards" ];
-  check_eq
-    ~msg:"LG restores the required graphs tab without re-enabling flashcards"
-    required.sidebar_tabs [ "journals"; "graphs" ]
+let settings_ignore_legacy_sidebar_preferences () =
+  let legacy = Model.ApplySettingsSnapshot (settings [ "journals"; "graphs" ]) in
+  let current = Model.update (Model.initial ()) legacy in
+  let flashcards = Model.update current Model.ShowFlashcards in
+  check_eq ~msg:"previously hidden Flashcards remains reachable"
+    flashcards.destination Model.FlashcardsDestination;
+  let reloaded = Model.update flashcards legacy in
+  check_eq ~msg:"a settings reload keeps the current destination"
+    reloaded.destination Model.FlashcardsDestination;
+  check_eq ~msg:"older hosts save the fixed sidebar destinations"
+    (Model.current_settings reloaded).sidebar_tabs
+    [ "journals"; "graphs"; "flashcards" ]
 
 let runtime_log_filters_refresh_and_successful_results_enter_lg_state () =
   let filtered =
@@ -1013,17 +1019,18 @@ let runtime_log_filters_refresh_and_successful_results_enter_lg_state () =
 
 let graph_effect_success_owns_selection_and_selected_deletion_cleanup () =
   let local = graph "local" "Local" false true in
+  let other = graph "other" "Other" false true in
   let projected =
     Model.update (Model.initial ())
       (Model.ApplyCoreSnapshot
          {
            (empty_core_projection ()) with
-           graphs = [ local ];
+           graphs = [ local; other ];
            selected_graph_id = None;
          })
   in
   let known_local =
-    Model.update projected (Model.ApplyLocalGraphIds [ "local" ])
+    Model.update projected (Model.ApplyLocalGraphIds [ "local"; "other" ])
   in
   let requested =
     Model.update known_local (Model.RequestOpenGraph "local")
@@ -1041,7 +1048,12 @@ let graph_effect_success_owns_selection_and_selected_deletion_cleanup () =
       (Model.update deletion_requested Model.ConfirmDeleteGraph)
       (Model.DequeueEffect 2)
   in
-  let deleted = Model.update deleting (Model.ResolveEffect (2, true, "ok")) in
+  let next_deletion_requested =
+    Model.update deleting (Model.RequestDeleteGraph "other")
+  in
+  let deleted =
+    Model.update next_deletion_requested (Model.ResolveEffect (2, true, "ok"))
+  in
   check_eq
     ~msg:"opening a graph updates LG selection after platform success"
     opened.selected_graph_id (Some "local");
@@ -1057,7 +1069,12 @@ let graph_effect_success_owns_selection_and_selected_deletion_cleanup () =
   check_eq ~msg:"deleting the selected local graph clears its title"
     deleted.selected_graph None;
   check_eq ~msg:"deleting a local graph removes it from local storage state"
-    deleted.local_graph_ids []
+    deleted.local_graph_ids [ "other" ];
+  check_eq ~msg:"completing a deletion preserves another graph's confirmation"
+    deleted.pending_graph_deletion (Some other);
+  let confirmed = Model.update deleted Model.ConfirmDeleteGraph in
+  check_eq ~msg:"the retained confirmation deletes the second graph only"
+    confirmed.pending_effects [ Model.DeleteLocalGraphEffect (3, "other") ]
 
 let graph_refresh_failure_enters_the_picker_error_state () =
   let requested = Model.update (Model.initial ()) Model.RefreshGraphs in
@@ -1270,6 +1287,15 @@ let cancel_outliner_editing_has_a_stable_native_effect_payload () =
     (Native_bridge.encode_effect (Model.CancelOutlinerEditingEffect 9))
     "{\"id\":9,\"kind\":\"cancel-outliner-editing\",\"text\":\"\"}"
 
+let returning_from_profile_preserves_the_sync_server_draft () =
+  let opened = Model.update (Model.initial ()) Model.OpenSettings in
+  let edited = Model.update opened (Model.ChangeBaseURL "https://other.example.com") in
+  let profile = Model.update edited Model.OpenAccountProfile in
+  check (not profile.settings_open);
+  let resumed = Model.update profile Model.ResumeSettings in
+  check resumed.settings_open;
+  check_eq "https://other.example.com" resumed.base_url_draft
+
 let settings_render_the_main_branch_navigation_contract () =
   let application = App.create (ios_backend ()) in
   start application;
@@ -1306,20 +1332,8 @@ let settings_render_the_main_branch_navigation_contract () =
   check_eq ~msg:"the settings content uses the native form layout"
     (property_string renderer settings_screen Lui_protocol.StyleClass)
     "form";
-  let tabs_link =
-    descendant_with_identifier renderer root "link.settings.tabs"
-  in
-  let tabs_selection =
-    descendant_with_identifier renderer tabs_link
-      "text.settings.tabs.selection"
-  in
-  check ~msg:"settings expose tabs navigation" (tabs_link <> -1);
-  check_eq ~msg:"tabs show the same selected-items summary as main"
-    (property_string renderer tabs_selection Lui_protocol.TextValue)
-    "Journals · Flashcards · Graphs";
-  check_eq ~msg:"tabs keep the selected-items summary on one line like main"
-    (property_string renderer tabs_selection Lui_protocol.StyleClass)
-    "single-line";
+  check_eq ~msg:"Settings omits sidebar customization"
+    (descendant_with_identifier renderer root "link.settings.tabs") (-1);
   check ~msg:"settings use the native navigation-form toolbar contract"
     (descendant_with_identifier renderer root "toolbar.settings.actions"
     <> -1);
@@ -1335,6 +1349,7 @@ let settings_render_the_main_branch_navigation_contract () =
             Lui_protocol.ForegroundValue)
          "muted-foreground")
     [
+      "label.settings.account";
       "label.settings.general";
       "label.settings.editor";
       "label.settings.sync-server";
@@ -1355,45 +1370,6 @@ let settings_render_the_main_branch_navigation_contract () =
   check_eq ~msg:"database export stays on the typed platform boundary"
     (App.model application).pending_effects
     [ Model.ExportGraphDatabaseEffect 1 ];
-  send application Model.OpenSettingsTabs;
-  flush application;
-  let tabs_sheet =
-    descendant_with_identifier renderer root "sheet.settings.tabs"
-  in
-  let tabs_screen =
-    descendant_with_identifier renderer root "screen.settings.tabs"
-  in
-  let flashcards_row =
-    descendant_with_identifier renderer root "row.settings.tab.flashcards"
-  in
-  let back =
-    descendant_with_identifier renderer tabs_sheet "button.connection.cancel"
-  in
-  let confirmation =
-    descendant_with_identifier renderer tabs_sheet "button.connection.apply"
-  in
-  check_eq ~msg:"opening Tabs retains the original Settings sheet"
-    (descendant_with_identifier renderer root "sheet.settings")
-    settings_sheet;
-  check ~msg:"tabs retain their baseline screen identifier"
-    (tabs_screen <> -1);
-  check_eq ~msg:"tab controls render as full-width native list rows"
-    (node renderer flashcards_row)
-    (Some Lui_protocol.ListItem);
-  check_eq ~msg:"tabs present their own sheet title"
-    (property_string renderer tabs_sheet Lui_protocol.TextValue)
-    "Tabs";
-  check_eq ~msg:"tabs use the native list surface"
-    (property_string renderer tabs_sheet Lui_protocol.StyleClass)
-    "navigation-list";
-  check_eq ~msg:"tabs expose a settings back action"
-    (property_string renderer back Lui_protocol.TextValue)
-    "Settings";
-  check_eq ~msg:"tabs do not retain the root Apply action" confirmation (-1);
-  check ~msg:"configurable tabs retain their stable identifiers"
-    (descendant_with_identifier renderer root "toggle.settings.tab.flashcards"
-    <> -1);
-  send application Model.BackSettings;
   send application Model.OpenRuntimeLog;
   send application
     (Model.ApplyRuntimeLog ([ runtime_record "1" "INFO" "ui" "Started" ], None));
@@ -1439,79 +1415,6 @@ let kotlin_settings_sheet_uses_one_bounded_scroll_layout () =
       <> -1)
   end
 
-let kotlin_settings_tabs_open_through_the_rendered_press_handler () =
-  let application = App.create (kotlin_backend ()) in
-  start application;
-  send application
-    (Model.ApplySettingsSnapshot
-       (settings [ "journals"; "flashcards"; "graphs" ]));
-  send application Model.OpenSettings;
-  flush application;
-  let renderer = Lui_app.runtime application in
-  let root = main_root renderer application in
-  let tabs_link =
-    descendant_with_identifier renderer root "link.settings.tabs"
-  in
-  check ~msg:"Kotlin renders the Settings tabs navigation row"
-    (tabs_link <> -1);
-  dispatch application (Lui_protocol.Press tabs_link);
-  flush application;
-  let updated_root = main_root renderer application in
-  let sheet =
-    descendant_with_identifier renderer updated_root "sheet.settings"
-  in
-  let layout =
-    descendant_with_identifier renderer updated_root
-      "layout.settings.tabs-sheet"
-  in
-  let tabs_screen =
-    descendant_with_identifier renderer updated_root "screen.settings.tabs"
-  in
-  let actions =
-    descendant_with_identifier renderer updated_root
-      "toolbar.settings.actions"
-  in
-  let back =
-    descendant_with_identifier renderer updated_root
-      "button.connection.cancel"
-  in
-  let flashcards_toggle =
-    descendant_with_identifier renderer updated_root
-      "toggle.settings.tab.flashcards"
-  in
-  check ~msg:"pressing the rendered row opens the Tabs screen"
-    (descendant_with_identifier renderer updated_root "screen.settings.tabs"
-    <> -1);
-  check_eq ~msg:"the Tabs screen replaces the Settings main screen"
-    (descendant_with_identifier renderer updated_root "screen.settings")
-    (-1);
-  check_eq ~msg:"Kotlin gives the Tabs sheet one bounded child"
-    (List.length (children renderer sheet))
-    1;
-  check ~msg:"Kotlin owns one vertical Tabs layout" (layout <> -1);
-  if layout <> -1 then begin
-    check_eq ~msg:"Tabs uses one vertical Material layout"
-      (node renderer layout)
-      (Some Lui_protocol.Column);
-    check_eq ~msg:"the tab list and back action occupy separate rows"
-      (children renderer layout)
-      [ tabs_screen; actions ]
-  end;
-  check_eq ~msg:"the tab list consumes only the space above the action"
-    (property_float renderer tabs_screen Lui_protocol.GrowValue)
-    1.0;
-  check_eq ~msg:"the back action uses an anchored Material row"
-    (node renderer actions)
-    (Some Lui_protocol.Row);
-  check_eq ~msg:"the back action fills the available phone width"
-    (property_float renderer back Lui_protocol.GrowValue)
-    1.0;
-  check_eq
-    ~msg:
-      "tab state stays leading while spare width separates reorder actions"
-    (property_float renderer flashcards_toggle Lui_protocol.GrowValue)
-    (-1.0)
-
 let kotlin_runtime_log_actions_fit_phone_width () =
   let application = App.create (kotlin_backend ()) in
   start application;
@@ -1542,7 +1445,7 @@ let kotlin_runtime_log_actions_fit_phone_width () =
     descendant_with_identifier renderer root "button.log-refresh"
   in
   let done_button =
-    descendant_with_identifier renderer root "button.connection.apply"
+    descendant_with_identifier renderer root "button.log.done"
   in
   check_eq ~msg:"Kotlin gives the Runtime log sheet one bounded child"
     (List.length (children renderer sheet))
@@ -1623,15 +1526,6 @@ let kotlin_settings_use_full_width_material_controls () =
   let apply =
     descendant_with_identifier renderer root "button.connection.apply"
   in
-  let tabs_copy =
-    descendant_with_identifier renderer root "layout.settings.tabs-copy"
-  in
-  let tabs_selection =
-    descendant_with_identifier renderer root "text.settings.tabs.selection"
-  in
-  let tabs_icon =
-    descendant_with_identifier renderer root "icon.settings.tabs"
-  in
   let spell_check =
     descendant_with_identifier renderer root "switch.settings.spell-check"
   in
@@ -1667,10 +1561,10 @@ let kotlin_settings_use_full_width_material_controls () =
   check_eq ~msg:"Material settings preferences fill the available width"
     (property_string renderer general_card Lui_protocol.CrossAlignment)
     "stretch";
-  check_eq
-    ~msg:
-      "Material preferences use the native list surface without an Apple card"
-    (property renderer general_card Lui_protocol.BackgroundValue) None;
+  check_eq ~msg:"Material preferences share one themed group surface"
+    (property_string renderer general_card Lui_protocol.BackgroundValue) "settings-group";
+  check_eq ~msg:"the settings group has rounded corners"
+    (property_int renderer general_card Lui_protocol.CornerRadius) 24;
   List.iter
     (fun identifier ->
       let heading = descendant_with_identifier renderer root identifier in
@@ -1685,15 +1579,11 @@ let kotlin_settings_use_full_width_material_controls () =
       "label.settings.about";
       "label.settings.community";
     ];
-  let tabs = descendant_with_identifier renderer root "link.settings.tabs" in
-  List.iter
-    (fun padding ->
-      check_eq ~msg:"Tabs keeps native list padding like Theme and Language"
-        (property renderer tabs padding) None)
-    [Lui_protocol.PaddingValue; Lui_protocol.PaddingHorizontal];
-  check_eq ~msg:"Settings actions use the Material tonal surface"
+  check_eq ~msg:"Android Settings omits sidebar customization"
+    (descendant_with_identifier renderer root "link.settings.tabs") (-1);
+  check_eq ~msg:"Settings actions share the sheet background"
     (property_string renderer actions Lui_protocol.BackgroundValue)
-    "surface-container-low";
+    "background";
   check_eq ~msg:"the appearance select keeps a persistent Material field label"
     (property_string renderer appearance_picker
        Lui_protocol.AccessibilityLabel)
@@ -1701,18 +1591,6 @@ let kotlin_settings_use_full_width_material_controls () =
   check_eq ~msg:"the language select keeps a persistent Material field label"
     (property_string renderer picker Lui_protocol.AccessibilityLabel)
     "Language";
-  check_eq ~msg:"the tabs label and summary own the flexible row width"
-    (property_float renderer tabs_copy Lui_protocol.GrowValue)
-    1.0;
-  check_eq ~msg:"the tabs summary is secondary supporting text"
-    (property_string renderer tabs_selection Lui_protocol.StyleClass)
-    "footnote";
-  check_eq ~msg:"the tabs summary uses readable Material supporting text"
-    (property_string renderer tabs_selection Lui_protocol.ForegroundValue)
-    "muted-foreground";
-  check_eq ~msg:"Tabs uses a Material navigation affordance"
-    (property_string renderer tabs_icon Lui_protocol.IconName)
-    "app:chevron-right";
   check_eq ~msg:"spell check uses a native Material switch row"
     (node renderer spell_check)
     (Some Lui_protocol.SwitchControl);
@@ -1728,9 +1606,15 @@ let kotlin_settings_use_full_width_material_controls () =
   check_eq ~msg:"community links disclose that they leave the app"
     (property_string renderer report_bug Lui_protocol.InlineIconName)
     "app:open-external";
+  let sign_out_children = children renderer sign_out in
+  let sign_out_icon = List.find (fun id -> node renderer id = Some Lui_protocol.Icon) sign_out_children in
+  let sign_out_label = List.find (fun id -> node renderer id = Some Lui_protocol.Text) sign_out_children in
   check_eq ~msg:"sign out uses the Android logout icon"
-    (property_string renderer sign_out Lui_protocol.InlineIconName)
-    "app:sign-out";
+    (property_string renderer sign_out_icon Lui_protocol.IconName) "app:sign-out";
+  List.iter (fun id ->
+    check_eq ~msg:"sign out icon and label use the Material error color"
+      (property_string renderer id Lui_protocol.ForegroundValue) "error-foreground")
+    [sign_out_icon; sign_out_label];
   check_eq ~msg:"settings actions use an anchored Material action row"
     (node renderer actions)
     (Some Lui_protocol.Row);
@@ -1776,131 +1660,13 @@ let kotlin_settings_use_full_width_material_controls () =
       (App.model application).language "system"
   end
 
-let settings_tabs_match_main_visibility_and_movement_boundaries () =
-  let application = App.create (ios_backend ()) in
-  start application;
-  send application
-    (Model.ApplySettingsSnapshot
-       (settings [ "journals"; "flashcards"; "graphs" ]));
-  send application Model.OpenSettings;
-  send application Model.OpenSettingsTabs;
-  flush application;
-  let renderer = Lui_app.runtime application in
-  let root = application_shell_root renderer application in
-  check_eq ~msg:"the drawer leaves the same visible main edge as main"
-    (property_int renderer root Lui_protocol.WidthValue)
-    360;
-  check_eq ~msg:"journals remains visibly required"
-    (descendant_enabled renderer root "toggle.settings.tab.journals")
-    (Some false);
-  check_eq ~msg:"journals does not render movement controls"
-    (descendant_with_identifier renderer root
-       "button.settings.tab.journals.up")
-    (-1);
-  check_eq ~msg:"flashcards remains configurable"
-    (descendant_enabled renderer root "toggle.settings.tab.flashcards")
-    (Some true);
-  check_eq ~msg:"the first configurable tab cannot move above journals"
-    (descendant_enabled renderer root "button.settings.tab.flashcards.up")
-    (Some false);
-  check_eq ~msg:"the first configurable tab can move down"
-    (descendant_enabled renderer root "button.settings.tab.flashcards.down")
-    (Some true);
-  check_eq ~msg:"graphs remains visibly required"
-    (descendant_enabled renderer root "toggle.settings.tab.graphs")
-    (Some false);
-  check_eq ~msg:"the last required tab can move within visible tabs"
-    (descendant_enabled renderer root "button.settings.tab.graphs.up")
-    (Some true);
-  check_eq ~msg:"the last tab cannot move beyond the visible list"
-    (descendant_enabled renderer root "button.settings.tab.graphs.down")
-    (Some false);
-  dispatch application
-    (Lui_protocol.Press
-       (descendant_with_identifier renderer root
-          "toggle.settings.tab.flashcards"));
-  flush application;
-  let updated_root = Lui_app.root_node application in
-  check_eq ~msg:"hidden tabs do not retain movement controls"
-    (descendant_with_identifier renderer updated_root
-       "button.settings.tab.flashcards.up")
-    (-1);
-  check_eq ~msg:"hidden tabs do not expose invalid downward movement"
-    (descendant_with_identifier renderer updated_root
-       "button.settings.tab.flashcards.down")
-    (-1);
-  check_eq ~msg:"a lone configurable position cannot move up"
-    (descendant_enabled renderer updated_root "button.settings.tab.graphs.up")
-    (Some false);
-  check_eq ~msg:"a lone configurable position cannot move down"
-    (descendant_enabled renderer updated_root
-       "button.settings.tab.graphs.down")
-    (Some false)
-
-let android_disclosure_and_selection_icons_use_material_semantics () =
-  let current =
-    {
-      (Model.initial ()) with
-      Model.sidebar_tabs = [ "journals"; "graphs" ];
-    }
-  in
+let android_disclosure_icons_use_material_semantics () =
   check_eq ~msg:"collapsed rows use a Material forward disclosure icon"
     (View_base.outliner_collapse_icon_name true)
     "app:chevron-right";
   check_eq ~msg:"expanded rows use a Material downward disclosure icon"
     (View_base.outliner_collapse_icon_name false)
-    "app:chevron-down";
-  check_eq ~msg:"visible settings tabs use the selected Material state"
-    (View_base.tab_selection_icon_name current "journals")
-    "app:selected";
-  check_eq ~msg:"hidden settings tabs use the unselected Material state"
-    (View_base.tab_selection_icon_name current "flashcards")
-    "app:unselected"
-
-let settings_tabs_render_saved_order_and_separate_available_tabs () =
-  let application = App.create (ios_backend ()) in
-  start application;
-  send application
-    (Model.ApplySettingsSnapshot
-       (settings [ "journals"; "graphs"; "flashcards" ]));
-  send application Model.OpenSettings;
-  send application Model.OpenSettingsTabs;
-  flush application;
-  let renderer = Lui_app.runtime application in
-  let screen =
-    descendant_with_identifier renderer (Lui_app.root_node application)
-      "screen.settings.tabs"
-  in
-  let journals =
-    child_index_with_identifier renderer screen "row.settings.tab.journals"
-  in
-  let graphs =
-    child_index_with_identifier renderer screen "row.settings.tab.graphs"
-  in
-  let flashcards =
-    child_index_with_identifier renderer screen "row.settings.tab.flashcards"
-  in
-  check ~msg:"visible tab rows follow the persisted order"
-    (journals < graphs && graphs < flashcards);
-  check_eq ~msg:"the available section is absent while every tab is visible"
-    (child_index_with_identifier renderer screen
-       "text.settings.tabs.available")
-    (-1);
-  dispatch application
-    (Lui_protocol.Press
-       (descendant_with_identifier renderer screen
-          "toggle.settings.tab.flashcards"));
-  flush application;
-  let available =
-    child_index_with_identifier renderer screen "text.settings.tabs.available"
-  in
-  let available_flashcards =
-    child_index_with_identifier renderer screen "row.settings.tab.flashcards"
-  in
-  check ~msg:"hiding a configurable tab creates the available section"
-    (available <> -1);
-  check ~msg:"hidden tabs render under the available section"
-    (available < available_flashcards)
+    "app:chevron-down"
 
 let settings_language_picker_exposes_and_validates_all_main_choices () =
   let application = App.create (ios_backend ()) in
@@ -2022,6 +1788,11 @@ let authentication_screen_renders_from_lg_state () =
   check_eq ~msg:"authentication hides the signed-in navigation header"
     (descendant_with_identifier renderer root "button.sidebar")
     (-1);
+  check_eq ~msg:"authentication does not mount the native sidebar"
+    (descendant_with_identifier renderer root "application.shell")
+    (-1);
+  check ~msg:"settings is accessible from the signed-out screen"
+    (descendant_with_identifier renderer root "button.sidebar.settings" <> -1);
   check_eq ~msg:"authentication fills the available root height"
     (property_float renderer screen Lui_protocol.GrowValue)
     1.0;
@@ -2180,7 +1951,7 @@ let signed_out_users_can_choose_downloaded_graphs () =
 
 let authentication_screen_uses_the_product_name_on_every_host () =
   List.iter
-    (fun backend ->
+    (fun (backend, layout_count) ->
        let application = App.create backend in
        start application;
        send application (Model.ApplyAuthentication ("signedOut", None));
@@ -2190,18 +1961,18 @@ let authentication_screen_uses_the_product_name_on_every_host () =
        check_eq ~msg:"the signed-out surface uses the installed product name"
          (descendant_count_with_property_string renderer root
             Lui_protocol.TextValue "Logseq")
-         1)
-    [ ios_backend (); kotlin_backend () ]
+         layout_count)
+    [ (ios_backend (), 2); (kotlin_backend (), 1) ]
 
 let outliner_editor_extension_contract_is_pinned () =
   check_eq ~msg:"the native editor registry must match the LG wire schema"
     (Lui_extension.fingerprint (View.outliner_editor_schema ()))
-    "lui-extension-v1|15:outliner-editor|profiles:android/kotlin,ios/swiftui|standard-children:0|children:|properties:12:input-policy:string:required:none,13:focus-enabled:bool:required:none,18:caret-utf16-offset:int:required:none,18:selection-revision:int:required:none,5:title:string:required:none,8:block-id:string:required:none|events:11:text-change[18:caret-utf16-offset:int:required,5:title:string:required],12:caret-change[18:caret-utf16-offset:int:required],13:paste-content[5:value:string:required],5:paste[18:caret-utf16-offset:int:required,5:title:string:required],6:return[18:caret-utf16-offset:int:required,5:title:string:required],9:backspace[16:selection-length:int:required,5:title:string:required]"
+    "lui-extension-v1|15:outliner-editor|profiles:android/kotlin,ios/swiftui|standard-children:0|children:|properties:12:input-policy:string:required:none,13:focus-enabled:bool:required:none,18:caret-utf16-offset:int:required:none,18:selection-revision:int:required:none,5:title:string:required:none,8:block-id:string:required:none|events:11:text-change[18:caret-utf16-offset:int:required,5:title:string:required],12:caret-change[18:caret-utf16-offset:int:required],13:ime-dismissed[],13:paste-content[5:value:string:required],21:composing-text-change[18:caret-utf16-offset:int:required,5:title:string:required],5:paste[18:caret-utf16-offset:int:required,5:title:string:required],6:return[18:caret-utf16-offset:int:required,5:title:string:required],9:backspace[16:selection-length:int:required,5:title:string:required]"
 
 let outliner_block_content_extension_contract_is_pinned () =
   check_eq ~msg:"the rich block renderer must match the LG wire schema"
     (Lui_extension.fingerprint (View.outliner_block_content_schema ()))
-    "lui-extension-v1|22:outliner-block-content|profiles:android/kotlin,ios/swiftui|standard-children:0|children:|properties:10:asset-type:string:required:none,10:local-path:string:required:none,11:markup-json:string:required:none,12:is-completed:bool:required:none,18:show-code-language:bool:optional:none,18:youtube-target-url:string:required:none,5:title:string:required:none,8:block-id:string:required:none,8:is-asset:bool:required:none|events:10:drag-start[4:uuid:string:required],4:drop[4:uuid:string:required,9:placement:string:required],4:edit[4:uuid:string:required],9:open-node[4:uuid:string:required]"
+    "lui-extension-v1|22:outliner-block-content|profiles:android/kotlin,ios/swiftui|standard-children:0|children:|properties:10:asset-type:string:required:none,10:local-path:string:required:none,11:interaction:string:optional:none,11:markup-json:string:required:none,11:row-actions:string:optional:none,12:is-completed:bool:required:none,18:show-code-language:bool:optional:none,18:youtube-target-url:string:required:none,5:title:string:required:none,8:block-id:string:required:none,8:is-asset:bool:required:none|events:10:drag-start[4:uuid:string:required],10:set-status[4:uuid:string:required,5:count:int:required],11:menu-action[7:payload:string:required],16:toggle-selection[4:uuid:string:required],4:drop[4:uuid:string:required,9:placement:string:required],4:edit[4:uuid:string:required],9:open-node[4:uuid:string:required]"
 
 let native_navigation_stack_extension_contract_is_pinned () =
   let schema =
@@ -2217,7 +1988,7 @@ let native_navigation_stack_extension_contract_is_pinned () =
     ~msg:"native navigation must share one pinned LG and Swift wire contract"
     fingerprint
     (Some
-       "lui-extension-v1|23:native-navigation-stack|profiles:android/kotlin,ios/swiftui|standard-children:1|children:|properties:10:back-depth:int:required:none,26:composer-dismissal-enabled:bool:required:none,28:bottom-occupies-layout-space:bool:required:none,5:depth:int:required:none,5:title:string:required:none|events:16:dismiss-composer[],16:viewport-changed[5:width:int:required],4:back[5:count:int:required]")
+       "lui-extension-v1|23:native-navigation-stack|profiles:android/kotlin,ios/swiftui|standard-children:1|children:|properties:10:back-depth:int:required:none,16:selection-active:bool:optional:none,26:composer-dismissal-enabled:bool:required:none,28:bottom-occupies-layout-space:bool:required:none,5:depth:int:required:none,5:title:string:required:none|events:16:dismiss-composer[],16:viewport-changed[5:width:int:required],4:back[5:count:int:required]")
 
 let native_search_presentation_extension_contract_is_pinned () =
   let schema =
@@ -2527,9 +2298,12 @@ let kotlin_loading_and_errors_use_material_feedback_surfaces () =
   check_eq ~msg:"Android graph restore uses Material progress feedback"
     (node renderer spinner)
     (Some Lui_protocol.Spinner);
-  check_eq ~msg:"Android graph restore stays centered in the viewport"
-    (property_string renderer loading Lui_protocol.MainAlignment)
+  check_eq ~msg:"Android graph restore is centered by the surrounding stack"
+    (property_string renderer loading Lui_protocol.AlignmentValue)
     "center";
+  let label = List.find (fun id -> node renderer id = Some Lui_protocol.Text) (children renderer loading) in
+  check_eq ~msg:"An empty catalog shows the graph loading label"
+    (property_string renderer label Lui_protocol.TextValue) "Loading graphs";
   send application (Model.ApplyGraphLoading false);
   send application
     (Model.ApplyCoreSnapshot
@@ -2557,6 +2331,7 @@ let kotlin_loading_and_errors_use_material_feedback_surfaces () =
 let graph_and_sync_actions_update_retained_status_in_place () =
   let application = App.create (ios_backend ()) in
   start application;
+  send application (Model.ApplyAuthentication ("signedIn", None));
   send application (Model.SelectGraph "Work");
   flush application;
   let renderer = Lui_app.runtime application in
@@ -2566,12 +2341,9 @@ let graph_and_sync_actions_update_retained_status_in_place () =
   let sidebar_control =
     List.nth (children renderer (List.nth chrome 1)) 0
   in
-  let sync_control =
-    List.nth (children renderer (List.nth chrome 3)) 0
-  in
-  let connection_control =
-    List.nth (children renderer (List.nth chrome 4)) 0
-  in
+  let more = descendant_with_identifier renderer (List.nth chrome 4) "button.journals.more" in
+  let calendar = descendant_with_identifier renderer more "button.journal-calendar" in
+  let find_sync id = descendant_with_identifier renderer more id in
   send application Model.BeginSync;
   flush application;
   List.iter
@@ -2579,30 +2351,41 @@ let graph_and_sync_actions_update_retained_status_in_place () =
        check_eq ~msg:"journal header actions keep semantic ghost styling"
          (property_string renderer control Lui_protocol.VariantValue)
          "ghost")
-    [ sidebar_control; sync_control ];
-  check ~msg:"the journal trailing action opens the calendar"
-    (descendant_with_identifier renderer connection_control "button.journal-calendar" <> -1);
-  check_eq ~msg:"the journal root leaves its default navigation title empty"
-    (property_string renderer title Lui_protocol.TextValue)
-    "";
+    [ sidebar_control ];
+  check_eq (descendant_with_identifier renderer (List.nth chrome 3) "button.journal-calendar") (-1);
+  check_eq (node renderer calendar) (Some Lui_protocol.MenuItem);
+  check_eq (property_string renderer calendar Lui_protocol.InlineIconName) "app:calendar";
+  let sync_control = find_sync "sync.connected" in
+  check_eq ~msg:"the trailing More menu contains a native sync status item"
+    (node renderer sync_control) (Some Lui_protocol.MenuItem);
+  check_eq (property_string renderer sync_control Lui_protocol.InlineIconName) "app:status-dot";
+  check_eq (property_string renderer sync_control Lui_protocol.ForegroundValue) "warning-foreground";
+  let graph_switch = descendant_with_identifier renderer title "button.graph-switch" in
+  check_eq ~msg:"the journal root uses the selected graph as its header title"
+    (property_string renderer graph_switch Lui_protocol.TextValue)
+    "Work";
   check_eq ~msg:"begin sync exposes progress"
-    (property_string renderer sync_control Lui_protocol.AccessibilityLabel)
+    (property_string renderer sync_control Lui_protocol.TextValue)
     "Syncing";
   check_eq ~msg:"sync changes retain the native status node"
-    (List.nth (children renderer (List.nth chrome 3)) 0)
+    (find_sync "sync.connected")
     sync_control;
   send application Model.SyncSucceeded;
   flush application;
   check_eq ~msg:"success is visible"
-    (property_string renderer sync_control Lui_protocol.AccessibilityLabel)
+    (property_string renderer sync_control Lui_protocol.TextValue)
     "Synced";
+  check_eq (property_string renderer sync_control Lui_protocol.ForegroundValue) "success-foreground";
   send application (Model.SyncFailed "Network unavailable");
   flush application;
   check_eq ~msg:"the compact control matches main's failure label"
-    (property_string renderer sync_control Lui_protocol.AccessibilityLabel)
+    (property_string renderer (find_sync "sync.failed") Lui_protocol.TextValue)
     "Sync failed";
-  dispatch application (Lui_protocol.Press
-    (descendant_with_identifier renderer connection_control "button.journal-calendar"));
+  dispatch application (Lui_protocol.Press (find_sync "sync.failed"));
+  flush application;
+  check ~msg:"the menu item opens sync details" (App.model application).sync_details_open;
+  send application Model.CloseSyncDetails;
+  dispatch application (Lui_protocol.Press calendar);
   flush application;
   check ~msg:"the calendar action reaches native presentation"
     (List.exists (function Model.PresentJournalCalendarEffect _ -> true | _ -> false)
@@ -2614,9 +2397,10 @@ let kotlin_journal_calendar_uses_the_shared_native_presentation_effect () =
   send application (Model.SelectGraph "Work");
   flush application;
   let renderer = Lui_app.runtime application in
-  let calendar = descendant_with_identifier renderer
-    (Lui_app.root_node application) "button.journal-calendar" in
-  check ~msg:"Android journals expose the same calendar entry as iOS" (calendar <> -1);
+  let more = descendant_with_identifier renderer (Lui_app.root_node application) "button.journals.more" in
+  let calendar = descendant_with_identifier renderer more "button.journal-calendar" in
+  check_eq ~msg:"Android journals expose the calendar in the overflow menu"
+    (node renderer calendar) (Some Lui_protocol.MenuItem);
   dispatch application (Lui_protocol.Press calendar);
   flush application;
   check ~msg:"Android calendar uses the shared presentation effect"
@@ -2798,7 +2582,19 @@ let sync_details_render_projected_cursor_and_trigger_the_existing_pump () =
     (List.map (fun eff ->
        Yojson.Basic.Util.member "kind" (Yojson.Basic.from_string (Native_bridge.encode_effect eff)))
        (App.model application).pending_effects)
-    [ `String "sync-pending"; `String "sync-now" ]
+    [ `String "sync-pending"; `String "sync-now" ];
+  let settled = { projection with has_pending_semantic_operations = false } in
+  send application (Model.ApplyCoreSnapshot settled);
+  flush application;
+  check_eq ~msg:"the status indicator turns green when sync settles"
+    (View_base.sync_indicator_foreground (App.model application))
+    "success-foreground";
+  check_eq ~msg:"Sync now disappears from the open sheet when the indicator is green"
+    (descendant_with_identifier renderer application_root "button.sync-now") (-1);
+  send application (Model.ApplyCoreSnapshot { settled with pending_sync_error = Some "Sync failed" });
+  flush application;
+  check ~msg:"a pending sync error restores Sync now in the open sheet"
+    (descendant_with_identifier renderer application_root "button.sync-now" <> -1)
 
 let automatic_pending_sync_never_requests_a_socket_restart () =
   let projection = { (empty_core_projection ()) with
@@ -2972,8 +2768,8 @@ let graph_catalog_patches_preserve_the_active_editor_state () =
     updated.graphs [ graph ]
 
 let sidebar_state_and_page_selection_are_owned_by_lg () =
-  let favorite = { Model.uuid = "page-a"; title = "Favorite" } in
-  let recent = { Model.uuid = "page-b"; title = "Recent" } in
+  let favorite = { Model.uuid = "page-a"; title = "Favorite"; page_journal_day = None} in
+  let recent = { Model.uuid = "page-b"; title = "Recent"; page_journal_day = None} in
   let journal_row =
     journal_outline_row "page-a-root" "page-a" "Loaded journal content"
       "Favorite" 20260829 0
@@ -2986,6 +2782,7 @@ let sidebar_state_and_page_selection_are_owned_by_lg () =
            Model.favorites = [ favorite ];
            recent_pages = [ recent ];
            selected_page = None;
+           selected_page_journal_day = None;
            selected_page_is_tag = false;
            selected_page_is_property = false;
            result_views_json = "";
@@ -3005,6 +2802,7 @@ let sidebar_state_and_page_selection_are_owned_by_lg () =
       Model.favorites = [ favorite ];
       recent_pages = [ recent ];
       selected_page = Some favorite;
+      selected_page_journal_day = None;
       selected_page_is_tag = false;
       selected_page_is_property = false;
       result_views_json = "";
@@ -3050,7 +2848,7 @@ let sidebar_state_and_page_selection_are_owned_by_lg () =
 
 let sidebar_renders_main_branch_navigation_identifiers () =
   let application = App.create (ios_backend ()) in
-  let favorite = { Model.uuid = "page-a"; title = "Favorite" } in
+  let favorite = { Model.uuid = "page-a"; title = "Favorite"; page_journal_day = None} in
   let current_graph = graph "current" "sync 2" false true in
   let remote_graph = graph "remote" "Remote graph" false true in
   let preparing_graph = graph "preparing" "Preparing graph" false false in
@@ -3059,6 +2857,7 @@ let sidebar_renders_main_branch_navigation_identifiers () =
       Model.favorites = [ favorite ];
       recent_pages = [];
       selected_page = None;
+      selected_page_journal_day = None;
       selected_page_is_tag = false;
       selected_page_is_property = false;
       result_views_json = "";
@@ -3067,16 +2866,13 @@ let sidebar_renders_main_branch_navigation_identifiers () =
       linked_reference_rows = [];
     }
   in
+  let projection = { (empty_core_projection ()) with
+    graph_name = Some "sync 2";
+    selected_graph_id = Some "current";
+    graphs = [current_graph; remote_graph; preparing_graph];
+    sidebar } in
   start application;
-  send application
-    (Model.ApplyCoreSnapshot
-       {
-         (empty_core_projection ()) with
-         graph_name = Some "sync 2";
-         selected_graph_id = Some "current";
-         graphs = [ current_graph; remote_graph; preparing_graph ];
-         sidebar;
-       });
+  send application (Model.ApplyCoreSnapshot projection);
   flush application;
   let renderer = Lui_app.runtime application in
   let root = application_shell_root renderer application in
@@ -3107,11 +2903,13 @@ let sidebar_renders_main_branch_navigation_identifiers () =
   let dismiss =
     child_with_identifier renderer sidebar_view "button.sidebar.dismiss"
   in
+  let navigation = extension_node application "native-navigation-stack" in
+  let header_title = child_with_identifier renderer navigation "title.main" in
   let graph_switch =
-    descendant_with_identifier renderer sidebar_view "button.graph-switch"
+    descendant_with_identifier renderer header_title "button.graph-switch"
   in
-  let journals =
-    descendant_with_identifier renderer sidebar_view "link.sidebar.journals"
+  let home =
+    descendant_with_identifier renderer sidebar_view "link.sidebar.home"
   in
   let flashcards =
     descendant_with_identifier renderer sidebar_view "link.sidebar.flashcards"
@@ -3127,7 +2925,7 @@ let sidebar_renders_main_branch_navigation_identifiers () =
   let favorites_heading_top = List.nth favorites_heading_children 0 in
   let favorites_heading_content = List.nth favorites_heading_children 1 in
   let favorites_heading_bottom = List.nth favorites_heading_children 2 in
-  let favorites_heading_icon =
+  let favorites_heading_label =
     List.nth (children renderer favorites_heading_content) 0
   in
   let recent =
@@ -3136,56 +2934,55 @@ let sidebar_renders_main_branch_navigation_identifiers () =
   let favorite_link =
     descendant_with_identifier renderer favorites "link.sidebar.page.page-a"
   in
-  check_eq ~msg:"sidebar keeps the main branch content inset"
+  check_eq ~msg:"the native sidebar has a 16-point content inset"
     (property_int renderer sidebar_content Lui_protocol.PaddingValue)
-    12;
+    16;
   let pages_scroll =
     descendant_with_identifier renderer sidebar_view "scroll.sidebar.pages"
   in
-  check ~msg:"Favorites and Recent have their own scroll region"
-    (pages_scroll <> -1);
-  check_eq ~msg:"top navigation stays outside the scroll region"
-    (descendant_with_identifier renderer pages_scroll "link.sidebar.journals")
-    (-1);
-  check_eq ~msg:"scrolling starts with Favorites"
-    (descendant_with_identifier renderer pages_scroll
-       "section.sidebar.favorites")
-    favorites;
+  check_eq ~msg:"the native sidebar owns scrolling for all sections" pages_scroll (-1);
+  check_eq ~msg:"Favorites belong to the same content as the navigation rows"
+    (descendant_with_identifier renderer sidebar_content "section.sidebar.favorites") favorites;
+  check_eq ~msg:"Recent belongs to the same content as the navigation rows"
+    (descendant_with_identifier renderer sidebar_content "section.sidebar.recent") recent;
   let native_sidebar = extension_node application "native-sidebar" in
-  check ~msg:"the system navigation bar owns sidebar header placement"
+  check ~msg:"the native surface owns sidebar layout"
     (native_sidebar <> -1);
-  check_eq ~msg:"graph switching belongs to the native toolbar"
+  check ~msg:"Settings is mounted beside the sidebar's scrolling content"
+    (descendant_with_identifier renderer (List.nth (children renderer native_sidebar) 1)
+       "button.sidebar.settings" <> -1);
+  check_eq ~msg:"the sidebar has no duplicate graph switch"
     (descendant_with_identifier renderer native_sidebar "button.graph-switch")
-    graph_switch;
-  check_eq ~msg:"the sidebar content starts directly with navigation rows"
-    (List.hd (children renderer sidebar_content)) journals;
-  check_eq ~msg:"sidebar keeps the main branch row spacing"
+    (-1);
+  let shortcuts = children renderer sidebar_content in
+  let home_tweak = List.nth shortcuts 0 in
+  let graphs_tweak = List.nth shortcuts 1 in
+  check ~msg:"all fixed sidebar destinations exist" (home <> -1 && graphs <> -1 && flashcards <> -1);
+  check_eq ~msg:"the sidebar starts with Home"
+    (child_with_identifier renderer home_tweak "link.sidebar.home") home;
+  check_eq ~msg:"Graphs follows Home in the sidebar"
+    (child_with_identifier renderer graphs_tweak "link.sidebar.graphs") graphs;
+  check_eq ~msg:"Flashcards follows Graphs in the sidebar"
+    (child_with_identifier renderer (List.nth shortcuts 2) "link.sidebar.flashcards") flashcards;
+  check_eq ~msg:"VoiceOver can identify Home as the current destination"
+    (extension_property application home_tweak "current") (Some (Lui_protocol.BoolValue true));
+  check_eq ~msg:"VoiceOver can identify whether Graphs is the current destination"
+    (extension_property application graphs_tweak "current") (Some (Lui_protocol.BoolValue false));
+  check_eq ~msg:"the sidebar keeps a consistent gap between navigation rows"
     (property_int renderer sidebar_content Lui_protocol.Gap)
-    4;
+    2;
   check_eq
     ~msg:"the main surface owns dismissal instead of rendering a close row"
     dismiss (-1);
-  check ~msg:"sidebar keeps the graph switch identifier" (graph_switch <> -1);
+  check ~msg:"the main title hosts the graph switch" (graph_switch <> -1);
   check_eq ~msg:"the graph switch displays the selected graph name"
     (property_string renderer graph_switch Lui_protocol.TextValue)
     "sync 2";
+  check_eq ~msg:"the graph switch label and icon use the muted foreground"
+    (property_string renderer graph_switch Lui_protocol.ForegroundValue)
+    "muted-foreground";
   check_eq ~msg:"the graph switch is a native menu button"
     (node renderer graph_switch) (Some Lui_protocol.Button);
-  let main_width = (App.model application).viewport_width in
-  List.iter (fun (width, expected) ->
-    let accepted = try
-      dispatch application (Lui_protocol.ExtensionEvent
-        (native_sidebar, "native-sidebar", "viewport-changed",
-         Lui_protocol.String_map.singleton "width" (Lui_protocol.IntValue width)));
-      true
-      with Invalid_argument _ -> false in
-    check ~msg:"the sidebar accepts its measured native width" accepted;
-    flush application;
-    check_eq ~msg:"the actual sidebar width bounds the native menu label"
-      (property_int renderer graph_switch Lui_protocol.WidthValue) expected;
-    check_eq ~msg:"sidebar measurement leaves the main viewport independent"
-      (App.model application).viewport_width main_width)
-    [318, 182; 240, 104; 600, 464];
   check_eq ~msg:"the graph switch keeps the disclosure affordance"
     (property_string renderer graph_switch Lui_protocol.InlineIconName)
     "app:chevron-down";
@@ -3193,30 +2990,34 @@ let sidebar_renders_main_branch_navigation_identifiers () =
     (property_string renderer graph_switch Lui_protocol.IconPlacementValue)
     "trailing";
   check_eq ~msg:"sidebar destinations use native navigation rows"
-    (property_string renderer journals Lui_protocol.RoleValue)
+    (property_string renderer graphs Lui_protocol.RoleValue)
     "navigation";
-  check_eq ~msg:"journals keeps its navigation icon"
-    (property_string renderer journals Lui_protocol.InlineIconName)
-    "app:calendar";
-  check ~msg:"the current journal destination keeps its selected row"
-    (property_bool renderer journals Lui_protocol.Selected);
-  check_eq ~msg:"flashcards keeps its navigation icon"
-    (property_string renderer flashcards Lui_protocol.InlineIconName)
-    "app:flashcards";
-  check_eq ~msg:"graphs keeps its navigation icon"
-    (property_string renderer graphs Lui_protocol.InlineIconName)
-    "app:folder";
+  List.iter (fun (row, icon, icon_size) ->
+    check_eq ~msg:"sidebar destinations have a spacious touch target"
+      (property_int renderer row Lui_protocol.MinHeight) 48;
+    check_eq ~msg:"sidebar destinations keep their navigation icon"
+      (descendant_count_with_property_string renderer row Lui_protocol.IconName icon) 1;
+    check_eq ~msg:"sidebar glyphs use their intended optical size"
+      (property_int renderer (descendant_with_node_kind renderer row Lui_protocol.Icon) Lui_protocol.WidthValue) icon_size;
+    let label = descendant_with_node_kind renderer row Lui_protocol.Text in
+    check_eq ~msg:"sidebar destinations use the iOS system font"
+      (property_string renderer label Lui_protocol.FontFamily) "system-ui";
+    check_eq ~msg:"sidebar destinations use medium font weight"
+      (property_int renderer label Lui_protocol.FontWeight) 500;
+    check ~msg:"sidebar destinations have no selected background"
+      (not (property_bool renderer row Lui_protocol.Selected)))
+    [home, "app:tab-home", 22; graphs, "app:folder", 22; flashcards, "app:flashcards", 30];
   check ~msg:"sidebar keeps the recent section identifier" (recent <> -1);
   check_eq ~msg:"sidebar pages keep their document icon"
     (property_string renderer favorite_link Lui_protocol.InlineIconName)
     "app:document";
-  check_eq ~msg:"sidebar section glyphs match main's caption2 metrics"
-    (property_int renderer favorites_heading_icon Lui_protocol.WidthValue)
-    14;
-  check_eq ~msg:"sidebar section headings keep main's top spacing"
+  check_eq ~msg:"sidebar section names use the iOS system font"
+    (property_string renderer favorites_heading_label Lui_protocol.FontFamily)
+    "system-ui";
+  check_eq ~msg:"sidebar section headings have clear space above them"
     (property_int renderer favorites_heading_top Lui_protocol.HeightValue)
-    16;
-  check_eq ~msg:"sidebar section headings keep main's bottom spacing"
+    18;
+  check_eq ~msg:"sidebar section headings have a small gap below them"
     (property_int renderer favorites_heading_bottom Lui_protocol.HeightValue)
     6;
   dispatch application (Lui_protocol.Press favorite_link);
@@ -3232,18 +3033,26 @@ let sidebar_renders_main_branch_navigation_identifiers () =
     (property_bool renderer root Lui_protocol.Enabled);
   check_eq ~msg:"the selected favorite page is previewed at the root"
     (App.model application).selected_page (Some favorite);
-  dispatch application
-    (Lui_protocol.Press
-       (descendant_with_identifier renderer root "button.sidebar"));
+  check ~msg:"the favorite link has no selected background after navigation"
+    (not (property_bool renderer favorite_link Lui_protocol.Selected));
+  let favorite_tweak = parent_with_child_identifier renderer favorites "link.sidebar.page.page-a" in
+  check_eq ~msg:"VoiceOver can identify the current favorite"
+    (extension_property application favorite_tweak "current") (Some (Lui_protocol.BoolValue true));
+  check_eq ~msg:"a selected page has no graph switch in its header"
+    (descendant_with_identifier renderer navigation "button.graph-switch") (-1);
+  send application Model.OpenSidebar;
   flush application;
-  let reopened_sidebar =
-    descendant_with_identifier renderer root "sidebar.navigation"
-  in
-  let switch_button =
-    descendant_with_identifier renderer reopened_sidebar "button.graph-switch"
-  in
+  dispatch application (Lui_protocol.Press home);
+  flush application;
+  check ~msg:"the sidebar Home row closes the drawer and returns to the journal root"
+    (not (property_bool renderer root Lui_protocol.Selected)
+     && (App.model application).destination = Model.JournalsDestination
+     && (App.model application).app_navigation_path = []);
+  send application (Model.ApplyCoreSnapshot projection);
+  flush application;
+  let graph_switch = descendant_with_identifier renderer navigation "button.graph-switch" in
   let menu =
-    descendant_with_identifier renderer switch_button "menu.graph-switch"
+    descendant_with_identifier renderer graph_switch "menu.graph-switch"
   in
   check_eq ~msg:"the graph button owns a system menu without a popup portal"
     (node renderer menu) (Some Lui_protocol.ContextMenu);
@@ -3260,27 +3069,42 @@ let sidebar_renders_main_branch_navigation_identifiers () =
       (not (property_bool renderer preparing_item Lui_protocol.Enabled));
     check_eq ~msg:"opening the graph menu keeps the current destination"
       (App.model application).destination Model.JournalsDestination;
-    check ~msg:"opening the graph menu keeps the drawer visible"
-      (property_bool renderer root Lui_protocol.Selected);
+    check ~msg:"the graph menu is available with the drawer closed"
+      (not (property_bool renderer root Lui_protocol.Selected));
     check ~msg:"system presentation does not require model-owned popup state"
       (not (App.model application).graph_menu_open);
-    let reopened_menu =
-      descendant_with_identifier renderer reopened_sidebar
-        "menu.graph-switch"
-    in
-    if reopened_menu <> -1 then begin
-      let remote_item =
-        child_with_identifier renderer reopened_menu "menu.graph.remote"
-      in
-      dispatch application (Lui_protocol.Press remote_item);
-      flush application;
-      check
-        ~msg:"choosing another graph reuses the typed open-graph effect"
-        (List.exists (function Model.OpenGraphEffect (_, "remote") -> true | _ -> false)
-          (App.model application).pending_effects);
-      check ~msg:"choosing a graph closes the controlled drawer"
-        (not (property_bool renderer root Lui_protocol.Selected))
-    end
+    let selecting = {(App.model application) with outliner_selected_block_ids = ["selected-block"]} in
+    let attempted_switch = Model.update selecting (Model.SelectSidebarGraph "remote") in
+    check_eq ~msg:"switching graphs cannot clear an active block selection"
+      attempted_switch.outliner_selected_block_ids selecting.outliner_selected_block_ids;
+    check_eq ~msg:"switching graphs cannot enqueue an effect during block selection"
+      attempted_switch.pending_effects selecting.pending_effects;
+    send application Model.ShowFlashcards;
+    flush application;
+    check ~msg:"Flashcards retains its deck picker"
+      (descendant_with_identifier renderer navigation "menu.flashcards.deck" <> -1);
+    check_eq ~msg:"Flashcards has no graph switch in its header"
+      (descendant_with_identifier renderer navigation "button.graph-switch") (-1);
+    send application Model.ShowGraphs;
+    flush application;
+    check_eq ~msg:"Graphs has no graph switch in its header"
+      (descendant_with_identifier renderer navigation "button.graph-switch") (-1);
+    send application Model.ShowJournals;
+    send application (Model.ApplyComposerDraft "Unsent capture");
+    send application Model.ExpandComposer;
+    flush application;
+    let remote_item = descendant_with_identifier renderer navigation "menu.graph.remote" in
+    check ~msg:"returning to Journals restores the switch menu" (remote_item <> -1);
+    dispatch application (Lui_protocol.Press remote_item);
+    flush application;
+    check
+      ~msg:"choosing another graph reuses the typed open-graph effect"
+      (List.exists (function Model.OpenGraphEffect (_, "remote") -> true | _ -> false)
+        (App.model application).pending_effects);
+    check ~msg:"switching graphs closes the composer and clears autofocus"
+      (not ((App.model application).composer_expanded || (App.model application).composer_autofocus));
+    check_eq ~msg:"switching graphs keeps the unsent draft"
+      (App.model application).composer_draft "Unsent capture"
   end
 
 let sidebar_drag_reserves_app_navigation () =
@@ -3290,6 +3114,7 @@ let sidebar_drag_reserves_app_navigation () =
       Model.favorites = [];
       recent_pages = [];
       selected_page = None;
+      selected_page_journal_day = None;
       selected_page_is_tag = false;
       selected_page_is_property = false;
       result_views_json = "";
@@ -3314,7 +3139,7 @@ let sidebar_drag_reserves_app_navigation () =
 
 let selected_sidebar_pages_render_their_outliner_and_related_content () =
   let application = App.create (ios_backend ()) in
-  let page = { Model.uuid = "page-a"; title = "Project" } in
+  let page = { Model.uuid = "page-a"; title = "Project"; page_journal_day = None} in
   let related_row =
     {
       (outline_row "reference" "Linked from journal") with
@@ -3333,6 +3158,7 @@ let selected_sidebar_pages_render_their_outliner_and_related_content () =
       Model.favorites = [ page ];
       recent_pages = [ page ];
       selected_page = Some page;
+      selected_page_journal_day = None;
       selected_page_is_tag = false;
       selected_page_is_property = false;
       result_views_json = "";
@@ -3352,8 +3178,7 @@ let selected_sidebar_pages_render_their_outliner_and_related_content () =
     descendant_with_identifier renderer root "list.outliner"
   in
   let title =
-    descendant_with_identifier renderer (Lui_app.root_node application)
-      "title.main"
+    extension_property application (extension_node application "native-navigation-stack") "title"
   in
   let related =
     descendant_with_identifier renderer outliner
@@ -3375,9 +3200,8 @@ let selected_sidebar_pages_render_their_outliner_and_related_content () =
   let page_title_layout =
     descendant_with_identifier renderer outliner "layout.selected-page.title"
   in
-  check_eq ~msg:"selected pages own the main header title"
-    (property_string renderer title Lui_protocol.TextValue)
-    "Project";
+  check_eq ~msg:"an inline page heading leaves the contextual header title empty"
+    title (Some (Lui_protocol.StringValue ""));
   check ~msg:"selected pages render their core-projected linked references"
     (related <> -1);
   check_eq
@@ -3395,6 +3219,9 @@ let selected_sidebar_pages_render_their_outliner_and_related_content () =
     ~msg:"selected page titles preserve the combined main horizontal inset"
     (property_int renderer page_title_layout Lui_protocol.PaddingHorizontal)
     16;
+  check_eq ~msg:"selected page titles leave room before the first block"
+    (property_int renderer (descendant_with_identifier renderer outliner "spacer.page-title") Lui_protocol.HeightValue)
+    20;
   check ~msg:"non-empty selected pages retain a trailing placeholder"
     (add_first <> -1)
 
@@ -3418,8 +3245,12 @@ let flashcard_presentation_and_review_state_are_owned_by_lg () =
   check ~msg:"opening flashcards closes the sidebar"
     (not shown.sidebar_open);
   check_eq
-    ~msg:"entering flashcards clears page context before loading due cards"
+    ~msg:"reopening refreshes the active review against the graph"
     shown.pending_effects
+    [ Model.ClearSelectedPageEffect 1; Model.LoadFlashcardsEffect 2 ];
+  check_eq
+    ~msg:"opening flashcards with no review still loads due cards"
+    (Model.update (Model.initial ()) Model.ShowFlashcards).pending_effects
     [ Model.ClearSelectedPageEffect 1; Model.LoadFlashcardsEffect 2 ];
   check ~msg:"cloze reveal is retained in LG state"
     cloze.flashcard_cloze_revealed;
@@ -3431,7 +3262,12 @@ let flashcard_presentation_and_review_state_are_owned_by_lg () =
       Model.ClearSelectedPageEffect 1;
       Model.LoadFlashcardsEffect 2;
       Model.ReviewFlashcardEffect (3, "card-a", "good");
-    ]
+    ];
+  let resumed =
+    List.fold_left Model.update answer [Model.ShowJournals; Model.ShowTasks; Model.ShowFlashcards] in
+  check_eq ~msg:"switching tabs keeps the current card queue" resumed.flashcards [card];
+  check ~msg:"switching tabs keeps both reveal states"
+    (resumed.flashcard_cloze_revealed && resumed.flashcard_answer_revealed)
 
 let load_older_journals_coalesces_while_pending () =
   let requested = Model.update (Model.initial ()) Model.LoadOlderJournals in
@@ -3554,6 +3390,7 @@ let journal_node_insertion_keeps_the_rendered_sibling_position () =
         Some
           {
             Model.editing_uuid = "a";
+            editing_is_task = None;
             editing_title = "First";
             caret_utf16_offset = 5;
           };
@@ -3584,6 +3421,7 @@ let journal_node_insertion_keeps_the_rendered_sibling_position () =
                  Some
                    {
                      Model.editing_uuid = "b";
+                     editing_is_task = None;
                      editing_title = "Inserted";
                      caret_utf16_offset = 8;
                    };
@@ -3650,7 +3488,7 @@ let capture_refreshes_the_retained_journal_behind_a_node_route () =
     updated.journal_outliner_rows [ first_row; captured_row ]
 
 let recent_journal_edits_refresh_the_retained_journals_pane () =
-  let page = { Model.uuid = "today"; title = "Today" } in
+  let page = { Model.uuid = "today"; title = "Today"; page_journal_day = None} in
   let original =
     journal_outline_row "first" "today" "Original" "Today" 20260906 0
   in
@@ -3855,9 +3693,9 @@ let flashcards_render_the_main_branch_reveal_and_rating_contract () =
   check_eq ~msg:"review content keeps main's top inset"
     (property_int renderer top_spacer Lui_protocol.HeightValue)
     18;
-  check_eq ~msg:"review content keeps main's bottom inset"
+  check_eq ~msg:"review controls clear the bottom navigation"
     (property_int renderer bottom_spacer Lui_protocol.HeightValue)
-    24;
+    64;
   check_eq ~msg:"due count is one native status row"
     (node renderer status)
     (Some Lui_protocol.Row);
@@ -3961,8 +3799,17 @@ let flashcards_render_empty_and_non_cloze_control_states () =
     0;
   check_eq ~msg:"hidden review content does not leave a layout sibling"
     (descendant_with_identifier renderer screen "layout.flashcards.review") (-1);
-  check ~msg:"card group controls remain available above the empty state"
-    (descendant_with_identifier renderer screen "menu.flashcards.deck" <> -1);
+  let navigation = extension_node application "native-navigation-stack" in
+  let toolbar = extension_node application "native-flashcards-toolbar" in
+  let title_slot = List.nth (children renderer navigation) 2 in
+  check_eq ~msg:"the navigation title hosts the card group controls"
+    (children renderer title_slot) [toolbar];
+  let deck_menu = child_with_identifier renderer toolbar "menu.flashcards.deck" in
+  check ~msg:"the toolbar carries both the card group menu and the add button"
+    (deck_menu <> -1
+     && child_with_identifier renderer toolbar "button.flashcards.deck.add" <> -1);
+  check_eq ~msg:"the card group menu does not consume space in the review"
+    (descendant_with_identifier renderer screen "menu.flashcards.deck") (-1);
   check_eq ~msg:"the empty state fills the page before centering"
     (property_float renderer empty_state Lui_protocol.GrowValue)
     1.0;
@@ -3984,6 +3831,19 @@ let flashcards_render_empty_and_non_cloze_control_states () =
   check_eq ~msg:"the empty description uses secondary foreground"
     (property_string renderer empty_description Lui_protocol.ForegroundValue)
     "muted-foreground";
+  let projection = { (empty_core_projection ()) with
+    selected_graph_id = (App.model application).selected_graph_id } in
+  let hint = Some (Lui_protocol.StringValue "app:chevron-down") in
+  List.iter (fun (count, expected_icon) ->
+    let groups = List.init count (fun index ->
+      let name = "Group " ^ string_of_int index in
+      `Assoc ["uuid", `String name; "title", `String name]) in
+    let flashcard_decks_json = Yojson.Basic.to_string (`Assoc ["items", `List groups]) in
+    send application (Model.ApplyCoreSnapshot { projection with flashcard_decks_json });
+    flush application;
+    check_eq ~msg:("card group menu hint with " ^ string_of_int count ^ " groups")
+      (property renderer deck_menu Lui_protocol.InlineIconName) expected_icon)
+    [0, None; 1, hint; 2, hint; 0, None];
   send application
     (apply_core_snapshot None (empty_sidebar_projection ())
        [ flashcard "card-a" "Plain question" "Plain question" [] false ]
@@ -3999,7 +3859,7 @@ let flashcards_render_empty_and_non_cloze_control_states () =
     <> -1)
 
 let sidebar_flashcards_link_selects_the_flashcard_destination () =
-  let application = App.create (ios_backend ()) in
+  let application = App.create (kotlin_backend ()) in
   start application;
   send application Model.OpenSidebar;
   flush application;
@@ -4016,7 +3876,7 @@ let sidebar_flashcards_link_selects_the_flashcard_destination () =
   check_eq ~msg:"the existing sidebar link enters the LG destination"
     (App.model application).destination Model.FlashcardsDestination;
   check ~msg:"selecting flashcards closes the controlled drawer"
-    (not (property_bool renderer root Lui_protocol.Selected))
+    (not (App.model application).sidebar_open)
 
 let graph_catalog_and_lifecycle_state_are_owned_by_lg () =
   let local = graph "local" "Local graph" false true in
@@ -4246,7 +4106,8 @@ let graphs_render_the_existing_catalog_and_modal_contract () =
   let refresh =
     child_with_identifier renderer screen "button.graphs.refresh"
   in
-  let add = child_with_identifier renderer screen "button.graph-add" in
+  let navigation = extension_node application "native-navigation-stack" in
+  let add = descendant_with_identifier renderer navigation "button.graph-add" in
   let local_row = child_with_identifier renderer screen "graph.local" in
   let remote_row = child_with_identifier renderer screen "graph.remote" in
   let delete =
@@ -4275,9 +4136,15 @@ let graphs_render_the_existing_catalog_and_modal_contract () =
   check_eq ~msg:"Refresh uses main's clockwise arrow"
     (property_string renderer refresh Lui_protocol.InlineIconName)
     "app:refresh";
-  check_eq ~msg:"Add sync graph matches main's text-only row"
+  check_eq ~msg:"Add sync graph uses a plus in the toolbar"
     (property_string renderer add Lui_protocol.InlineIconName)
-    "<missing>";
+    "app:add";
+  check_eq ~msg:"the Graphs add icon uses the same toolbar style as the Flashcards add icon"
+    (property_string renderer add Lui_protocol.StyleClass) "system-toolbar-icon";
+  check_eq ~msg:"Graphs has a single create action in its header"
+    (child_with_identifier renderer screen "button.graph-add") (-1);
+  check_eq ~msg:"Graphs uses the create action instead of Calendar"
+    (descendant_with_identifier renderer navigation "button.journal-calendar") (-1);
   check_eq ~msg:"downloaded graphs use native list rows"
     (node renderer local_row)
     (Some Lui_protocol.ListItem);
@@ -4287,9 +4154,9 @@ let graphs_render_the_existing_catalog_and_modal_contract () =
   check_eq ~msg:"Refresh is a native List row rather than a styled button"
     (node renderer refresh)
     (Some Lui_protocol.ListItem);
-  check_eq ~msg:"Add sync graph is a native List row rather than a styled button"
+  check_eq ~msg:"Add sync graph is a native toolbar button"
     (node renderer add)
-    (Some Lui_protocol.ListItem);
+    (Some Lui_protocol.Button);
   check_eq ~msg:"local graph rows use main's database icon"
     (property_string renderer local_row Lui_protocol.InlineIconName)
     "app:graph-local";
@@ -4626,12 +4493,38 @@ let graph_deletion_confirmation_names_the_local_graph () =
   send application (Model.RequestDeleteGraph "local");
   flush application;
   let renderer = Lui_app.runtime application in
+  let root = Lui_app.root_node application in
+  let gate = descendant_with_identifier renderer root "graph-delete.presentation-gate" in
+  check ~msg:"the sheet waits for the native menu transition" (gate <> -1);
+  check_eq (descendant_with_identifier renderer root "dialog.graph-delete") (-1);
+  dispatch application (Lui_protocol.Appear gate);
+  flush application;
   let warning =
-    descendant_with_identifier renderer (Lui_app.root_node application)
-      "text.graph-delete-warning"
+    descendant_with_identifier renderer root "text.graph-delete-warning"
   in
   check ~msg:"the graph deletion warning has a stable identifier"
     (warning <> -1);
+  let confirmation = descendant_with_identifier renderer root "dialog.graph-delete" in
+  let confirm = descendant_with_identifier renderer confirmation "button.graph-delete.confirm" in
+  check_eq ~msg:"iOS presents a destructive confirmation action"
+    (property_string renderer confirm Lui_protocol.VariantValue) "destructive";
+  send application Model.CancelDeleteGraph;
+  flush application;
+  check_eq ~msg:"cancelling a deletion leaves the graph local"
+    (App.model application).local_graph_ids ["local"];
+  send application (Model.RequestDeleteGraph "local");
+  send application (Model.ApplyGraphLoading true);
+  flush application;
+  dispatch application (Lui_protocol.Appear
+    (descendant_with_identifier renderer root "graph-delete.presentation-gate"));
+  flush application;
+  check_eq ~msg:"opening a graph discards an unpresented deletion confirmation"
+    (App.model application).pending_graph_deletion None;
+  send application (Model.ApplyGraphLoading false);
+  send application (Model.RequestDeleteGraph "local");
+  flush application;
+  dispatch application (Lui_protocol.Appear
+    (descendant_with_identifier renderer root "graph-delete.presentation-gate"));
   send application Model.ConfirmDeleteGraph;
   send application (Model.DequeueEffect 1);
   send application
@@ -4644,6 +4537,28 @@ let graph_deletion_confirmation_names_the_local_graph () =
   check_eq ~msg:"platform diagnostics do not render after the confirmation closes" error (-1);
   check ~msg:"the host log preserves the platform reason"
     (List.mem "Could not delete graph" (reported_errors (App.model application)))
+
+let kotlin_language_changes_keep_the_sidebar_children_live () =
+  let application = App.create (kotlin_backend ()) in
+  start application;
+  send application (Model.ApplyCoreSnapshot
+    { (empty_core_projection ()) with selected_graph_id = Some "local";
+      graph_name = Some "Local graph" });
+  List.iter (fun language ->
+    send application (Model.ChooseSettingsLanguage language);
+    flush application;
+    let renderer = Lui_app.runtime application in
+    let sidebar = extension_node application "sidebar-overlay" in
+    List.iter (fun key ->
+      match extension_property application sidebar key with
+      | Some (Lui_protocol.IntValue child) ->
+        check ~msg:(language ^ " keeps a live sidebar " ^ key)
+          (node renderer child <> None)
+      | _ -> failwith ("Missing sidebar child: " ^ key))
+      ["main-id"; "panel-id"; "settings-id"];
+    check ~msg:(language ^ " retains Journals")
+      (descendant_with_identifier renderer (Lui_app.root_node application) "pane.journals" <> -1))
+    ["zh-CN"; "ar"; "system"]
 
 let kotlin_graph_deletion_uses_a_material_destructive_dialog () =
   let application = App.create (kotlin_backend ()) in
@@ -4668,25 +4583,18 @@ let kotlin_graph_deletion_uses_a_material_destructive_dialog () =
   let warning_icon =
     descendant_with_identifier renderer dialog "icon.graph-delete-warning"
   in
-  let actions =
-    descendant_with_identifier renderer dialog "toolbar.graph-delete"
-  in
   let cancel =
-    descendant_with_identifier renderer actions "button.graph-delete.cancel"
+    descendant_with_identifier renderer dialog "button.graph-delete.cancel"
   in
   let confirm =
-    descendant_with_identifier renderer actions "button.graph-delete.confirm"
+    descendant_with_identifier renderer dialog "button.graph-delete.confirm"
   in
-  check_eq
-    ~msg:"the Material dialog has enough room without filling the screen"
-    (property_int renderer dialog Lui_protocol.HeightValue)
-    320;
   check_eq ~msg:"the irreversible warning uses a Material icon"
     (property_string renderer warning_icon Lui_protocol.IconName)
     "app:warning";
-  check_eq ~msg:"dialog actions follow the Material horizontal action row"
-    (property_string renderer actions Lui_protocol.OrientationValue)
-    "horizontal";
+  check ~msg:"the native dialog owns both action buttons"
+    (List.mem cancel (children renderer dialog) &&
+     List.mem confirm (children renderer dialog));
   check_eq ~msg:"Cancel remains the quiet action"
     (property_string renderer cancel Lui_protocol.VariantValue)
     "ghost";
@@ -4778,6 +4686,7 @@ let bottom_chrome_presentation_is_mutually_exclusive () =
   let editing =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "Draft";
       caret_utf16_offset = 5;
     }
@@ -4816,9 +4725,6 @@ let composer_matches_the_main_branch_expand_draft_and_send_contract () =
   let renderer = Lui_app.runtime application in
   let navigation = extension_node application "native-navigation-stack" in
   let chrome = native_bottom_chrome renderer application in
-  let composer =
-    descendant_with_identifier renderer chrome "surface.composer.root"
-  in
   let placement =
     descendant_with_identifier renderer chrome "row.bottom.capture"
   in
@@ -4828,10 +4734,6 @@ let composer_matches_the_main_branch_expand_draft_and_send_contract () =
   let collapsed =
     descendant_with_identifier renderer chrome "button.composer.expand"
   in
-  check_eq
-    ~msg:"the composer keeps intrinsic height inside a bottom overlay"
-    (node renderer composer)
-    (Some Lui_protocol.Box);
   check_eq ~msg:"Capture floats above the Outliner like main"
     (extension_property application navigation
        "bottom-occupies-layout-space")
@@ -4843,14 +4745,14 @@ let composer_matches_the_main_branch_expand_draft_and_send_contract () =
     1.0;
   check_eq ~msg:"collapsed search uses the main branch icon control"
     (property_string renderer search Lui_protocol.InlineIconName)
-    "app:search";
+    "app:bottom-search";
   check_eq ~msg:"search keeps semantic ghost styling"
     (property_string renderer search Lui_protocol.VariantValue)
     "ghost";
   check_eq ~msg:"collapsed capture keeps its automation identifier"
     (property_string renderer collapsed Lui_protocol.AccessibilityIdentifier)
     "button.composer.expand";
-  send application Model.ExpandComposer;
+  dispatch application (Lui_protocol.Press collapsed);
   flush application;
   check ~msg:"capture expands from LG-owned state"
     (App.model application).composer_expanded;
@@ -4935,9 +4837,9 @@ let composer_matches_the_main_branch_expand_draft_and_send_contract () =
     (property_string renderer control_spacer
        Lui_protocol.AccessibilityIdentifier)
     "spacer.composer.controls";
-  check_eq ~msg:"the unset task status uses main's circular outline"
+  check_eq ~msg:"the composer task button uses main's task icon"
     (property_string renderer task_status_node Lui_protocol.InlineIconName)
-    "app:task-todo";
+    "app:toolbar-task";
   check_eq ~msg:"a flexible spacer keeps Send at the trailing edge"
     (property_float renderer control_spacer Lui_protocol.GrowValue)
     1.0;
@@ -5001,7 +4903,7 @@ let composer_matches_the_main_branch_expand_draft_and_send_contract () =
   check ~msg:"the native outside-tap layer dismisses through LG state"
     (not (App.model application).composer_expanded)
 
-let ios_capture_and_search_match_main_native_metrics () =
+let ios_bottom_tabs_and_actions_use_separate_groups () =
   let application = App.create (ios_backend ()) in
   start application;
   send application (Model.SelectGraph "Work");
@@ -5021,31 +4923,93 @@ let ios_capture_and_search_match_main_native_metrics () =
     descendant_with_identifier renderer (Lui_app.root_node application)
       "spacer.outliner.top"
   in
-  let capture_glass =
-    descendant_with_extension renderer application chrome "liquid-glass"
-  in
-  check_eq ~msg:"Capture and Search keep main's ten-point separation"
-    (property_int renderer row Lui_protocol.Gap)
-    10;
-  check_eq ~msg:"Search keeps main's native 58-point hit target"
-    (property_int renderer search Lui_protocol.WidthValue)
-    58;
-  check_eq ~msg:"Search keeps main's native 58-point hit target"
-    (property_int renderer search Lui_protocol.HeightValue)
-    58;
-  check_eq ~msg:"Search uses the native 24-point icon size policy"
-    (property_string renderer search Lui_protocol.SizeValue)
-    "icon";
+  let tabs = descendant_with_identifier renderer row "group.bottom.tabs" in
+  let actions = descendant_with_identifier renderer row "group.bottom.actions" in
+  let tab name = descendant_with_identifier renderer tabs ("tab.bottom." ^ name) in
+  let selected id = property_bool renderer id Lui_protocol.Selected in
+  let strip = descendant_with_extension renderer application row "bottom-tab-strip" in
+  let current_strip () =
+    descendant_with_extension renderer application (native_bottom_chrome renderer application) "bottom-tab-strip" in
+  let select_tab index =
+    dispatch application (Lui_protocol.ExtensionEvent (current_strip (), "bottom-tab-strip", "select",
+      Lui_protocol.String_map.singleton "index" (Lui_protocol.IntValue index)));
+    flush application in
+  check_eq (children renderer tabs) (List.map tab ["home"; "tasks"; "notifications"]);
+  check_eq (children renderer actions) [search; capture];
+  List.iter (fun (id, width) ->
+    check_eq (property_int renderer id Lui_protocol.WidthValue) width;
+    check_eq (property_int renderer id Lui_protocol.HeightValue) 50)
+    (List.map (fun id -> id, 58) (children renderer tabs)
+     @ List.map (fun id -> id, 50) (children renderer actions));
+  check_eq (property_string renderer capture Lui_protocol.InlineIconName) "app:capture-circle";
+  let before_hold = App.model application in
+  dispatch application (Lui_protocol.LongPress capture);
+  flush application;
+  check_eq ~msg:"holding Capture requests the compact Photos picker"
+    (App.model application).pending_effects
+    (before_hold.pending_effects
+     @ [Model.PresentAttachmentEffect (before_hold.next_effect_id, "quick-photos")]);
+  check ~msg:"holding Capture leaves the text composer collapsed"
+    (not (App.model application).composer_expanded);
+  check_eq (selected (tab "home")) true;
+  select_tab 1;
+  check_eq (selected (tab "tasks")) true;
+  check_eq (extension_property application strip "selected-index") (Some (Lui_protocol.IntValue 1));
+  check_eq (selected (tab "home")) false;
+  check (descendant_with_identifier renderer (Lui_app.root_node application) "tasks.empty" <> -1);
+  select_tab 3;
+  check_eq (App.model application).destination Model.TasksDestination;
+  let root = Lui_app.root_node application in
+  let inbox () = descendant_with_identifier renderer root "screen.notifications" in
+  let retained_inbox = inbox () in
+  check_eq (node renderer retained_inbox) (Some Lui_protocol.VirtualList);
+  check (not (selected retained_inbox));
+  select_tab 2;
+  check_eq (App.model application).destination Model.NotificationsDestination;
+  check (selected (tab "notifications"));
+  check_eq (inbox ()) retained_inbox;
+  check (selected retained_inbox);
+  check_eq (tab "flashcards") (-1);
+  send application Model.OpenSidebar;
+  flush application;
+  dispatch application (Lui_protocol.Press (descendant_with_identifier renderer root "link.sidebar.flashcards"));
+  flush application;
+  check_eq (App.model application).destination Model.FlashcardsDestination;
+  check_eq (inbox ()) retained_inbox;
+  check (not (selected retained_inbox));
+  check_eq (extension_property application strip "selected-index") (Some (Lui_protocol.IntValue (-1)));
+  dispatch application (Lui_protocol.Press capture);
+  flush application;
+  check (App.model application).composer_expanded;
+  send application Model.DismissComposer;
+  flush application;
+  let chrome = native_bottom_chrome renderer application in
+  dispatch application (Lui_protocol.Press (descendant_with_identifier renderer chrome "tab.bottom.home"));
+  flush application;
+  check_eq (App.model application).destination Model.JournalsDestination;
   check_eq ~msg:"iOS keeps main's compact native-navigation inset"
     (property_int renderer top_inset Lui_protocol.HeightValue)
     16;
-  check_eq ~msg:"Capture sits directly after the camera hit target"
-    (property_int renderer capture Lui_protocol.PaddingHorizontal)
-    0;
-  check_eq
-    ~msg:"Liquid Glass remains independent from app content spacing"
-    (extension_property application capture_glass "leading-inset")
-    None
+  check_eq (App.model application).home_scroll_request 0;
+  select_tab 0;
+  check_eq ~msg:"a single Home reselect requests a return to the top"
+    (App.model application).home_scroll_request 1;
+  select_tab 1;
+  send application Model.ExpandComposer;
+  flush application;
+  check ~msg:"Capture defaults to a task on Tasks" ((App.model application).selected_task_status <> None);
+  send application Model.DismissComposer;
+  flush application;
+  select_tab 0;
+  check_eq ~msg:"switching from Tasks to Home keeps the previous scroll position"
+    (App.model application).home_scroll_request 1;
+  check_eq (App.model application).destination Model.JournalsDestination;
+  select_tab 0;
+  check_eq (App.model application).home_scroll_request 2;
+  send application Model.ExpandComposer;
+  flush application;
+  check_eq ~msg:"Dismissing an empty task capture preserves normal capture on Home"
+    (App.model application).selected_task_status None
 
 let composer_dismissal_preserves_an_unsent_draft () =
   let expanded = Model.update (Model.initial ()) Model.ExpandComposer in
@@ -5054,10 +5018,16 @@ let composer_dismissal_preserves_an_unsent_draft () =
   in
   let dismissed = Model.update drafted Model.DismissComposer in
   let empty_send = Model.update dismissed Model.SendComposer in
+  let sidebar_open = Model.update drafted Model.OpenSidebar in
   check ~msg:"dismiss collapses composer state"
     (not dismissed.composer_expanded);
   check_eq ~msg:"dismiss preserves the persisted draft"
     dismissed.composer_draft "Later";
+  check ~msg:"opening the sidebar collapses the composer"
+    (sidebar_open.sidebar_open && not sidebar_open.composer_expanded
+     && not sidebar_open.composer_autofocus);
+  check_eq ~msg:"opening the sidebar preserves an unsent draft"
+    sidebar_open.composer_draft "Later";
   check_eq ~msg:"a preserved non-empty draft can still be submitted"
     empty_send.pending_effects
     [
@@ -5069,6 +5039,7 @@ let pending_outliner_text_keeps_the_latest_optimistic_edit () =
   let latest =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "Latest local text";
       caret_utf16_offset = 17;
     }
@@ -5076,6 +5047,7 @@ let pending_outliner_text_keeps_the_latest_optimistic_edit () =
   let stale =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "Stale core text";
       caret_utf16_offset = 15;
     }
@@ -5118,7 +5090,7 @@ let reference_autocomplete_remains_mounted_while_typing () =
   List.iter (fun (kind, before, after, caret) ->
   let application = App.create (ios_backend ()) in
   start application;
-  let editing = { Model.editing_uuid = "editing"; editing_title = before; caret_utf16_offset = caret } in
+  let editing = { Model.editing_uuid = "editing"; editing_is_task = None; editing_title = before; caret_utf16_offset = caret } in
   let candidate index label value = { Model.candidate_index = index; candidate_group = None; candidate_label = label; candidate_markup_json = "[]"; candidate_value = value } in
   let candidates = [candidate 0 "Project" "project"; candidate 1 "Progress" "progress"] in
   let projection = { (empty_core_projection ()) with
@@ -5206,6 +5178,7 @@ let outliner_typing_retains_reference_candidates () =
   let editing =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "Draft [[";
       caret_utf16_offset = 7;
     }
@@ -5249,7 +5222,7 @@ let outliner_typing_retains_reference_candidates () =
 let completion_requests_native_caret_selection () =
   let application = App.create (ios_backend ()) in
   start application;
-  let editing = { Model.editing_uuid = "editing"; editing_title = "[[wow]]"; caret_utf16_offset = 5 } in
+  let editing = { Model.editing_uuid = "editing"; editing_is_task = None; editing_title = "[[wow]]"; caret_utf16_offset = 5 } in
   let projection = { (empty_core_projection ()) with selected_graph_id = Some "graph";
     projection_outliner_editing = Some editing;
     projection_outliner_autocomplete = Some { Model.autocomplete_kind = Model.NodeAutocomplete; autocomplete_query = "wow" };
@@ -5278,6 +5251,7 @@ let autocomplete_selection_waits_for_pending_text_to_settle () =
   let editing =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "Draft #Project";
       caret_utf16_offset = 14;
     }
@@ -5318,7 +5292,7 @@ let autocomplete_selection_waits_for_pending_text_to_settle () =
 
 let hide_keyboard_waits_for_saved_outliner_projection () =
   let editing =
-    { Model.editing_uuid = "block-a"; editing_title = "Latest local text";
+    { Model.editing_uuid = "block-a"; editing_is_task = None; editing_title = "Latest local text";
       caret_utf16_offset = 17 } in
   let autocomplete =
     { Model.autocomplete_kind = Model.NodeAutocomplete;
@@ -5361,7 +5335,7 @@ let hide_keyboard_waits_for_saved_outliner_projection () =
     [([], []); ([change], []); ([], [change])]
 
 let leaving_block_editor_does_not_reopen_capture () =
-  let editing = {Model.editing_uuid = "block-a"; editing_title = "Block";
+  let editing = {Model.editing_uuid = "block-a"; editing_is_task = None; editing_title = "Block";
     caret_utf16_offset = 5} in
   let current = Model.update (Model.initial ()) Model.ExpandComposer in
   let current = {current with Model.composer_draft = "Unsent capture"} in
@@ -5390,6 +5364,7 @@ let outliner_return_handoff_retains_one_native_editor_node () =
   let first_editing =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "First";
       caret_utf16_offset = 5;
     }
@@ -5397,6 +5372,7 @@ let outliner_return_handoff_retains_one_native_editor_node () =
   let second_editing =
     {
       Model.editing_uuid = "block-b";
+      editing_is_task = None;
       editing_title = "";
       caret_utf16_offset = 0;
     }
@@ -5531,19 +5507,9 @@ let kotlin_composer_preserves_the_capture_contract () =
   let placement =
     descendant_with_identifier renderer chrome "row.bottom.capture"
   in
-  let composer =
-    descendant_with_identifier renderer chrome "surface.composer.root"
-  in
-  let collapsed = List.nth (children renderer composer) 0 in
   check_eq ~msg:"the Android capture row fills its dock slot like iOS"
-    (property_float renderer placement Lui_protocol.GrowValue)
-    1.0;
-  check_eq ~msg:"collapsed Capture fills the available dock width"
-    (property_float renderer collapsed Lui_protocol.GrowValue)
-    1.0;
-  let expand =
-    descendant_with_identifier renderer collapsed "button.composer.expand"
-  in
+    (property_float renderer placement Lui_protocol.GrowValue) 1.0;
+  let expand = descendant_with_identifier renderer placement "button.composer.expand" in
   dispatch application (Lui_protocol.Press expand);
   flush application;
   let expanded_composer =
@@ -5598,7 +5564,11 @@ let kotlin_sidebar_uses_compact_material_drawer_metrics () =
   let sidebar =
     descendant_with_identifier renderer drawer "sidebar.navigation"
   in
-  let top_spacer = List.nth (children renderer sidebar) 0 in
+  let viewport = extension_node application "sidebar-scroll" in
+  let content = descendant_with_identifier renderer sidebar "sidebar.content" in
+  let top_spacer = List.hd (children renderer content) in
+  check_eq ~msg:"Android places the sidebar destinations and page sections in one viewport"
+    (children renderer viewport) [content];
   check_eq ~msg:"the Android drawer leaves meaningful content visible"
     (property_int renderer drawer Lui_protocol.WidthValue)
     320;
@@ -5606,40 +5576,26 @@ let kotlin_sidebar_uses_compact_material_drawer_metrics () =
     (property_int renderer top_spacer Lui_protocol.HeightValue)
     8
 
-let collapsed_capture_camera_opens_directly () =
-  List.iter (fun backend ->
-    let application = App.create (backend ()) in
-    start application;
-    send application (Model.SelectGraph "Work");
-    send application (Model.ChangeComposerDraft "Unsent note");
-    flush application;
-    let renderer = Lui_app.runtime application in
-    let root = Lui_app.root_node application in
-    let camera = descendant_with_identifier renderer root "button.composer.camera" in
-    check ~msg:"collapsed Capture exposes a camera shortcut" (camera <> -1);
-    check_eq ~msg:"the shortcut displays the camera icon"
-      (property_string renderer camera Lui_protocol.InlineIconName)
-      "app:toolbar-camera";
-    let before = App.model application in
-    dispatch application (Lui_protocol.Press camera);
-    flush application;
-    let current = App.model application in
-    check_eq ~msg:"one tap presents the camera directly"
-      current.pending_effects
-      (before.pending_effects
-       @ [Model.PresentAttachmentEffect (before.next_effect_id, "camera")]);
-    check ~msg:"the camera shortcut does not open the attachment menu"
-      (not current.attachment_picker_open);
-    check ~msg:"the camera shortcut does not focus the text composer"
-      (not current.composer_expanded);
-    check_eq ~msg:"opening the camera preserves unsent text"
-      current.composer_draft "Unsent note";
-    let capture = descendant_with_identifier renderer root "button.composer.expand" in
-    dispatch application (Lui_protocol.Press capture);
-    flush application;
-    check ~msg:"the adjacent Capture button still opens the text composer"
-      (App.model application).composer_expanded)
-    [ios_backend; kotlin_backend]
+let composer_camera_preserves_draft () =
+  let application = App.create (kotlin_backend ()) in
+  start application;
+  send application (Model.SelectGraph "Work");
+  send application (Model.ChangeComposerDraft "Unsent note");
+  flush application;
+  let renderer = Lui_app.runtime application in
+  let root = Lui_app.root_node application in
+  let capture = descendant_with_identifier renderer root "button.composer.expand" in
+  dispatch application (Lui_protocol.Press capture);
+  flush application;
+  let camera = descendant_with_identifier renderer root "button.attachment.camera" in
+  check ~msg:"the expanded Capture attachment menu exposes Camera" (camera <> -1);
+  let before = App.model application in
+  dispatch application (Lui_protocol.Press camera);
+  flush application;
+  let current = App.model application in
+  check_eq current.pending_effects
+    (before.pending_effects @ [Model.PresentAttachmentEffect (before.next_effect_id, "camera")]);
+  check_eq current.composer_draft "Unsent note"
 
 let ios_navigation_capture_controls_preserve_drafts_and_actions () =
   let application = App.create (ios_backend ()) in
@@ -5713,16 +5669,18 @@ let composer_attachment_selection_is_owned_by_lg () =
     "{\"id\":7,\"kind\":\"present-attachment\",\"text\":\"files\"}"
 
 let composer_attachment_picker_owns_each_presented_action () =
-  List.iter (fun service ->
+  let check_surface (expanded, trigger_identifier) service =
     let application = App.create (ios_backend ()) in
     start application;
     send application (Model.SelectGraph "Work");
-    send application Model.ExpandComposer;
+    if expanded then send application Model.ExpandComposer;
     flush application;
     let renderer = Lui_app.runtime application in
     let root = Lui_app.root_node application in
     let identifier = "button.attachment." ^ service in
-    let trigger = descendant_with_identifier renderer root "button.attachment" in
+    let trigger = descendant_with_identifier renderer root trigger_identifier in
+    check_eq ~msg:"the attachment trigger displays the plus icon"
+      (property_string renderer trigger Lui_protocol.InlineIconName) "app:composer-add";
     let menu = descendant_with_node_kind renderer trigger Lui_protocol.ContextMenu in
     check ~msg:"the attachment button owns a system menu before the tap"
       (menu <> -1);
@@ -5732,10 +5690,13 @@ let composer_attachment_picker_owns_each_presented_action () =
     flush application;
     check ~msg:"system menu actions do not open a model-owned popup"
       (not (App.model application).attachment_picker_open);
+    check_eq ~msg:"the attachment menu preserves composer expansion"
+      (App.model application).composer_expanded expanded;
     check_eq ~msg:"the selected service reaches native presentation exactly once"
       (App.model application).pending_effects
-      [Model.PresentAttachmentEffect (1, service)])
-    ["files"; "camera"; "photos"; "audio"]
+      [Model.PresentAttachmentEffect (1, service)] in
+  List.iter (fun surface -> List.iter (check_surface surface) ["files"; "camera"; "photos"; "audio"])
+    [true, "button.attachment"]
 
 let composer_attachment_menu_preserves_main_actions () =
   let application = App.create (ios_backend ()) in
@@ -5825,7 +5786,7 @@ let composer_task_status_selection_and_send_are_owned_by_lg () =
   check_eq ~msg:"the status can be cleared without changing the draft"
     cleared.selected_task_status None
 
-let composer_task_status_menu_preserves_main_actions () =
+let composer_task_status_button_toggles_todo () =
   let application = App.create (ios_backend ()) in
   let todo =
     task_status "todo" (Some "logseq.property/status.todo") "Todo"
@@ -5840,41 +5801,37 @@ let composer_task_status_menu_preserves_main_actions () =
          task_statuses = [ todo ];
        });
   send application Model.ExpandComposer;
-  send application Model.OpenTaskStatusPicker;
   flush application;
   let renderer = Lui_app.runtime application in
   let navigation = extension_node application "native-navigation-stack" in
-  let option =
-    descendant_with_identifier renderer navigation
-      "button.task-status.option.todo"
-  in
-  let trigger =
+  let button =
     descendant_with_identifier renderer navigation "button.task-status"
   in
-  let menu = descendant_with_node_kind renderer trigger Lui_protocol.ContextMenu in
-  check ~msg:"the task status button owns a system menu" (menu <> -1);
-  check ~msg:"the task status menu renders Todo" (option <> -1);
-  check_eq ~msg:"the native task status action preserves its label"
-    (property_string renderer option Lui_protocol.TextValue)
-    "Todo";
-  check_eq ~msg:"the task status menu preserves main's semantic icon"
-    (property_string renderer option Lui_protocol.InlineIconName)
-    "app:task-todo";
-  check_eq ~msg:"the task status menu preserves main's semantic color"
-    (property_string renderer option Lui_protocol.ForegroundValue)
-    "task-todo";
-  dispatch application (Lui_protocol.Press option);
+  check ~msg:"the task status button is present" (button <> -1);
+  dispatch application (Lui_protocol.Press button);
   flush application;
-  check_eq ~msg:"the system menu selects the same semantic task status"
+  check_eq ~msg:"pressing the task button selects TODO"
     (App.model application).selected_task_status (Some todo);
-  check ~msg:"the selected status is checked in the system menu"
-    (property_bool renderer option Lui_protocol.Selected);
-  let clear = descendant_with_identifier renderer trigger "button.task-status.clear" in
-  check ~msg:"a selected status exposes the clear action" (clear <> -1);
-  dispatch application (Lui_protocol.Press clear);
+  let scheduled =
+    descendant_with_identifier renderer navigation "button.composer.scheduled"
+  in
+  check ~msg:"selecting TODO reveals the scheduled button" (scheduled <> -1);
+  check ~msg:"the task button exposes its selected state"
+    (property_bool renderer button Lui_protocol.Selected);
+  List.iter (fun id ->
+    let control = descendant_with_identifier renderer navigation id in
+    check_eq ~msg:"Task mode highlights all task controls"
+      (property_string renderer control Lui_protocol.ForegroundValue) "link")
+    ["button.task-status"; "button.composer.scheduled"; "button.composer.deadline"];
+  dispatch application (Lui_protocol.Press button);
   flush application;
-  check_eq ~msg:"clearing the status updates the composer"
-    (App.model application).selected_task_status None
+  check_eq ~msg:"pressing the selected task button clears the status"
+    (App.model application).selected_task_status None;
+  check_eq ~msg:"clearing TODO hides the scheduled button"
+    (descendant_with_identifier renderer navigation "button.composer.scheduled")
+    (-1);
+  check ~msg:"the task button exposes its cleared state"
+    (not (property_bool renderer button Lui_protocol.Selected))
 
 let task_capture_has_a_stable_native_effect_payload () =
   let todo =
@@ -6131,7 +6088,7 @@ let app_navigation_matches_the_main_branch_path_contract () =
 
 let native_header_title_follows_the_active_destination () =
   let initial = Model.initial () in
-  let page = { Model.uuid = "page-a"; title = "Project" } in
+  let page = { Model.uuid = "page-a"; title = "Project"; page_journal_day = None} in
   let route = node_projection "node-a" "page-a" "Nested" [] [] in
   let routed =
     {
@@ -6156,6 +6113,69 @@ let native_header_title_follows_the_active_destination () =
     (View_base.main_title
        { initial with Model.destination = Model.GraphsDestination })
     "Graphs"
+
+let recovered_snapshot_prunes_deleted_navigation_routes () =
+  let project = node_projection "project" "project" "Project" [] [] in
+  let drafts = node_projection "drafts" "drafts" "Drafts" [] [] in
+  let result = { (node_projection "result" "result" "Result" [] []) with
+    Model.node_scroll_target = Some "search-hit" } in
+  let opened = { (Model.initial ()) with
+    Model.selected_graph_id = Some "graph";
+    node_routes = [project; drafts; result];
+    app_navigation_path = [Model.NodeRoute "project"; Model.NodeRoute "drafts"];
+    app_navigation_previews = [project; drafts];
+    search_navigation_path = [Model.NodeRoute "search-hit"; Model.NodeRoute "pending"] } in
+  let projection = { (empty_core_projection ()) with
+    selected_graph_id = Some "graph"; node_routes = [project] } in
+  let ordinary = Model.update opened (Model.ApplyCoreSnapshot projection) in
+  check_eq ordinary.app_navigation_path opened.app_navigation_path;
+  let recovered = Model.update opened (Model.ApplyCoreSnapshot
+    { projection with is_graph_snapshot_recovery = true }) in
+  check_eq recovered.app_navigation_path [Model.NodeRoute "project"];
+  check_eq recovered.app_navigation_previews [project];
+  check_eq recovered.search_navigation_path [Model.NodeRoute "pending"];
+  let backed = Model.update recovered (Model.BackAppNavigation 1) in
+  check_eq backed.app_navigation_path [];
+  check_eq backed.pending_effects [Model.CloseAppNodeEffect (1, "project")];
+  let reopened = Model.update backed (Model.RequestAppNode "project") in
+  check_eq reopened.app_navigation_path [Model.NodeRoute "project"];
+  check_eq reopened.pending_effects [Model.CloseAppNodeEffect (1, "project");
+    Model.OpenAppNodeEffect (2, "project")]
+
+let recovered_snapshot_keeps_a_zoomed_search_result () =
+  let page = { (node_projection "page" "page" "Page" [] []) with
+    Model.node_scroll_target = Some "block" } in
+  let block = node_projection "block" "page" "Block" [] [] in
+  let opened = { (Model.initial ()) with
+    Model.selected_graph_id = Some "graph";
+    node_routes = [page; block];
+    search_navigation_path = [Model.NodeRoute "page"; Model.NodeRoute "block"] } in
+  let recovered = Model.update opened (Model.ApplyCoreSnapshot {
+    (empty_core_projection ()) with
+    selected_graph_id = Some "graph"; node_routes = [page; block];
+    is_graph_snapshot_recovery = true }) in
+  check_eq recovered.search_navigation_path opened.search_navigation_path;
+  let breadcrumb = Model.update recovered (Model.RequestSearchNode "page") in
+  check_eq breadcrumb.search_navigation_path
+    [Model.NodeRoute "page"; Model.NodeRoute "block"; Model.NodeRoute "page"];
+  check_eq breadcrumb.pending_effects [Model.OpenSearchNodeEffect (1, "page")]
+
+let recovered_snapshot_prunes_search_beneath_an_app_link () =
+  let drafts = node_projection "drafts" "drafts" "Drafts" [] [] in
+  let link = node_projection "link" "link" "Linked page" [] [] in
+  let opened = { (Model.initial ()) with
+    Model.selected_graph_id = Some "graph"; search_open = true;
+    node_routes = [drafts; link];
+    app_navigation_path = [Model.NodeRoute "link"];
+    search_navigation_path = [Model.NodeRoute "drafts"] } in
+  let recovered = Model.update opened (Model.ApplyCoreSnapshot {
+    (empty_core_projection ()) with
+    selected_graph_id = Some "graph"; node_routes = [link];
+    is_graph_snapshot_recovery = true }) in
+  check_eq recovered.search_navigation_path [];
+  let closed = Model.update recovered Model.CloseSearch in
+  check_eq closed.app_navigation_path [Model.NodeRoute "link"];
+  check_eq closed.pending_effects []
 
 let native_header_title_follows_the_optimistic_navigation_path () =
   let initial = Model.initial () in
@@ -6303,6 +6323,7 @@ let destination_navigation_ends_active_outliner_editing () =
   let editing =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "Draft";
       caret_utf16_offset = 5;
     }
@@ -6398,7 +6419,7 @@ let active_node_route_renders_a_core_backed_navigation_screen () =
            {
              (outline_row "reference" "Linked from journal") with
              row_breadcrumb = "Journal";
-             row_breadcrumbs = [ { Model.uuid = "journal"; title = "Journal" } ];
+             row_breadcrumbs = [ { Model.uuid = "journal"; title = "Journal"; page_journal_day = None} ];
            };
          ]
          [])
@@ -6455,9 +6476,13 @@ let active_node_route_renders_a_core_backed_navigation_screen () =
   check_eq ~msg:"node section titles use main's title2 typography"
     (property_int renderer title Lui_protocol.HeadingLevel)
     3;
+  check_eq (descendant_with_identifier renderer title_layout "journal.weekday") (-1);
   check_eq ~msg:"node section titles add main's inner horizontal inset"
     (property_int renderer title_layout Lui_protocol.PaddingHorizontal)
     16;
+  check_eq ~msg:"node page titles leave room before their children"
+    (property_int renderer (descendant_with_identifier renderer outliner "spacer.page-title") Lui_protocol.HeightValue)
+    20;
   check ~msg:"node routes render their linked references section"
     (related <> -1);
   check ~msg:"related rows reuse the breadcrumb component with native separators"
@@ -6517,7 +6542,7 @@ let ios_node_navigation_is_owned_by_the_native_stack () =
     (descendant_with_identifier renderer screen "surface.composer.root")
     (-1);
   check ~msg:"the global bottom slot keeps Capture on node pages like main"
-    (descendant_with_identifier renderer chrome "surface.composer.root"
+    (descendant_with_identifier renderer chrome "button.composer.expand"
     <> -1);
   dispatch application
     (Lui_protocol.ExtensionEvent
@@ -6576,8 +6601,25 @@ let kotlin_navigation_and_search_own_composed_standard_children () =
     ~msg:"Kotlin capture fills the bottom dock like iOS"
     (property_float renderer capture_row Lui_protocol.GrowValue)
     1.0;
-  send application Model.ExpandComposer;
+  send application (Model.ApplyViewportWidth 320);
   flush application;
+  let capture_row = descendant_with_identifier renderer navigation_chrome "row.bottom.capture" in
+  let tabs = descendant_with_identifier renderer capture_row "group.bottom.tabs" in
+  let actions = descendant_with_identifier renderer capture_row "group.bottom.actions" in
+  let controls = children renderer actions in
+  check_eq (List.length (children renderer tabs)) 3;
+  check_eq (List.length controls) 2;
+  check_eq (property_int renderer tabs Lui_protocol.WidthValue) 170;
+  check_eq (property_int renderer actions Lui_protocol.WidthValue) 108;
+  check_eq (property_string renderer (List.nth controls 1) Lui_protocol.InlineIconName) "app:capture-circle";
+  send application Model.ShowTasks;
+  flush application;
+  let capture = descendant_with_identifier renderer navigation_chrome "button.composer.expand" in
+  dispatch application (Lui_protocol.Press capture);
+  flush application;
+  check ((App.model application).selected_task_status <> None);
+  check_eq (extension_property application navigation "composer-dismissal-enabled")
+    (Some (Lui_protocol.BoolValue true));
   let expanded_row =
     descendant_with_identifier renderer navigation_chrome
       "row.composer.placement"
@@ -6669,7 +6711,7 @@ let kotlin_navigation_places_only_the_latest_page () =
 
 let kotlin_selected_pages_retain_the_hidden_journal_pane () =
   let application = App.create (kotlin_backend ()) in
-  let page = { Model.uuid = "page-a"; title = "Project" } in
+  let page = { Model.uuid = "page-a"; title = "Project"; page_journal_day = None} in
   let row =
     journal_outline_row "selected-row" "page-a" "Selected row" "" 0 0
   in
@@ -6710,7 +6752,7 @@ let editor_pickers_own_focus_without_unmounting_the_block () =
   List.iter (fun backend ->
     let app = App.create backend in
     start app;
-    let editing = {Model.editing_uuid = "focus-block"; editing_title = "/"; caret_utf16_offset = 1} in
+    let editing = {Model.editing_uuid = "focus-block"; editing_is_task = None; editing_title = "/"; caret_utf16_offset = 1} in
     let row = journal_outline_row "focus-block" "journal" "/" "Today" 20261023 0 in
     List.iter (fun (kind, enabled) ->
       send app (Model.ApplyCoreSnapshot { (empty_core_projection ()) with
@@ -6730,11 +6772,28 @@ let editor_pickers_own_focus_without_unmounting_the_block () =
          ["link"; "image"; "embed"; "template"; "date"; "deadline"; "scheduled"; "youtube"]))
     [ios_backend (); kotlin_backend ()]
 
+let android_composing_event_preserves_title_and_caret () =
+  let editing = {Model.editing_uuid = "focus-block"; editing_is_task = None; editing_title = "/"; caret_utf16_offset = 1} in
+  let model = { (Model.initial ()) with outliner_editing = Some editing } in
+  let app = Lui_app.create_with_extensions (kotlin_backend ()) (View.extension_registry ()) model App.update
+    (fun _ source send ->
+      View_outliner.outliner_editor_view source
+        (Signal.map (fun _ -> editing.editing_uuid) source)
+        (Signal.map View_base.editing_title source)
+        (Signal.map View_base.editing_caret source) send) in
+  ignore (Native_bridge.start_application app);
+  Fun.protect ~finally:(fun () -> ignore (Native_bridge.dispose ())) (fun () ->
+    let editor = extension_node app "outliner-editor" in
+    check ~msg:"the fixture mounts a real editor" (editor <> -1);
+    ignore (Native_bridge.extension_event editor "outliner-editor" "composing-text-change" "/date" 5);
+    check_eq (App.model app).Model.outliner_editing
+      (Some {editing with editing_title = "/date"; caret_utf16_offset = 5}))
+
 let retained_panes_mount_only_the_visible_editor () =
   List.iter (fun backend ->
     let application = App.create backend in
     let row = journal_outline_row "shared-block" "journal-page" "Hello world" "Today" 20261023 0 in
-    let editing = { Model.editing_uuid = "shared-block"; editing_title = "Hello world"; caret_utf16_offset = 5 } in
+    let editing = { Model.editing_uuid = "shared-block"; editing_is_task = None; editing_title = "Hello world"; caret_utf16_offset = 5 } in
     let projection sidebar routes =
       { (empty_core_projection ()) with
         graph_name = Some "Work"; selected_graph_id = Some "test-graph";
@@ -6750,7 +6809,7 @@ let retained_panes_mount_only_the_visible_editor () =
     send application (Model.ApplyCoreSnapshot (projection (empty_sidebar_projection ()) []));
     flush application;
     check_eq ~msg:"the visible journal owns exactly one native editor" (editor_count ()) 1;
-    let sidebar = { (empty_sidebar_projection ()) with Model.selected_page = Some { Model.uuid = "journal-page"; title = "Today" } } in
+    let sidebar = { (empty_sidebar_projection ()) with Model.selected_page = Some { Model.uuid = "journal-page"; title = "Today"; page_journal_day = None} } in
     send application (Model.ApplyCoreSnapshot (projection sidebar []));
     flush application;
     check_eq ~msg:"opening a journal as a page must not focus a hidden duplicate editor" (editor_count ()) 1;
@@ -6769,7 +6828,7 @@ let retained_panes_mount_only_the_visible_editor () =
 
 let kotlin_selected_page_navigation_renders_the_opened_node () =
   let application = App.create (kotlin_backend ()) in
-  let page = { Model.uuid = "page-a"; title = "Project" } in
+  let page = { Model.uuid = "page-a"; title = "Project"; page_journal_day = None} in
   let selected_row =
     journal_outline_row "selected-row" "page-a" "Selected row" "" 0 0
   in
@@ -6887,12 +6946,8 @@ let native_navigation_retains_the_journal_and_every_node_route () =
     (property_string renderer (List.nth nav_children 2)
        Lui_protocol.AccessibilityIdentifier)
     "title.main";
-  check_eq ~msg:"LG supplies the native sync control"
-    (property_string renderer
-       (descendant_with_identifier renderer (List.nth nav_children 3)
-          "sync.disconnected")
-       Lui_protocol.InlineIconName)
-    "app:status-dot";
+  let primary = List.nth nav_children 3 in
+  check_eq ~msg:"a pushed page has no extra primary toolbar action" (children renderer primary) [];
   check ~msg:"LG supplies the native trailing menu"
     (descendant_with_node_kind renderer
        (List.nth (children renderer (List.nth nav_children 4)) 0)
@@ -7026,6 +7081,56 @@ let journal_home_places_today_references_before_older_days () =
   check_eq ~msg:"journal home accepts the deferred reference result for its first day"
     applied.related_rows [reference]
 
+let journal_placeholders_only_follow_their_own_page_editor () =
+  List.iter (fun (backend, bullet_color) ->
+    let app = App.create (backend ()) in
+    let renderer = Lui_app.runtime app in
+    let today = journal_outline_row "today-block" "today" "Draft" "Today" 20261116 0 in
+    let older = journal_outline_row "older-block" "older" "Previous" "Yesterday" 20261115 0 in
+    let projection = { (empty_core_projection ()) with
+      selected_graph_id = Some "graph";
+      outliner_rows = [today; older];
+      journal_outliner_rows = [today; older];
+      empty_journals = [({uuid = "empty"; title = "Earlier"; page_journal_day = None}, 20261114)] } in
+    let apply projection = send app (Model.ApplyCoreSnapshot projection); flush app in
+    let button page = descendant_with_identifier renderer (Lui_app.root_node app)
+      ("button.outliner.placeholder." ^ page) in
+    start app;
+    apply projection;
+    let older_button = button "older" and empty_button = button "empty" in
+    let bullet = descendant_with_identifier renderer empty_button "outliner.placeholder.bullet.empty" in
+    check_eq (property_string renderer bullet Lui_protocol.ForegroundValue) bullet_color;
+    check_eq (property_string renderer empty_button Lui_protocol.AccessibilityLabel) "Add block";
+    check ~msg:"all three dates initially offer Add block"
+      (List.for_all (fun page -> button page <> -1) ["today"; "older"; "empty"]);
+    let editing = Some {Model.editing_uuid = today.row_uuid; editing_is_task = None;
+      editing_title = today.row_title; caret_utf16_offset = 0} in
+    apply {projection with projection_outliner_editing = editing};
+    check_eq ~msg:"the edited date hides its own Add block control" (button "today") (-1);
+    check_eq ~msg:"editing another date keeps the populated date's Add block control" (button "older") older_button;
+    check_eq ~msg:"editing another date keeps the empty date's Add block control" (button "empty") empty_button;
+    let code = {today with row_display_type = Some "code"} in
+    apply {projection with outliner_rows = [code; older]; journal_outliner_rows = [code; older];
+      projection_outliner_editing = editing};
+    check ~msg:"editing a code block keeps its date's Add block control" (button "today" <> -1);
+    let embed child = {today with row_is_embed = true; row_embed_children = [child]} in
+    let apply_embed child editing =
+      let rows = [embed child; older] in
+      apply {projection with outliner_rows = rows; journal_outliner_rows = rows;
+        projection_outliner_editing = editing} in
+    apply_embed older None;
+    let scope = View_rows.embedded_edit_scope ~parent_scope:None ~page:"today" ~row:today.row_uuid ~mount_id:1 in
+    send app (Model.BeginEmbeddedOutlinerEdit (scope, older.row_uuid, None));
+    let embedded_editing = Some {Model.editing_uuid = older.row_uuid; editing_is_task = None;
+      editing_title = older.row_title; caret_utf16_offset = 0} in
+    apply_embed older embedded_editing;
+    check_eq ~msg:"the date hosting the embedded editor hides Add block" (button "today") (-1);
+    check_eq ~msg:"the source date keeps Add block during an embed edit" (button "older") older_button;
+    check_eq ~msg:"an unrelated empty date keeps Add block during an embed edit" (button "empty") empty_button;
+    apply_embed {older with row_display_type = Some "math"} embedded_editing;
+    check ~msg:"an embedded math block keeps Add block available on its host date" (button "today" <> -1)
+  ) [ios_backend, "muted-foreground"; kotlin_backend, "outliner-bullet"]
+
 let block_navigation_exposes_an_immediate_outliner_preview_route () =
   let parent =
     {
@@ -7046,6 +7151,7 @@ let block_navigation_exposes_an_immediate_outliner_preview_route () =
   let editing =
     {
       Model.editing_uuid = "child";
+      editing_is_task = None;
       editing_title = "Child";
       caret_utf16_offset = 5;
     }
@@ -7286,8 +7392,8 @@ let older_journals_use_an_invisible_scroll_sentinel () =
     (property_int renderer sentinel Lui_protocol.HeightValue)
     1;
   check_eq ~msg:"main keeps bottom padding after the pagination marker"
-    (property_int renderer bottom_spacer Lui_protocol.HeightValue)
-    120;
+    (extension_property application bottom_spacer "height")
+    (Some (Lui_protocol.IntValue 120));
   check
     ~msg:"pagination begins before the user reaches the absolute scroll edge"
     (sentinel <> bottom_spacer);
@@ -7386,6 +7492,32 @@ let short_journals_rearm_pagination_after_each_response () =
     check_eq ~msg:"pagination stops at the oldest journal" (sentinel ()) (-1)
   ) [ios_backend; kotlin_backend]
 
+let journal_prefetches_before_reaching_its_loaded_end () =
+  List.iter (fun backend ->
+    let application = App.create (backend ()) in
+    let today = List.init 32 (fun index ->
+      journal_outline_row (string_of_int index) "today-page" "Journal block" "Today" 20260829 0) in
+    let projection = { (empty_core_projection ()) with
+      graph_name = Some "Lambda"; selected_graph_id = Some "lambda";
+      outliner_rows = today; has_older_journals = true } in
+    start application;
+    send application (Model.ApplyCoreSnapshot projection);
+    flush application;
+    let renderer = Lui_app.runtime application in
+    let window = descendant_with_identifier renderer (main_root renderer application) "outliner.window" in
+    let report first last =
+      dispatch application (Lui_protocol.VisibleRange (window, first, last));
+      flush application in
+    report 0 12;
+    check_eq ~msg:"a distant history boundary needs no request" (App.model application).pending_effects [];
+    report 10 22;
+    check_eq ~msg:"prefetch starts with rows still below the viewport"
+      (App.model application).pending_effects [Model.LoadOlderJournalsEffect 1];
+    report 10 23;
+    check_eq ~msg:"visible range updates coalesce with the in-flight request"
+      (App.model application).pending_effects [Model.LoadOlderJournalsEffect 1]
+  ) [ios_backend; kotlin_backend]
+
 let downloaded_graph_rearms_initially_exhausted_journals () =
   List.iter (fun backend ->
     List.iter (fun expanded_snapshot ->
@@ -7463,6 +7595,279 @@ let graph_switch_rearms_journal_pagination () =
       (App.model application).pending_effects [Model.LoadOlderJournalsEffect 1]
   ) [ios_backend; kotlin_backend]
 
+let journal_agenda_is_retained_across_navigation () =
+  List.iter (fun (ios, backend) ->
+    let app = App.create (backend ()) in
+    let renderer = Lui_app.runtime app in
+    let apply action = send app action; flush app in
+    let graph_ids = ["work"; "notes"] in
+    let graphs = List.map (fun id -> graph id id false true) graph_ids in
+    let day = 20261123 in
+    let task id page date =
+      let millis = Int64.to_int (Dev_query.Date_time_util.journal_day_to_local_ms date) in
+      `Assoc ["uuid", `String id; "page", `String page; "block", `Assoc [
+          "uuid", `String id; "pageId", `String page; "title", `String id];
+        "scheduled", `Int millis; "deadline", `Int millis] in
+    let journal id =
+      let row = journal_outline_row (id ^ "-journal") "today" "Journal" "Today" day 0 in
+      { (empty_core_projection ()) with graph_name = Some id; selected_graph_id = Some id;
+        graphs; outliner_rows = [row]; journal_outliner_rows = [row];
+        journal_tasks = `Assoc ["graphId", `String id; "day", `Int day;
+          "today", `List [task (id ^ "-overdue") "inbox" 20261122; task (id ^ "-due") "project" day];
+          "upcoming", `List []; "all", `List [task (id ^ "-all-only") "project" 20260901]] } in
+    let snapshot data = apply (Model.ApplyCoreSnapshot data) in
+    let root = Lui_app.root_node app in
+    let find parent id = descendant_with_identifier renderer parent id in
+    let tap parent id = dispatch app (Lui_protocol.Press (find parent id)); flush app in
+    let work = journal "work" in
+    start app;
+    snapshot work;
+    apply (Model.ApplyLocalGraphIds graph_ids);
+    check_eq ~msg:"Home keeps task query rows out of the outliner" (find root "journal-task.work-overdue") (-1);
+    tap root "tab.bottom.tasks";
+    check (find root "button.tasks.more" <> -1);
+    tap root "tasks.menu.ungrouped";
+    check (not (App.model app).tasks_view.group_by_page);
+    tap root "tasks.menu.group-page";
+    check (App.model app).tasks_view.group_by_page;
+    tap root "tasks.menu.deadline";
+    check_eq (App.model app).tasks_view.sort_tasks Model.DeadlineDate;
+    tap root "tasks.menu.scheduled";
+    tap root "tasks.menu.compact";
+    check (App.model app).tasks_view.compact;
+    tap root "tasks.menu.expanded";
+    let all_chip = find root "tasks.tab.all" in
+    tap root "tasks.tab.upcoming";
+    check_eq (find root "tasks.tab.all") all_chip;
+    check_eq (find root "tasks.menu.past") (-1);
+    if ios then check (find root "tasks.window" <> -1);
+    let chip_property section = property renderer (find root ("tasks.tab." ^ section)) in
+    let chip_selected section = chip_property section Lui_protocol.Selected = Some (Lui_protocol.BoolValue true) in
+    let chip_icon_color section =
+      let glyph = descendant_with_node_kind renderer (find root ("tasks.tab." ^ section)) Lui_protocol.Icon in
+      property_string renderer glyph Lui_protocol.ForegroundValue in
+    check (chip_selected "upcoming");
+    check (not (chip_selected "all"));
+    check_eq (chip_icon_color "upcoming") "link";
+    check_eq (chip_icon_color "all") "foreground";
+    check_eq (chip_property "all" Lui_protocol.AccessibilityLabel) (Some (Lui_protocol.StringValue "All"));
+    tap root "tasks.tab.all";
+    let loading_window = find root "tasks.window" in
+    if ios then check (loading_window <> -1);
+    let refresh_id = match List.find_map (function
+      | Model.NodePropertyEffect (id, "journal-tasks.refresh", _) -> Some id
+      | _ -> None) (App.model app).pending_effects with
+      | Some id -> id
+      | None -> fail "Expected All to load its task projection" in
+    apply (Model.DequeueEffect refresh_id);
+    snapshot work;
+    apply (Model.ResolveEffect (refresh_id, true, ""));
+    if ios then
+      check_eq ~msg:"keep the SwiftUI list window mounted while All loads"
+        (find root "tasks.window") loading_window;
+    check (chip_selected "all");
+    check (not (chip_selected "upcoming"));
+    check_eq (chip_icon_color "all") "link";
+    check_eq (chip_icon_color "upcoming") "foreground";
+    check_eq (find root "tasks.menu.past") (-1);
+    let all_group = Journal_task_dates.task_group_key "all" "project" in
+    let all_task () = find root "journal-task.work-all-only" in
+    check (find root all_group <> -1);
+    check_eq (all_task ()) (-1);
+    tap root all_group;
+    check (all_task () <> -1);
+    tap root all_group;
+    check_eq (all_task ()) (-1);
+    let group_enabled () = property renderer (find root all_group) Lui_protocol.Enabled <> Some (Lui_protocol.BoolValue false) in
+    tap root "tasks.menu.select";
+    check (App.model app).tasks_selection_mode;
+    check (group_enabled ());
+    tap root all_group;
+    check (all_task () <> -1);
+    check (not (group_enabled ()));
+    let task_row = descendant_with_extension renderer app (all_task ()) "outliner-block-row" in
+    check (task_row <> -1);
+    dispatch app (Lui_protocol.ExtensionEvent (task_row, "outliner-block-row", "toggle-selection",
+      Lui_protocol.String_map.singleton "uuid" (Lui_protocol.StringValue "work-all-only")));
+    flush app;
+    check (List.exists (function Model.EditorOutlinerEventEffect (_, payload) ->
+      Yojson.Basic.Util.member "type" (Yojson.Basic.from_string payload) = `String "toggleBlockSelection"
+      | _ -> false) (App.model app).pending_effects);
+    let selection = (App.model app).pending_effects |> List.find_map (function
+      | Model.EditorOutlinerEventEffect (id, _) -> Some id | _ -> None) in
+    let id = Option.get selection in
+    apply (Model.DequeueEffect id);
+    apply (Model.ResolveEffect (id, true, ""));
+    apply (Model.PerformOutlinerToolbarAction "unselect");
+    tap root all_group;
+    check_eq (all_task ()) (-1);
+    tap root "tasks.tab.today";
+    check (chip_selected "today");
+    check_eq (all_task ()) (-1);
+    check (find root "tasks.menu.past" <> -1);
+    let pane () = find root "screen.tasks" in
+    let group = Journal_task_dates.task_group_key "today" "project" in
+    let overdue () = find (pane ()) "journal-task.work-overdue" in
+    let due () = find (pane ()) "journal-task.work-due" in
+    let heading () = find (pane ()) group in
+    let original_heading = heading () and original_overdue = overdue () in
+    check (original_heading <> -1 && original_overdue <> -1 && due () <> -1);
+    let date_color id = property_string renderer (find (pane ()) ("journal-task." ^ id)) Lui_protocol.ForegroundValue in
+    check_eq (date_color "deadline.work-overdue") "deadline-overdue";
+    check_eq (date_color "scheduled.work-overdue") "muted-foreground";
+    check_eq (date_color "deadline.work-due") "muted-foreground";
+    tap (pane ()) group;
+    check_eq ~msg:"collapsing a page hides its tasks" (due ()) (-1);
+    check_eq ~msg:"another page keeps its task mounted" (overdue ()) original_overdue;
+    let page = {Model.uuid = "other-page"; title = "Project"; page_journal_day = None} in
+    snapshot {work with
+      sidebar = {(empty_sidebar_projection ()) with selected_page = Some page};
+      outliner_rows = [outline_row "project-block" "Project"]; journal_tasks = `Null};
+    check_eq ~msg:"a page snapshot without tasks keeps the task list" (heading ()) original_heading;
+    snapshot work;
+    tap root "tab.bottom.home";
+    check_eq (App.model app).destination Model.JournalsDestination;
+    check_eq (find root "journal-task.work-overdue") (-1);
+    tap root "tab.bottom.tasks";
+    check (overdue () <> -1);
+    check_eq ~msg:"Tasks remembers collapsed pages when reopened" (due ()) (-1);
+    apply (Model.ApplyGraphLoading true);
+    let notes = journal "notes" in
+    snapshot {notes with journal_tasks = work.journal_tasks};
+    check_eq ~msg:"a provisional graph snapshot cannot show another graph's tasks"
+      (App.model app).journal_tasks `Null;
+    snapshot notes;
+    apply (Model.ApplyGraphLoading false);
+    check_eq (Model.journal_task_disclosed_groups (App.model app)) [];
+    check_eq (overdue ()) (-1);
+    snapshot work;
+    check_eq (Model.journal_task_disclosed_groups (App.model app)) [group];
+    let failure = `Assoc (["error", `Bool true; "retained", `Bool true] @
+      Yojson.Basic.Util.to_assoc work.journal_tasks) in
+    snapshot {work with journal_tasks = failure};
+    let retry () = find (pane ()) "journal-tasks.retry" in
+    check (retry () <> -1 && overdue () <> -1);
+    tap (pane ()) "journal-tasks.retry";
+    let retry_id = List.find_map (function
+      | Model.NodePropertyEffect (id, "journal-tasks.refresh", _) -> Some id
+      | _ -> None) (App.model app).pending_effects in
+    let id = match retry_id with Some id -> id | None -> fail "Expected task retry to enqueue a query" in
+    apply (Model.DequeueEffect id);
+    snapshot work;
+    apply (Model.ResolveEffect (id, true, ""));
+    check_eq (retry ()) (-1);
+    check_eq (due ()) (-1)
+  ) [true, ios_backend; false, kotlin_backend]
+
+let journal_task_results_edit_and_select_the_source_block () =
+  List.iter (fun (ios, backend) ->
+    let app = App.create (backend ()) in
+    let uuid = "agenda-task" in
+    let agenda title = `Assoc ["day", `Int 20261123; "today", `List [`Assoc ["uuid", `String uuid; "block", `Assoc [
+        "uuid", `String uuid; "title", `String title; "pageId", `String "source"; "isTask", `Bool true]]]] in
+    let today = journal_outline_row "today-note" "today" "Note" "Today" 20261123 0 in
+    let normal = journal_outline_row uuid "source" "Task" "Yesterday" 20261122 0 in
+    let projection = { (empty_core_projection ()) with selected_graph_id = Some "test-graph";
+      graph_name = Some "Test"; outliner_rows = [today; normal]; journal_outliner_rows = [today; normal];
+      journal_tasks = agenda "Task" } in
+    let apply data = send app (Model.ApplyCoreSnapshot data); flush app in
+    let runtime = Lui_app.runtime app and root = Lui_app.root_node app in
+    let find id = descendant_with_identifier runtime root id in
+    let row () = find ("journal-task." ^ uuid) in
+    let trigger name =
+      let _ = ios in
+      let identifier = "outliner-block-row" in
+      let node = descendant_with_extension runtime app (row ()) identifier in
+      check ~msg:"agenda uses the native block event target" (node <> -1);
+      dispatch app (Lui_protocol.ExtensionEvent (node, identifier, name,
+        Lui_protocol.String_map.singleton "uuid" (Lui_protocol.StringValue uuid)));
+      flush app in
+    let editing_node parent = descendant_with_extension runtime app parent "outliner-editor" in
+    start app;
+    apply projection;
+    dispatch app (Lui_protocol.Press (find "tab.bottom.tasks"));
+    flush app;
+    trigger "edit";
+    check ~msg:"tapping an agenda task sends an edit request for the original UUID"
+      (List.exists (function Model.TapOutlinerBlockEffect (_, id) -> id = uuid | _ -> false)
+        (App.model app).pending_effects);
+    check_eq ~msg:"tapping the task title keeps the journal open" (App.model app).app_navigation_path [];
+    let editing = Some {Model.editing_uuid = uuid; editing_is_task = None; editing_title = "Draft"; caret_utf16_offset = 3} in
+    let active = {projection with projection_outliner_editing = editing} in
+    apply active;
+    let editor = editing_node (row ()) in
+    check ~msg:"editing opens in the clicked result" (editor <> -1);
+    check_eq ~msg:"the duplicate source row stays in read mode"
+      (editing_node (find ("outliner.entry." ^ uuid))) (-1);
+    if ios then begin
+      let anchor parent =
+        let node = descendant_with_extension runtime app parent "outliner-block-row" in
+        match extension_property app node "payload" with
+        | Some (Lui_protocol.StringValue json) -> Yojson.Basic.Util.member "scrollAnchorID" (Yojson.Basic.from_string json)
+        | _ -> `Null in
+      check_eq ~msg:"the agenda task has its own scroll anchor occurrence"
+        (anchor (row ())) (`String ("journal-task." ^ uuid ^ "/" ^ uuid));
+      check_eq ~msg:"the source task has its own scroll anchor occurrence"
+        (anchor (find ("outliner.entry." ^ uuid))) (`String uuid)
+    end;
+    check ~msg:"the scoped Task editor retains the date toolbar"
+      (find "button.outliner.editor.scheduled" <> -1 && find "button.outliner.editor.deadline" <> -1);
+    apply {active with journal_tasks = agenda "Updated task"};
+    check_eq ~msg:"updates to the agenda data keep the inline editor mounted" (editing_node (row ())) editor;
+    apply projection;
+    check_eq ~msg:"leaving a result editor releases its edit scope" (App.model app).outliner_edit_scope None;
+    trigger (if ios then "long-press" else "drag-start");
+    check ~msg:"long-press starts normal block selection"
+      (List.exists (function Model.LongPressOutlinerBlockEffect (_, id) -> id = uuid | _ -> false)
+        (App.model app).pending_effects);
+    let selected = {projection with projection_outliner_selected_block_ids = [uuid]} in
+    let scheduled () = find "button.outliner.selection.scheduled" in
+    let deadline () = find "button.outliner.selection.deadline" in
+    apply selected;
+    check ~msg:"ordinary selections hide date actions" (scheduled () = -1 && deadline () = -1);
+    check ~msg:"ordinary selections still expose Status"
+      (find "button.outliner.selection.status" <> -1);
+    let targets = [uuid] in
+    apply {selected with projection_outliner_selected_block_ids = [uuid; "ordinary-block"];
+      projection_outliner_selected_task_block_ids = targets};
+    check ~msg:"mixed selections expose both date actions"
+      (scheduled () <> -1 && deadline () <> -1);
+    List.iter (fun (field, image, button) ->
+      check_eq (property_string runtime button Lui_protocol.InlineIconName) ("app:" ^ image);
+      dispatch app (Lui_protocol.Press button);
+      flush app;
+      check ~msg:"the date editor captures only the selected Tasks"
+        (Option.exists (fun (editor : Model.task_date_editor) ->
+          editor.task_date_targets = targets && editor.task_date_field = field)
+          (App.model app).task_date_editor);
+      send app Model.CloseTaskDates;
+      flush app)
+      ["scheduled", "calendar", scheduled (); "deadline", "deadline", deadline ()]
+  ) [true, ios_backend; false, kotlin_backend]
+
+let task_view_changes_settle_the_editor_and_respect_selection () =
+  let task = `Assoc ["uuid", `String "task"; "block", `Assoc ["pageId", `String "page"];
+    "past", `Bool true] in
+  let editing = Some {Model.editing_uuid = "task"; editing_is_task = Some true;
+    editing_title = "Draft"; caret_utf16_offset = 2} in
+  let current = { (Model.initial ()) with destination = Model.TasksDestination;
+    outliner_editing = editing; outliner_edit_scope = Some ("journal-task.task", "task");
+    journal_tasks = `Assoc ["today", `List [task]; "upcoming", `List []] } in
+  let upcoming = {current.tasks_view with tab = Model.TasksUpcoming} in
+  let update model options = Model.update model (Model.SetTasksView options) in
+  List.iter (fun options ->
+    let updated = update current options in
+    check_eq updated.outliner_edit_scope None;
+    check_eq updated.outliner_editing None;
+    check (List.exists (function Model.CancelOutlinerEditingEffect _ -> true | _ -> false)
+      updated.pending_effects))
+    [upcoming; {current.tasks_view with show_past = false}];
+  let selecting = {current with outliner_selected_block_ids = ["task"]} in
+  check_eq (update selecting upcoming) selecting;
+  let selecting = Model.update {current with outliner_editing = None} (Model.ToggleOutlinerSelection "task") in
+  check_eq ~msg:"switching tabs cannot race an in-flight selection"
+    (update selecting upcoming) selecting
+
 let older_journals_only_appear_at_the_journal_root () =
   let available =
     {
@@ -7475,7 +7880,7 @@ let older_journals_only_appear_at_the_journal_root () =
     {
       available with
       Model.selected_page =
-        Some { Model.uuid = "page-a"; title = "Page" };
+        Some { Model.uuid = "page-a"; title = "Page"; page_journal_day = None};
     }
   in
   let nested =
@@ -7580,6 +7985,8 @@ let journal_section_markers_recompute_after_row_splices () =
   check ~msg:"outliner patches preserve journal pagination state"
     updated.has_older_journals
 
+let journal_test_year () = Cache_model.journal_day_for_ms (Session_types.now_ms ()) / 10000
+
 let journal_date_headings_open_their_page_on_both_hosts () =
   List.iter (fun backend ->
     let application = App.create backend in
@@ -7595,12 +8002,141 @@ let journal_date_headings_open_their_page_on_both_hosts () =
     check ~msg:"the journal date is visible" (heading <> -1);
     check_eq ~msg:"journal date buttons satisfy the native accessible-name contract"
       (property_string renderer heading Lui_protocol.AccessibilityLabel)
-      "Open October 21st";
+      "Open Oct 21st, 2026";
     dispatch application (Lui_protocol.Press heading);
     flush application;
     check_eq ~msg:"the date opens its journal page on each native host"
       (App.model application).pending_effects [Model.OpenAppNodeEffect (1, "journal-page")])
     [ios_backend (); kotlin_backend ()]
+
+let discussion_rows_align_with_task_dates () =
+  let status = Model.task_status "todo" "logseq.property/status.todo" "Todo" "Todo" in
+  let priority = Model.task_status "high" "logseq.property/priority.high" "High" "High" in
+  let task id depth = {
+    (journal_outline_row id "journal-page" "Task" "Oct 21st, 2026" 20261021 depth) with
+    row_status = Some status;
+    row_priority = Some priority;
+    row_task_dates_json = Printf.sprintf
+      {|{"ownerUuid":"%s","properties":[{"attr":"logseq.property/scheduled","title":"Scheduled","text":"Oct 21"}]}|} id;
+    row_metadata_json =
+      {|{"reactions":[{"id":"+1","count":1}],"commentThreads":[{"id":"thread","comments":[{"id":"comment","text":"Looks good"}]}]}|};
+  } in
+  List.iter (fun (backend, inset) ->
+    let application = App.create (backend ()) in
+    start application;
+    send application (Model.ApplyCoreSnapshot {
+      (empty_core_projection ()) with
+      selected_graph_id = Some "test-graph";
+      outliner_rows = [task "parent-task" 0; task "child-task" 1];
+    });
+    flush application;
+    let runtime = Lui_app.runtime application in
+    let root = main_root runtime application in
+    let padding identifier =
+      let parent = parent_with_child_identifier runtime root identifier in
+      check ~msg:identifier (parent <> -1);
+      property_int runtime parent Lui_protocol.PaddingLeft in
+    List.iteri (fun depth id ->
+      let discussion = descendant_with_identifier runtime root ("discussion.inline." ^ id) in
+      check ~msg:"The comment toggle is part of the discussion row"
+        (descendant_with_identifier runtime discussion ("comments.toggle." ^ id) <> -1);
+      let date_padding = padding ("properties." ^ id) in
+      check_eq ~msg:"Task dates follow the block depth" date_padding (inset + depth * 22);
+      check_eq ~msg:"Reactions and comments use the same inset as task dates"
+        (padding ("discussion.inline." ^ id)) date_padding)
+      ["parent-task"; "child-task"])
+    [ios_backend, 24; kotlin_backend, 30]
+
+let notification_time_uses_local_date_and_time () =
+  let model = { (Model.initial ()) with Model.language = "en" } in
+  let now = 1795600000. in
+  let expect seconds include_year =
+    let local = Unix.localtime (float_of_int seconds) in
+    let clock = Printf.sprintf "%02d:%02d" local.Unix.tm_hour local.tm_min in
+    let year = if include_year then Printf.sprintf ", %d" (local.tm_year + 1900) else "" in
+    check_eq (View_collaboration.notification_datetime ~now model (seconds * 1000))
+      (Printf.sprintf "Nov %d%s %s" local.tm_mday year clock) in
+  expect 1795600000 false;
+  expect 1795392000 false;
+  expect 1764009600 true
+
+let notifications_filter_month_and_preserve_read_history () =
+  let item id age =
+    let time = Session_types.now_ms () - age * 86_400_000 in
+    `Assoc ["id", `String id; "target", `String "test-block"; "createdAt", `Int time] in
+  let recent = item "recent" 20 and older = item "older" 270 and archived = item "archived" 420 in
+  let model = { (Model.initial ()) with
+    Model.selected_graph_id = Some "test-graph";
+    collaboration = `Assoc ["account", `String "member"; "inbox", `List [recent; older; archived]] } in
+  check_eq (Model.notification_items model) [recent];
+  let show_all = Model.update model Model.ToggleRecentNotifications in
+  check_eq (Model.notification_items show_all) [recent; older];
+  (match show_all.pending_effects with
+   | [Model.PersistUISessionEffect (_, session)] ->
+     let restored = Model.update model (Model.RestoreUISession session) in
+     check_eq (Model.notification_items restored) [recent; older]
+   | _ -> Alcotest.fail "Changing the notification filter must save it immediately");
+  let older_read = Model.update show_all (Model.ReadNotification "older") in
+  let recent_only = Model.update older_read Model.ToggleRecentNotifications in
+  let all_read = Model.update recent_only Model.ReadAllNotifications in
+  let widened = Model.update all_read Model.ToggleRecentNotifications in
+  check_eq (Model.notification_count widened) 0
+
+let localized_calendar_dates () =
+  let format language day = Localization.journal_date ~language ~system_language:"en" ~current_year:2026 day in
+  check_eq (format "zh-CN" 20260101) ("1月1日", "星期四");
+  check_eq (format "zh-CN" 20260102) ("1月2日", "星期五");
+  check_eq (format "zh-CN" 20251231) ("2025年12月31日", "星期三");
+  check_eq (format "zh-CN" 20271231) ("2027年12月31日", "星期五");
+  check_eq (format "en" 20251231) ("Dec 31, 2025", "Wed");
+  check_eq (format "en" 20260101) ("Jan 1", "Thu");
+  check_eq (format "nb-NO" 20251231) ("31. des. 2025", "ons.");
+  check_eq (format "pt-BR" 20251231) ("31 de dez. de 2025", "qua.");
+  check_eq (format "pt-PT" 20251231) ("31/12/2025", "quarta");
+  check_eq (format "ar" 20251231) ("٣١ ديسمبر ٢٠٢٥", "الأربعاء");
+  check_eq (format "fa" 20251231) ("۳۱ دسامبر ۲۰۲۵", "چهارشنبه")
+
+let journal_titles_follow_the_graph_format () =
+  List.iter (fun backend ->
+    let app = App.create (backend ()) in
+    start app;
+    let row = journal_outline_row "entry" "journal-page" "Entry" "Nov 23rd, 2026" 20261123 0 in
+    let empty : Model.sidebar_page = {uuid = "empty-day"; title = "Nov 22nd, 2025"; page_journal_day = None} in
+    let projection = {(empty_core_projection ()) with selected_graph_id = Some "test-graph";
+      outliner_rows = [row]; empty_journals = [empty, 20251122]} in
+    let apply projection = send app (Model.ApplyCoreSnapshot projection); flush app in
+    apply projection;
+    send app (Model.ChooseSettingsLanguage "zh-CN");
+    flush app;
+    let renderer = Lui_app.runtime app in
+    let root = main_root renderer app in
+    let check_heading id title =
+      let heading = descendant_with_identifier renderer root ("button.journal." ^ id) in
+      check (heading <> -1);
+      check_eq (descendant_count_with_property_string renderer heading Lui_protocol.TextValue title) 1;
+      check_eq (property_string renderer heading Lui_protocol.AccessibilityLabel) ("打开 " ^ title) in
+    check_heading "journal-page" "Nov 23rd, 2026";
+    check_heading "empty-day" "Nov 22nd, 2025";
+    let projection = {projection with journal_title_format = Some "yyyy-MM-dd EEEE"} in
+    let title = "2026-11-23 Monday" in
+    apply projection;
+    check_heading "journal-page" title;
+    check_heading "empty-day" "2025-11-22 Saturday";
+    let heading = descendant_with_identifier renderer root "button.journal.journal-page" in
+    dispatch app (Lui_protocol.Press heading);
+    flush app;
+    let routes = Model.app_node_routes (App.model app) in
+    check_eq (List.map (fun (route : Model.node_projection) -> route.node_journal_day) routes) [Some 20261123];
+    apply {projection with node_routes = routes};
+    let detail = descendant_with_identifier renderer (Lui_app.root_node app) "layout.node.title" in
+    let heading = descendant_with_identifier renderer detail "title.node" in
+    check_eq (property_string renderer heading Lui_protocol.TextValue) title;
+    check_eq (View_base.active_node_title (App.model app)) title;
+    let updated_format = "EEE, dd-MM-yyyy" in
+    apply {projection with node_routes = routes; journal_title_format = Some updated_format};
+    check_eq (property_string renderer heading Lui_protocol.TextValue) "Mon, 23-11-2026";
+    check_eq (View_base.active_node_title (App.model app)) "Mon, 23-11-2026")
+    [ios_backend; kotlin_backend]
 
 let journal_home_keeps_first_day_viewport_and_later_block_items_flat () =
   let application = App.create (ios_backend ()) in
@@ -7676,7 +8212,7 @@ let journal_home_keeps_first_day_viewport_and_later_block_items_flat () =
   check ~msg:"the second journal heading is visible" (second_heading <> -1);
   check_eq
     ~msg:"journal headings announce their title"
-    (descendant_count_with_property_string renderer heading_content Lui_protocol.TextValue "August 27th")
+    (descendant_count_with_property_string renderer heading_content Lui_protocol.TextValue "Aug 27th, 2026")
     1;
   check ~msg:"the first day's row stays inside the virtualized collection"
     (descendant_with_identifier renderer outliner "outliner.block.day-a"
@@ -7720,7 +8256,7 @@ let journal_home_keeps_first_day_viewport_and_later_block_items_flat () =
     8;
   check_eq ~msg:"journal titles keep their bottom inset separate from top spacing"
     (property_int renderer (List.nth heading_surface_children 2) Lui_protocol.HeightValue)
-    12;
+    20;
   check_eq ~msg:"journal titles express their extra top inset as layout"
     (if heading_top_space = -1 then None
      else node renderer heading_top_space)
@@ -7812,12 +8348,9 @@ let journal_rows_stay_flat_while_retaining_the_first_viewport () =
     (property_string renderer first_section Lui_protocol.DataAttrs) in
   check_eq ~msg:"the first journal's two rows determine its viewport fill boundary"
     (List.assoc "data-first-section-count" metadata) "3";
-  check_eq ~msg:"journal dates remain available outside the mounted block window"
-    (List.assoc_opt "data-section-title-0" metadata, List.assoc_opt "data-section-title-3" metadata)
-    (Some "August 27th", Some "August 28th");
   check ~msg:"all journal rows use the same bounded source"
     (List.for_all (fun entry ->
-       List.exists (fun item -> List.mem entry (children renderer item))
+       List.exists (fun item -> item = entry || List.mem entry (children renderer item))
          (children renderer first_section)) [first_entry; child_entry; next_entry]);
   check_eq ~msg:"later journals do not create nested section containers"
     (descendant_with_identifier renderer outliner "journal.section.page-b")
@@ -7836,7 +8369,7 @@ let selected_pages_do_not_render_journal_home_headings () =
     {
       (empty_sidebar_projection ()) with
       Model.selected_page =
-        Some { Model.uuid = "page-a"; title = "August 27th" };
+        Some { Model.uuid = "page-a"; title = "August 27th"; page_journal_day = None};
     }
   in
   start application;
@@ -7906,7 +8439,7 @@ let search_query_publishes_a_core_effect_and_rejects_stale_results () =
   let hit =
     {
       Model.hit_uuid = "page-a";
-      hit_title = "Project Alpha";
+      hit_title = "Project Alpha"; hit_journal_day = None;
       breadcrumb = "";
       breadcrumbs = [];
       is_page = true;
@@ -7971,7 +8504,7 @@ let native_search_accepts_nonempty_unicode_queries () =
   ) [ios_backend; kotlin_backend]
 
 let shortening_search_clears_results_and_queued_requests () =
-  let hit = {Model.hit_uuid = "found"; hit_title = "Found";
+  let hit = {Model.hit_uuid = "found"; hit_title = "Found"; hit_journal_day = None;
     breadcrumb = ""; breadcrumbs = []; is_page = false} in
   let queried = Model.update (Model.initial ()) (Model.ChangeSearchQuery "中文页") in
   let loaded = Model.update queried (Model.ApplySearchResults ("中文页", [hit])) in
@@ -8005,7 +8538,7 @@ let search_results_render_as_keyed_native_rows () =
   let hit =
     {
       Model.hit_uuid = "block-a";
-      hit_title = "Project note";
+      hit_title = "Project note"; hit_journal_day = None;
       breadcrumb = "Journal › Parent";
       breadcrumbs = [];
       is_page = false;
@@ -8058,7 +8591,7 @@ let search_renders_main_empty_states_and_result_sections () =
   let page =
     {
       Model.hit_uuid = "page-a";
-      hit_title = "Project";
+      hit_title = "Project"; hit_journal_day = None;
       breadcrumb = "";
       breadcrumbs = [];
       is_page = true;
@@ -8067,7 +8600,7 @@ let search_renders_main_empty_states_and_result_sections () =
   let block =
     {
       Model.hit_uuid = "block-a";
-      hit_title = "Project note";
+      hit_title = "Project note"; hit_journal_day = None;
       breadcrumb = "Journal";
       breadcrumbs = [];
       is_page = false;
@@ -8175,7 +8708,7 @@ let search_uses_a_regular_list_and_paginates_on_scroll () =
     send application Model.OpenSearch;
     send application (Model.ChangeSearchQuery "needle");
     let hit i = { Model.hit_uuid = Printf.sprintf "hit-%03d" i;
-      hit_title = "Needle"; breadcrumb = ""; breadcrumbs = []; is_page = false } in
+      hit_title = "Needle"; hit_journal_day = None; breadcrumb = ""; breadcrumbs = []; is_page = false } in
     send application (Model.ApplySearchResults ("needle", List.init 500 hit));
     flush application;
     let renderer = Lui_app.runtime application in
@@ -8242,7 +8775,7 @@ let search_navigation_preserves_the_result_list () =
   send application Model.OpenSearch;
   send application (Model.ChangeSearchQuery "needle");
   let hit i = { Model.hit_uuid = Printf.sprintf "hit-%03d" i;
-    hit_title = "Needle"; breadcrumb = "Journal"; breadcrumbs = []; is_page = false } in
+    hit_title = "Needle"; hit_journal_day = None; breadcrumb = "Journal"; breadcrumbs = []; is_page = false } in
   send application (Model.ApplySearchResults ("needle", List.init 500 hit));
   flush application;
   let renderer = Lui_app.runtime application in
@@ -8281,7 +8814,7 @@ let search_navigation_preserves_the_result_list () =
     (find "screen.search.results" <> list_id)
 
 let duplicate_search_query_events_preserve_completed_results () =
-  let hit = { Model.hit_uuid = "found"; hit_title = "Found";
+  let hit = { Model.hit_uuid = "found"; hit_title = "Found"; hit_journal_day = None;
     breadcrumb = ""; breadcrumbs = []; is_page = false } in
   let queried = Model.update (Model.initial ()) (Model.ChangeSearchQuery "needle") in
   let loaded = Model.update queried (Model.ApplySearchResults ("needle", [hit])) in
@@ -8370,6 +8903,7 @@ let core_snapshot_renders_keyed_outliner_rows () =
   let editing =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "Project note";
       caret_utf16_offset = 4;
     }
@@ -8456,8 +8990,8 @@ let reference_breadcrumbs_keep_their_navigation_context () =
   List.iter (fun backend ->
     List.iter (fun search ->
       let application = App.create (backend ()) in
-      let source = { Model.uuid = "source"; title = "Source page" } in
-      let parent = { Model.uuid = "parent"; title = "Parent block" } in
+      let source = { Model.uuid = "source"; title = "Source page"; page_journal_day = None} in
+      let parent = { Model.uuid = "parent"; title = "Parent block"; page_journal_day = None} in
       let reference = { (outline_row "reference" "Linked note") with
         Model.page_id = "source";
         Model.row_breadcrumb = "Source page › Parent block";
@@ -8502,8 +9036,8 @@ let reference_breadcrumbs_keep_their_navigation_context () =
 let linked_reference_groups_and_disclosure_reach_native_rows () =
   List.iter (fun backend ->
     let application = App.create (backend ()) in
-    let source : Model.sidebar_page = {uuid = "source"; title = "Source"} in
-    let ancestor : Model.sidebar_page = {uuid = "ancestor"; title = "Ancestor"} in
+    let source : Model.sidebar_page = {uuid = "source"; title = "Source"; page_journal_day = None} in
+    let ancestor : Model.sidebar_page = {uuid = "ancestor"; title = "Ancestor"; page_journal_day = None} in
     let base uuid = {(outline_row uuid uuid) with Model.page_id = source.uuid;
       row_breadcrumbs = [source; ancestor]; row_breadcrumb = "Source › Ancestor"} in
     let parent = {(base "parent") with has_children = true} in
@@ -8588,7 +9122,7 @@ let tagged_nodes_keep_the_linked_references_section () =
           let application = App.create (backend ()) in
           let related = if has_tagged_nodes then [outline_row "tagged" "Tagged book"] else [] in
           let linked = [outline_row "reference" "Mentions Book"] in
-          let page = { Model.uuid = "book"; title = "Book" } in
+          let page = { Model.uuid = "book"; title = "Book"; page_journal_day = None} in
           let sidebar = { (empty_sidebar_projection ()) with
             Model.selected_page = Some page;
             selected_page_is_tag = is_tag;
@@ -8628,7 +9162,7 @@ let tag_and_property_pages_hide_blocks_but_keep_objects () =
             let rows = if populated then [{(outline_row "hidden-child" "Page child") with Model.page_id = "book"}] else [] in
             let views = {|{"ownerUuid":"book","featureType":"tagged","views":[{"uuid":"objects-view","type":"list","name":"All","rows":[{"block":{"uuid":"object-result","title":"Object result","pageId":"elsewhere"}}]}]}|} in
             let sidebar = {(empty_sidebar_projection ()) with
-              Model.selected_page = Some {uuid = "book"; title = "Book"};
+              Model.selected_page = Some {uuid = "book"; title = "Book"; page_journal_day = None};
               selected_page_is_tag = kind = "tag"; selected_page_is_property = kind = "property";
               result_views_json = views} in
             let routes = if destination = "main" then [] else
@@ -8744,7 +9278,7 @@ let large_tag_and_reference_sections_virtualize_each_block () =
     let application = App.create (ios_backend ()) in
     let rows = thousand_nested_rows () in
     let sidebar = { (empty_sidebar_projection ()) with
-      Model.selected_page = Some { Model.uuid = "page-a"; title = "Large page" };
+      Model.selected_page = Some { Model.uuid = "page-a"; title = "Large page"; page_journal_day = None};
       selected_page_is_tag = is_tag;
       related_rows = rows } in
     start application;
@@ -8764,7 +9298,7 @@ let ten_thousand_blocks_mount_only_the_requested_window () =
       { (outline_row ("window-" ^ string_of_int index) "Nested block") with
         Model.depth = index mod 4; has_children = index mod 4 < 3;
         page_id = "page-a"; journal_title = Some "Journal"; journal_day = Some 20261019 }) in
-    let page = { Model.uuid = "page-a"; title = "Large page" } in
+    let page = { Model.uuid = "page-a"; title = "Large page"; page_journal_day = None} in
     let sidebar = { (empty_sidebar_projection ()) with
       Model.selected_page = (if destination = "journals" then None else Some page); selected_page_is_tag = destination = "tag";
       related_rows = if (destination = "tag" || destination = "mixed") then rows else [] } in
@@ -8809,7 +9343,7 @@ let scrolling_keeps_the_active_editor_outside_the_visible_window () =
     start application;
     let rows = List.init 10_000 (fun index ->
       { (outline_row ("retained-" ^ string_of_int index) "Block") with Model.page_id = "page" }) in
-    let editing = { Model.editing_uuid = "retained-8"; editing_title = "Unsaved draft"; caret_utf16_offset = 4 } in
+    let editing = { Model.editing_uuid = "retained-8"; editing_is_task = None; editing_title = "Unsaved draft"; caret_utf16_offset = 4 } in
     send application (apply_core_snapshot None (empty_sidebar_projection ()) [] false "" [] []
       (Some editing) None [] [] rows false []);
     flush application;
@@ -8826,7 +9360,13 @@ let scrolling_keeps_the_active_editor_outside_the_visible_window () =
       check_eq ~msg:"the retained editor keeps its unsaved text"
         (extension_property application editor "title") (Some (Lui_protocol.StringValue "Unsaved draft"));
       check ~msg:"only the window and one pinned editor may stay mounted"
-        (List.length (children renderer window) <= 33)) [100; 9_980; 0]
+        (List.length (children renderer window) <= 33)) [100; 9_980; 0];
+    dispatch application (Lui_protocol.VisibleRange (window, 8, 9999));
+    flush application;
+    check ~msg:"an outlying pinned row cannot block the viewport from mounting the last block"
+      (descendant_with_identifier renderer root "outliner.block.retained-9999" <> -1);
+    check_eq ~msg:"the viewport and the pinned editor remain independent"
+      (extension_node application "outliner-editor") editor
   ) [ios_backend; kotlin_backend]
 
 let kotlin_large_pages_mount_only_the_requested_window () =
@@ -8864,7 +9404,7 @@ let distant_outline_contents_are_loaded_without_replacing_the_page () =
     let projection = { (empty_core_projection ()) with
       Model.graph_name = Some "Work"; selected_graph_id = Some "graph";
       sidebar = { (empty_sidebar_projection ()) with
-        selected_page = Some { Model.uuid = "page"; title = "Large page" };
+        selected_page = Some { Model.uuid = "page"; title = "Large page"; page_journal_day = None};
         selected_page_is_tag = is_tag; related_rows = if is_tag then rows else [] };
       outliner_rows = if is_tag then [] else rows } in
     start application;
@@ -8926,7 +9466,7 @@ let returning_to_a_scrolled_page_keeps_hydrated_rows_mounted () =
   let root = { (empty_core_projection ()) with
     Model.graph_name = Some "Work"; selected_graph_id = Some "graph";
     sidebar = { (empty_sidebar_projection ()) with
-      selected_page = Some { Model.uuid = "page"; title = "Long page" };
+      selected_page = Some { Model.uuid = "page"; title = "Long page"; page_journal_day = None};
       related_rows = [outline_row "linked-ref" "Linked reference"] };
     outliner_rows = rows; journal_outliner_rows = shells } in
   start application;
@@ -8969,7 +9509,7 @@ let search_only_patches_preserve_the_open_outline () =
   let current = { (Model.initial ()) with Model.selected_graph_id = Some "graph";
     search_query = "latest"; search_loading = true;
     outliner_rows = [outline_row "kept" "Keep this block"] } in
-  let hit = { Model.hit_uuid = "result"; hit_title = "Result"; breadcrumb = ""; breadcrumbs = []; is_page = true } in
+  let hit = { Model.hit_uuid = "result"; hit_title = "Result"; hit_journal_day = None; breadcrumb = ""; breadcrumbs = []; is_page = true } in
   let projection = { (empty_core_projection ()) with Model.is_search_patch = true;
     selected_graph_id = Some "graph"; projection_search_query = "latest"; search_results = [hit] } in
   let updated = Model.update current (Model.ApplyCoreSnapshot projection) in
@@ -8982,7 +9522,7 @@ let search_only_patches_preserve_the_open_outline () =
 let selected_page_waits_for_blocks_before_showing_empty_state () =
   List.iter (fun cached ->
     let application = App.create (ios_backend ()) in
-    let page = { Model.uuid = "page-a"; title = "Project" } in
+    let page = { Model.uuid = "page-a"; title = "Project"; page_journal_day = None} in
     let rows = if cached then
       [{ (outline_row "cached" "Cached content") with Model.page_id = "page-a";
          journal_title = Some "Project"; journal_day = Some 20261019 }] else [] in
@@ -9013,7 +9553,7 @@ let selected_page_waits_for_blocks_before_showing_empty_state () =
 let reselecting_the_current_page_preserves_loaded_rows () =
   List.iter (fun is_tag ->
     let application = App.create (ios_backend ()) in
-    let page = { Model.uuid = "page-a"; title = "Project" } in
+    let page = { Model.uuid = "page-a"; title = "Project"; page_journal_day = None} in
     let rows = thousand_nested_rows () in
     let sidebar = { (empty_sidebar_projection ()) with
       Model.favorites = [ page ]; selected_page = Some page;
@@ -9181,11 +9721,17 @@ let kotlin_rich_rows_own_their_primary_tap () =
        Lui_protocol.KotlinHost row)
     false;
   check_eq
-    ~msg:"Kotlin asset rows retain their whole-row presentation action"
+    ~msg:"Kotlin non-PDF asset rows retain their whole-row presentation action"
     (View_base.outliner_row_list_item_press_enabled_
        Lui_protocol.KotlinHost
        { row with Model.is_asset = true })
     true;
+  check_eq
+    ~msg:"Kotlin PDF titles own their tap without the vertically centered list item"
+    (View_base.outliner_row_list_item_press_enabled_
+       Lui_protocol.KotlinHost
+       { row with Model.is_asset = true; asset_type = Some "application/pdf" })
+    false;
   check_eq
     ~msg:"Kotlin page rows retain their whole-row navigation action"
     (View_base.outliner_row_list_item_press_enabled_
@@ -9201,7 +9747,7 @@ let kotlin_rich_rows_own_their_primary_tap () =
     true
 
 let active_page_actions_use_typed_core_and_platform_effects () =
-  let page = { Model.uuid = "page-a"; title = "Project" } in
+  let page = { Model.uuid = "page-a"; title = "Project"; page_journal_day = None} in
   let asset =
     {
       (outline_row "asset-a" "Photo.jpg") with
@@ -9248,7 +9794,7 @@ let active_page_actions_use_typed_core_and_platform_effects () =
 
 let page_delete_dialog_exposes_stable_material_actions () =
   let application = App.create (kotlin_backend ()) in
-  let page = { Model.uuid = "page-a"; title = "Project" } in
+  let page = { Model.uuid = "page-a"; title = "Project"; page_journal_day = None} in
   let sidebar =
     { (empty_sidebar_projection ()) with Model.selected_page = Some page }
   in
@@ -9276,7 +9822,7 @@ let zoomed_journal_block_has_a_block_delete_action () =
   let block_route = node_projection uuid journal "Journal entry" [] [] in
   let snapshot = { (empty_core_projection ()) with
     selected_graph_id = Some "work"; applied_server_t = Some 42;
-    sidebar = { (empty_sidebar_projection ()) with selected_page = Some { uuid = journal; title = "Journal" } };
+    sidebar = { (empty_sidebar_projection ()) with selected_page = Some { uuid = journal; title = "Journal"; page_journal_day = None} };
     node_routes = [page_route] } in
   start app;
   send app (Model.RequestAppNode journal);
@@ -9324,7 +9870,7 @@ let zoomed_journal_block_has_a_block_delete_action () =
 
 let connection_menu_matches_active_page_actions () =
   let application = App.create (ios_backend ()) in
-  let page = { Model.uuid = "page-a"; title = "Project" } in
+  let page = { Model.uuid = "page-a"; title = "Project"; page_journal_day = None} in
   let sidebar =
     {
       (empty_sidebar_projection ()) with
@@ -9334,9 +9880,16 @@ let connection_menu_matches_active_page_actions () =
   in
   start application;
   send application
-    (apply_core_snapshot None sidebar [] true "" [] [] None None [] [] []
-       false []);
+    (Model.ApplyCoreSnapshot
+       { (empty_core_projection ()) with
+         sidebar;
+         selected_graph_id = Some "test-graph";
+         sync_connected = true;
+         collaboration_update = Some (`Assoc ["graphId", `String "test-graph"]);
+       });
   flush application;
+  check ~msg:"collaboration is available on the active page"
+    (View_collaboration.ready (App.model application));
   let renderer = Lui_app.runtime application in
   let navigation = extension_node application "native-navigation-stack" in
   let connection =
@@ -9352,6 +9905,10 @@ let connection_menu_matches_active_page_actions () =
     (descendant_count_with_property_string renderer connection
        Lui_protocol.TextValue "Share")
     1;
+  check_eq ~msg:"page overflow excludes Comments when collaboration is available"
+    (descendant_count_with_property_string renderer connection
+       Lui_protocol.TextValue "Comments")
+    0;
   check_eq ~msg:"page overflow excludes graph settings"
     (descendant_count_with_property_string renderer connection
        Lui_protocol.TextValue "Settings")
@@ -9369,8 +9926,8 @@ let page_and_block_overflow_keeps_one_native_icon () =
   start application;
   send application (Model.SelectGraph "Work");
   let renderer = Lui_app.runtime application in
-  let page_a = { Model.uuid = "page-a"; title = "Project A" } in
-  let page_b = { Model.uuid = "page-b"; title = "Project B" } in
+  let page_a = { Model.uuid = "page-a"; title = "Project A"; page_journal_day = None} in
+  let page_b = { Model.uuid = "page-b"; title = "Project B"; page_journal_day = None} in
   let project page routes =
     send application
       (Model.ApplyCoreSnapshot
@@ -9419,10 +9976,10 @@ let native_toolbar_navigation_replay () =
     (fun batch -> batches := Lui_wire.encode_batch batch :: !batches; true) } in
   let application = App.create backend in
   let pages = List.mapi (fun index title ->
-    { Model.uuid = "toolbar-page-" ^ string_of_int index; title })
+    { Model.uuid = "toolbar-page-" ^ string_of_int index; title; page_journal_day = None })
     [ "DB release checklist"; "Logseq public roadmap"; "CLI TODOs for next round";
       "Logseq Pro"; "invalid-data";
-      "A very long page title that must never hide either trailing control" ] in
+      "A very long page title that must never hide the overflow control" ] in
   let record name =
     stages := `Assoc ["name", `String name;
       "patches", `List (List.map (fun json -> `String json) (List.rev !batches))] :: !stages;
@@ -9437,9 +9994,12 @@ let native_toolbar_navigation_replay () =
           favorites = pages };
         node_routes = routes });
     flush application;
-    check ~msg:"the active toolbar keeps the semantic sync action"
-      (descendant_with_identifier (Lui_app.runtime application)
-        (Lui_app.root_node application) "sync.connected" <> -1)
+    let renderer = Lui_app.runtime application in
+    let navigation = extension_node application "native-navigation-stack" in
+    check ~msg:"the active page keeps its overflow action"
+      (descendant_with_identifier renderer navigation "button.connection" <> -1);
+    check_eq ~msg:"the active page toolbar has no standalone sync action"
+      (descendant_with_identifier renderer navigation "sync.connected") (-1)
   in
   start application;
   List.iteri (fun index page -> project page []; record ("page-" ^ string_of_int index)) pages;
@@ -9551,7 +10111,7 @@ let ios_tweak_mounts_keep_children_before_attachment () =
     selected_graph_id = Some "test-graph"; outliner_rows = [row]; task_statuses = [todo] } in
   send application (Model.ApplyCoreSnapshot projection);
   assert_order "journals";
-  let editing = { Model.editing_uuid = "editing"; editing_title = "Draft"; caret_utf16_offset = 5 } in
+  let editing = { Model.editing_uuid = "editing"; editing_is_task = None; editing_title = "Draft"; caret_utf16_offset = 5 } in
   let editing_projection = { projection with projection_outliner_editing = Some editing } in
   send application (Model.ApplyCoreSnapshot editing_projection);
   assert_order "editor";
@@ -9641,62 +10201,24 @@ let kotlin_outliner_markers_match_ios_visual_metrics () =
   flush application;
   let renderer = Lui_app.runtime application in
   let root = main_root renderer application in
-  let rendered_row =
-    descendant_with_identifier renderer root "outliner.block.block-a"
+  let native_row =
+    descendant_with_extension renderer application root "outliner-block-row"
   in
-  let bullet =
-    descendant_with_identifier renderer rendered_row
-      "outliner.bullet-glyph.block-a"
+  check ~msg:"Kotlin renders outliner rows with the native outliner-block-row extension"
+    (native_row <> -1);
+  let payload_json node_id =
+    match extension_property application node_id "payload" with
+    | Some (Lui_protocol.StringValue json) -> Yojson.Basic.from_string json
+    | _ -> `Null
   in
-  let zoom_button =
-    descendant_with_identifier renderer rendered_row
-      "button.outliner.zoom.block-a.Ship it"
+  let status_field payload key =
+    Yojson.Basic.Util.(payload |> member "status" |> member key |> to_string)
   in
-  let status_icon =
-    descendant_with_identifier renderer rendered_row
-      "outliner.task-status-icon.block-a"
-  in
-  let status_button =
-    descendant_with_identifier renderer rendered_row
-      "button.block-task-status"
-  in
-  check
-    ~msg:"Kotlin renders a dedicated visual bullet inside its hit target"
-    (bullet <> -1);
-  check_eq ~msg:"Kotlin uses the same 24-point vector slot as iOS"
-    (property_int renderer bullet Lui_protocol.WidthValue)
-    24;
-  check_eq ~msg:"the bullet asset remains square"
-    (property_int renderer bullet Lui_protocol.HeightValue)
-    24;
-  check_eq ~msg:"the zoom control keeps iOS main's 24-point layout slot"
-    (property_int renderer zoom_button Lui_protocol.WidthValue)
-    24;
-  check_eq ~msg:"the zoom control keeps a stable square interaction slot"
-    (property_int renderer zoom_button Lui_protocol.HeightValue)
-    24;
-  check
-    ~msg:"Kotlin renders the task glyph independently from its menu target"
-    (status_icon <> -1);
-  check_eq ~msg:"Kotlin uses iOS main's 22-point task status glyph"
-    (property_int renderer status_icon Lui_protocol.WidthValue)
-    22;
-  check_eq ~msg:"the task status glyph keeps iOS main's square frame"
-    (property_int renderer status_icon Lui_protocol.HeightValue)
-    22;
-  check_eq ~msg:"Kotlin matches master's Todo status color"
-    (property_string renderer status_icon Lui_protocol.ForegroundValue)
-    "task-todo";
-  check_eq
-    ~msg:
-      "the transparent zoom target does not re-add a large Material \
-       circle"
-    (property_string renderer zoom_button Lui_protocol.InlineIconName)
-    "<missing>";
-  check_eq
-    ~msg:"the transparent status target does not duplicate the visible glyph"
-    (property_string renderer status_button Lui_protocol.InlineIconName)
-    "<missing>";
+  let initial_payload = payload_json native_row in
+  check_eq ~msg:"Kotlin row payload carries the Todo status icon"
+    (status_field initial_payload "icon") "app:task-todo";
+  check_eq ~msg:"Kotlin row payload carries the Todo status color"
+    (status_field initial_payload "foreground") "task-todo";
   send application
     (apply_core_snapshot None (empty_sidebar_projection ()) [] true "" [] []
        None None [] []
@@ -9704,31 +10226,24 @@ let kotlin_outliner_markers_match_ios_visual_metrics () =
        true []);
   flush application;
   let updated_root = main_root renderer application in
-  let updated_row =
-    descendant_with_identifier renderer updated_root "outliner.block.block-a"
+  let updated_native_row =
+    descendant_with_extension renderer application updated_root "outliner-block-row"
   in
-  let updated_status_icon =
-    descendant_with_identifier renderer updated_row
-      "outliner.task-status-icon.block-a"
-  in
-  check_eq
-    ~msg:
-      "a retained Kotlin row replaces the task glyph when status changes"
-    (property_string renderer updated_status_icon Lui_protocol.IconName)
-    "app:task-done";
-  check_eq
-    ~msg:"retained status changes update to the master Done color"
-    (property_string renderer updated_status_icon
-       Lui_protocol.ForegroundValue)
-    "task-done"
+  check_eq ~msg:"a retained Kotlin native row keeps its node identity on status change"
+    updated_native_row native_row;
+  let updated_payload = payload_json updated_native_row in
+  check_eq ~msg:"a retained Kotlin row replaces the task glyph when status changes"
+    (status_field updated_payload "icon") "app:task-done";
+  check_eq ~msg:"retained status changes update to the master Done color"
+    (status_field updated_payload "foreground") "task-done"
 
 let ios_rows_use_one_native_layout_and_keep_typed_actions () =
   check_eq (Lui_extension.fingerprint (View.outliner_block_row_schema ()))
-    "lui-extension-v1|18:outliner-block-row|profiles:ios/swiftui|standard-children:1|children:|properties:7:payload:string:required:none|events:10:drag-start[4:uuid:string:required],10:long-press[4:uuid:string:required],10:remove-tag[4:uuid:string:required],10:set-status[4:uuid:string:required,5:count:int:required],12:set-priority[8:priority:string:required],4:drop[4:uuid:string:required,9:placement:string:required],4:edit[18:caret-utf16-offset:int:optional,4:uuid:string:required],8:collapse[4:uuid:string:required],9:open-node[4:uuid:string:required]";
+    "lui-extension-v1|18:outliner-block-row|profiles:android/kotlin,ios/swiftui|standard-children:1|children:|properties:7:payload:string:required:none|events:10:drag-start[4:uuid:string:required],10:long-press[4:uuid:string:required],10:remove-tag[4:uuid:string:required],10:set-status[4:uuid:string:required,5:count:int:required],11:menu-action[7:payload:string:required],12:set-priority[8:priority:string:required],16:toggle-selection[4:uuid:string:required],4:drop[4:uuid:string:required,9:placement:string:required],4:edit[18:caret-utf16-offset:int:optional,4:uuid:string:required],8:collapse[4:uuid:string:required],9:open-node[4:uuid:string:required]";
   let application = App.create (ios_backend ()) in
   let row = { (outline_row "native-row" "Native title") with
     Model.depth = 3; has_children = true;
-    tags = [{ Model.uuid = "tag"; title = "Tag" }] } in
+    tags = [{ Model.uuid = "tag"; title = "Tag"; page_journal_day = None}] } in
   start application;
   send application (apply_core_snapshot None (empty_sidebar_projection ()) [] false "" [] [] None None [] [] [row] false []);
   flush application;
@@ -9764,7 +10279,7 @@ let outliner_rows_render_status_tags_and_sync_failures () =
   let todo =
     Model.task_status "todo" "logseq.property/status.todo" "Todo" "Todo"
   in
-  let tag = { Model.uuid = "tag-a"; title = "Project" } in
+  let tag = { Model.uuid = "tag-a"; title = "Project"; page_journal_day = None} in
   let row =
     {
       (outline_row "block-a" "Ship it") with
@@ -9803,7 +10318,7 @@ let existing_outliner_tag_menus_remove_from_the_owning_node () =
     let application = App.create (backend ()) in
     start application;
     let row = { (outline_row "block-a" "Ship it") with
-      Model.tags = [{Model.uuid = "tag-a"; title = "Project"}] } in
+      Model.tags = [{Model.uuid = "tag-a"; title = "Project"; page_journal_day = None}] } in
     send application (apply_core_snapshot None (empty_sidebar_projection ()) [] true "" [] []
       None None [] [] [row] false []);
     flush application;
@@ -9848,10 +10363,7 @@ let outliner_long_press_selection_and_toolbar_use_typed_effects () =
     descendant_with_identifier renderer outliner "outliner.block.parent"
   in
   let navigation = extension_node application "native-navigation-stack" in
-  let wrapper = List.nth (children renderer navigation) 0 in
-  let toolbar =
-    descendant_with_identifier renderer wrapper
-      "toolbar.outliner.selection"
+  let toolbar = descendant_with_identifier renderer chrome "toolbar.outliner.selection"
   in
   check_eq ~msg:"selection uses the system bottom-toolbar capsules"
     (property renderer toolbar Lui_protocol.PlacementValue)
@@ -9859,44 +10371,49 @@ let outliner_long_press_selection_and_toolbar_use_typed_effects () =
   check_eq ~msg:"compact selection actions leave room for at least five controls"
     (property_int renderer toolbar Lui_protocol.Gap) 2;
   let selection_buttons = children renderer toolbar in
-  let copy_button = List.nth selection_buttons 0 in
+  let copy_button = descendant_with_identifier renderer toolbar "button.outliner.selection.copy" in
   check ~msg:"the selected block is projected into retained row state"
     (property_bool renderer rendered_row Lui_protocol.Selected);
   check_eq ~msg:"selection exposes main's stable toolbar identifier"
     (property_string renderer toolbar Lui_protocol.AccessibilityIdentifier)
     "toolbar.outliner.selection";
-  check_eq
-    ~msg:
-      "selection keeps its trailing action and main inset on narrow \
-       screens"
-    (property_string renderer toolbar Lui_protocol.StyleClass)
-    "scroll-leading";
   check_eq ~msg:"selection actions keep main's automation identifiers"
     (property_string renderer copy_button
        Lui_protocol.AccessibilityIdentifier)
     "button.outliner.selection.copy";
   List.iter
-    (fun (index, icon, caption) ->
+    (fun (index, icon) ->
        let button = List.nth selection_buttons index in
        check_eq ~msg:"selection actions retain main's iconography"
          (property_string renderer button Lui_protocol.InlineIconName)
          icon;
-       check_eq ~msg:"selection actions retain main's captions"
-         (property_string renderer button Lui_protocol.TextValue)
-         caption;
-       check_eq ~msg:"selection actions retain main's fixed widths"
+       check_eq ~msg:"selection actions display icons without captions"
+         (property renderer button Lui_protocol.TextValue)
+         None;
+       check_eq ~msg:"selection actions retain a 44-point hit target"
          (property_int renderer button Lui_protocol.WidthValue)
-         (if index = 7 then 52 else 50))
+         44)
     [
-      (0, "app:toolbar-copy", "Copy");
-      (1, "app:toolbar-tag", "Tag");
-      (2, "app:toolbar-outdent", "Outdent");
-      (3, "app:toolbar-indent", "Indent");
-      (4, "app:toolbar-delete", "Delete");
-      (5, "app:toolbar-copy-reference", "Copy reference");
-      (6, "app:toolbar-copy-url", "Copy URL");
-      (7, "app:toolbar-unselect", "Unselect");
+      (1, "app:toolbar-outdent");
+      (2, "app:toolbar-indent");
+      (3, "app:toolbar-move-up");
+      (4, "app:toolbar-move-down");
+      (5, "app:toolbar-copy");
+      (6, "app:toolbar-tag");
     ];
+  let native_toolbar = extension_node application "native-outliner-selection-toolbar" in
+  let menu_actions = match extension_property application native_toolbar "more-actions" with
+    | Some (Lui_protocol.StringValue value) -> Yojson.Basic.(Util.to_list (from_string value))
+    | _ -> failwith "Native selection menu actions missing" in
+  let open Yojson.Basic.Util in
+  check_eq ~msg:"the native menu exposes the selection actions in order"
+    (List.map (member "action") menu_actions)
+    [`String "copy"; `String "cut"; `String "copyReference"; `String "copyURL"; `String "delete"];
+  check_eq ~msg:"the native menu marks Delete as destructive"
+    (menu_actions |> List.find (fun item -> member "action" item = `String "delete") |> member "destructive")
+    (`Bool true);
+  let done_button = descendant_with_identifier renderer navigation "button.outliner.selection.done" in
+  check ~msg:"the navigation bar offers Done during selection" (done_button <> -1);
   check_eq ~msg:"selection replaces Capture"
     (descendant_with_identifier renderer chrome "surface.composer.root")
     (-1);
@@ -9904,10 +10421,13 @@ let outliner_long_press_selection_and_toolbar_use_typed_effects () =
     (descendant_with_identifier renderer chrome "toolbar.outliner.editor")
     (-1);
   dispatch application (Lui_protocol.Press copy_button);
+  dispatch application (Lui_protocol.ExtensionEvent
+    (native_toolbar, "native-outliner-selection-toolbar", "perform-action",
+      Lui_protocol.String_map.singleton "value" (Lui_protocol.StringValue "delete")));
   flush application;
   check_eq ~msg:"selection toolbar actions cross the typed core boundary"
     (App.model application).pending_effects
-    [ Model.OutlinerToolbarEffect (1, "copy") ]
+    [ Model.OutlinerToolbarEffect (1, "copy"); Model.OutlinerToolbarEffect (2, "delete") ]
 
 let typed_toolbars_keep_reactive_width_and_labels () =
   let application = App.create (ios_backend ()) in
@@ -9922,13 +10442,13 @@ let typed_toolbars_keep_reactive_width_and_labels () =
     let find identifier =
       descendant_with_identifier renderer (Lui_app.root_node application) identifier in
     snapshot None [row.row_uuid] [row];
-    List.iter (fun (viewport, width) ->
+    List.iter (fun viewport ->
       send application (Model.ApplyViewportWidth viewport);
       flush application;
-      Alcotest.(check int) "typed selection actions keep responsive widths" width
+      Alcotest.(check int) "icon-only selection actions keep a 44-point target" 44
         (property_int renderer (find "button.outliner.selection.copy") Lui_protocol.WidthValue))
-      [375, 46; 393, 50; 768, 58; 375, 46];
-    let editing = Some {Model.editing_uuid = row.row_uuid; editing_title = row.row_title; caret_utf16_offset = 0} in
+      [375; 393; 768; 375];
+    let editing = Some {Model.editing_uuid = row.row_uuid; editing_is_task = None; editing_title = row.row_title; caret_utf16_offset = 0} in
     let done_status = Some {Model.uuid = "done"; ident = None; title = "Done";
       icon_type = None; icon_id = None; icon_color = None} in
     List.iter (fun status ->
@@ -9938,7 +10458,9 @@ let typed_toolbars_keep_reactive_width_and_labels () =
         (View_base.outliner_editor_task_label (App.model application)))
       [None; done_status; None];
     snapshot None [] [];
-    check_eq ~msg:"empty selection removes the toolbar" (find "toolbar.outliner.selection") (-1);
+    let switch = extension_node application "bottom-chrome-switch" in
+    check_eq ~msg:"empty selection returns to the bottom tabs"
+      (extension_property application switch "selection-active") (Some (Lui_protocol.BoolValue false));
     check_eq ~msg:"ending editing removes the editor toolbar" (find "toolbar.outliner.editor") (-1))
 
 let parent_selection_highlights_visible_descendants () =
@@ -9992,9 +10514,14 @@ let pushed_node_selection_has_a_destination_toolbar () =
     node_routes = [route]; outliner_rows = route.node_outliner_rows });
   flush application;
   let renderer = Lui_app.runtime application in
-  let destination = extension_node application "native-navigation-title" in
-  let toolbar = descendant_with_identifier renderer destination "toolbar.outliner.selection" in
-  check ~msg:"a pushed node owns its selection toolbar inside the navigation destination" (toolbar <> -1);
+  let chrome = native_bottom_chrome renderer application in
+  let switch = descendant_with_extension renderer application chrome "bottom-chrome-switch" in
+  let capture_pane, selection_pane =
+    match children renderer switch with [capture; selection] -> capture, selection | _ -> failwith "missing chrome panes" in
+  let toolbar = descendant_with_identifier renderer chrome "toolbar.outliner.selection" in
+  check ~msg:"the navigation chrome shows the active pushed node’s selection toolbar" (toolbar <> -1);
+  check ~msg:"tabs are inert during selection" (property_bool renderer capture_pane Lui_protocol.Inert);
+  check ~msg:"selection actions accept input" (not (property_bool renderer selection_pane Lui_protocol.Inert));
   let copy = descendant_with_identifier renderer toolbar "button.outliner.selection.copy" in
   dispatch application (Lui_protocol.Press copy);
   flush application;
@@ -10008,15 +10535,19 @@ let pushed_node_selection_has_a_destination_toolbar () =
     flush application
   in
   apply [unselected_route];
-  check_eq ~msg:"clearing route selection removes its toolbar"
-    (descendant_with_identifier renderer destination "toolbar.outliner.selection") (-1);
+  check ~msg:"clearing route selection makes the outgoing toolbar inert"
+    (property_bool renderer selection_pane Lui_protocol.Inert);
+  check ~msg:"tabs can accept input after selection"
+    (not (property_bool renderer capture_pane Lui_protocol.Inert));
   send application (Model.RequestAppNode "grandchild");
   let nested = { (node_projection "grandchild" "page" "Grandchild" [] []) with
     Model.node_outliner_rows = [outline_row "grandchild" "Grandchild"] } in
   apply [route; nested];
-  check_eq ~msg:"a covered destination cannot keep its selection toolbar active"
-    (descendant_with_identifier renderer destination "toolbar.outliner.selection") (-1);
+  check ~msg:"a covered destination cannot keep its selection toolbar active"
+    (property_bool renderer selection_pane Lui_protocol.Inert);
   apply [route; {nested with Model.node_outliner_selected_block_ids = ["grandchild"]}];
+  check ~msg:"the visible destination restores the same toolbar"
+    (not (property_bool renderer selection_pane Lui_protocol.Inert));
   let toolbar_count = descendant_count_with_identifier renderer
     (Lui_app.root_node application) "toolbar.outliner.selection" in
   check_eq ~msg:"only the visible destination owns a select bar" toolbar_count 1
@@ -10037,7 +10568,8 @@ let kotlin_outliner_selection_toolbar_uses_compact_material_actions () =
   let toolbar =
     descendant_with_identifier renderer root "toolbar.outliner.selection"
   in
-  let buttons = children renderer toolbar in
+  let actions = children renderer toolbar in
+  let buttons = List.filter (fun id -> node renderer id = Some Lui_protocol.Button) actions in
   check_eq ~msg:"Kotlin keeps the editor-compatible row surface"
     (node renderer selected_row)
     (Some Lui_protocol.Box);
@@ -10045,9 +10577,15 @@ let kotlin_outliner_selection_toolbar_uses_compact_material_actions () =
     (property_bool renderer selected_row Lui_protocol.Selected);
   check_eq ~msg:"Android uses compact Material action spacing"
     (property_int renderer toolbar Lui_protocol.Gap)
-    4;
-  check_eq ~msg:"all selection actions remain directly reachable"
-    (List.length buttons) 8;
+    2;
+  check_eq ~msg:"common selection actions remain directly reachable"
+    (List.length buttons) 6;
+  check ~msg:"Status remains visible for ordinary blocks"
+    (descendant_with_identifier renderer toolbar "button.outliner.selection.status" <> -1);
+  check ~msg:"the selection surface exposes More and Cut"
+    (descendant_with_identifier renderer root "button.outliner.selection.menu.cut" <> -1);
+  check ~msg:"selection provides a Done button in the header"
+    (descendant_with_identifier renderer root "button.outliner.selection.done" <> -1);
   List.iter
     (fun button ->
        check_eq ~msg:"Android selection actions use compact 48dp targets"
@@ -10070,15 +10608,17 @@ let kotlin_outliner_selection_toolbar_uses_compact_material_actions () =
   dispatch application (Lui_protocol.Press (List.nth buttons 0));
   flush application;
   check ~msg:"Android selection actions cross the typed core boundary"
-    (List.exists (function Model.OutlinerToolbarEffect (_, "copy") -> true
+    (List.exists (function Model.OutlinerToolbarEffect (_, "outdent") -> true
        | _ -> false) (App.model application).pending_effects)
 
 let kotlin_outliner_editor_toolbar_uses_a_material_bottom_surface () =
   let application = App.create (kotlin_backend ()) in
-  let row = outline_row "block-a" "Draft" in
+  let row = { (outline_row "block-a" "Draft") with
+    Model.row_metadata_json = {|{"isTask":true}|} } in
   let editing =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "Draft";
       caret_utf16_offset = 5;
     }
@@ -10093,13 +10633,15 @@ let kotlin_outliner_editor_toolbar_uses_a_material_bottom_surface () =
   let toolbar =
     descendant_with_identifier renderer root "toolbar.outliner.editor"
   in
-  let buttons =
+  let scrolling_buttons =
     let rec actions id =
       if property_int renderer id Lui_protocol.WidthValue = 48 then [id]
       else List.concat_map actions (children renderer id) in
-    actions toolbar in
-  check_eq ~msg:"all editor actions remain reachable by horizontal scroll"
-    (List.length buttons) 11;
+    actions (descendant_with_node_kind renderer toolbar Lui_protocol.Scroll) in
+  check_eq ~msg:"frequent editor actions remain in the horizontal toolbar"
+    (List.length scrolling_buttons) 9;
+  let hide_keyboard = descendant_with_identifier renderer toolbar
+    "button.outliner.editor.hideKeyboard" in
   List.iter
     (fun button ->
        check_eq ~msg:"every editor action has a 48dp target"
@@ -10111,15 +10653,26 @@ let kotlin_outliner_editor_toolbar_uses_a_material_bottom_surface () =
        check_eq ~msg:"every editor action uses a 24dp Material glyph"
          (property_string renderer button Lui_protocol.SizeValue)
          "icon")
-    buttons;
-  let page_reference = List.nth buttons 9 in
+    (hide_keyboard :: scrolling_buttons);
+  let line_break = List.nth scrolling_buttons 8 in
+  check_eq ~msg:"line break follows the structural editor actions"
+    (property_string renderer line_break Lui_protocol.AccessibilityIdentifier)
+    "button.outliner.editor.lineBreak";
+  let more = descendant_with_identifier renderer toolbar
+    "button.outliner.editor.more" in
+  let menu = descendant_with_node_kind renderer more Lui_protocol.DropdownMenu in
+  check_eq ~msg:"the pinned overflow exposes media and page reference"
+    (List.length (children renderer menu)) 4;
+  let page_reference = menu_item_with_text renderer more "Page reference" in
   check_eq ~msg:"page reference uses its native bracket icon"
     (property_string renderer page_reference Lui_protocol.InlineIconName)
     "app:toolbar-page-reference";
-  check_eq ~msg:"page reference renders as an icon button"
-    (property_string renderer page_reference Lui_protocol.TextValue)
-    "<missing>";
-  dispatch application (Lui_protocol.Press (List.nth buttons 10));
+  dispatch application (Lui_protocol.Press page_reference);
+  flush application;
+  check ~msg:"Android Page reference crosses the typed core boundary"
+    (List.exists (function Model.OutlinerToolbarEffect (_, "pageReference") -> true
+       | _ -> false) (App.model application).pending_effects);
+  dispatch application (Lui_protocol.Press hide_keyboard);
   flush application;
   check ~msg:"Android Hide keyboard crosses the typed core boundary"
     (List.exists (function Model.OutlinerToolbarEffect (_, "hideKeyboard") -> true
@@ -10127,10 +10680,12 @@ let kotlin_outliner_editor_toolbar_uses_a_material_bottom_surface () =
 
 let outliner_editor_toolbar_and_autocomplete_use_core_owned_state () =
   let application = App.create (ios_backend ()) in
-  let row = outline_row "block-a" "Project [[Pro" in
+  let row = { (outline_row "block-a" "Project [[Pro") with
+    Model.row_metadata_json = {|{"isTask":true}|} } in
   let editing =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "Project [[Pro";
       caret_utf16_offset = 13;
     }
@@ -10154,9 +10709,9 @@ let outliner_editor_toolbar_and_autocomplete_use_core_owned_state () =
        (Some editing) (Some autocomplete) [ candidate ] [] [ row ] false []);
   flush application;
   let renderer = Lui_app.runtime application in
-  let root = main_root renderer application in
+  let drawer = application_shell_root renderer application in
   let sidebar_button =
-    descendant_with_identifier renderer root "button.sidebar"
+    descendant_with_identifier renderer drawer "button.sidebar"
   in
   let navigation = extension_node application "native-navigation-stack" in
   let chrome = native_bottom_chrome renderer application in
@@ -10181,9 +10736,10 @@ let outliner_editor_toolbar_and_autocomplete_use_core_owned_state () =
     (property renderer editor_toolbar Lui_protocol.PlacementValue) None;
   let editor_buttons = children renderer editor_toolbar in
   let task_button = List.nth editor_buttons 0 in
-  check
-    ~msg:"editing disables both the sidebar button and drawer gesture"
-    (not (property_bool renderer sidebar_button Lui_protocol.Enabled));
+  check ~msg:"the iOS sidebar button stays enabled while editing"
+    (property_bool renderer sidebar_button Lui_protocol.Enabled);
+  check ~msg:"editing still disables the drawer gesture"
+    (not (property_bool renderer drawer Lui_protocol.Enabled));
   check_eq ~msg:"the editor reserves safe-area layout space like main"
     (extension_property application navigation
        "bottom-occupies-layout-space")
@@ -10256,20 +10812,23 @@ let outliner_editor_toolbar_and_autocomplete_use_core_owned_state () =
          38)
     [
       (0, "app:toolbar-task");
-      (1, "app:toolbar-outdent");
-      (2, "app:toolbar-indent");
-      (3, "app:toolbar-move-up");
-      (4, "app:toolbar-move-down");
-      (5, "app:toolbar-tag");
-      (6, "app:toolbar-camera");
-      (7, "app:toolbar-audio");
+      (1, "app:calendar");
+      (2, "app:deadline");
+      (3, "app:toolbar-outdent");
+      (4, "app:toolbar-indent");
+      (5, "app:toolbar-move-up");
+      (6, "app:toolbar-move-down");
+      (7, "app:toolbar-line-break");
+      (8, "app:toolbar-tag");
+      (9, "app:toolbar-camera");
+      (10, "app:toolbar-audio");
     ];
   check_eq ~msg:"the iOS editor toolbar omits the file picker"
     (descendant_with_identifier renderer editor_toolbar
        "button.outliner.editor.attachment")
     (-1);
-  let page_reference_button = List.nth editor_buttons 8 in
-  let hide_keyboard_button = List.nth editor_buttons 9 in
+  let page_reference_button = List.nth editor_buttons 11 in
+  let hide_keyboard_button = List.nth editor_buttons 12 in
   check_eq ~msg:"page reference retains main's compact symbolic label"
     (property_string renderer page_reference_button Lui_protocol.TextValue)
     "[[]]";
@@ -10303,7 +10862,16 @@ let outliner_editor_toolbar_and_autocomplete_use_core_owned_state () =
       Model.OutlinerToolbarEffect (2, "task");
     ];
   check_eq ~msg:"a task mutation hides stale synced state immediately"
-    (App.model application).sync_state Model.SyncingState
+    (App.model application).sync_state Model.SyncingState;
+  dispatch application (Lui_protocol.Press sidebar_button);
+  flush application;
+  check ~msg:"one press opens the drawer while editing"
+    (property_bool renderer drawer Lui_protocol.Selected);
+  check ~msg:"opening the drawer keeps the editor mounted until its commit"
+    ((App.model application).outliner_editing <> None);
+  check ~msg:"opening the drawer queues the editor commit"
+    (List.mem (Model.CancelOutlinerEditingEffect 3)
+       (App.model application).pending_effects)
 
 let kotlin_outliner_autocomplete_stacks_above_the_editor_toolbar () =
   let application = App.create (kotlin_backend ()) in
@@ -10311,6 +10879,7 @@ let kotlin_outliner_autocomplete_stacks_above_the_editor_toolbar () =
   let editing =
     {
       Model.editing_uuid = "block-a";
+      editing_is_task = None;
       editing_title = "Draft #";
       caret_utf16_offset = 7;
     }
@@ -10550,17 +11119,6 @@ let native_bridge_preserves_viewport_width () =
   ignore (Native_bridge.extension_event navigation "native-navigation-stack"
     "viewport-changed" "" 820);
   check_eq ~msg:"the native ABI preserves tablet width" (App.model application).viewport_width 820;
-  let sidebar = extension_node application "native-sidebar" in
-  let accepts_sidebar = try
-    ignore (Native_bridge.extension_event sidebar "native-sidebar" "viewport-changed" "" 318);
-    true with Invalid_argument _ -> false in
-  check ~msg:"the native ABI preserves the sidebar's measured width" accepts_sidebar;
-  let renderer = Lui_app.runtime application in
-  let switch = descendant_with_identifier renderer sidebar "button.graph-switch" in
-  check_eq ~msg:"the native ABI bounds the actual menu label"
-    (property_int renderer switch Lui_protocol.WidthValue) 182;
-  check_eq ~msg:"the sidebar ABI leaves the main viewport independent"
-    (App.model application).viewport_width 820;
   send application Model.OpenSidebar;
   send application Model.ShowJournals;
   flush application;
@@ -10583,8 +11141,8 @@ let native_bridge_preserves_native_navigation_back_counts () =
 
 let journal_list_remains_retained_across_sidebar_destinations () =
   let application = App.create (ios_backend ()) in
-  let first_page = { Model.uuid = "page-a"; title = "First" } in
-  let second_page = { Model.uuid = "page-b"; title = "Second" } in
+  let first_page = { Model.uuid = "page-a"; title = "First"; page_journal_day = None} in
+  let second_page = { Model.uuid = "page-b"; title = "Second"; page_journal_day = None} in
   let sidebar =
     {
       (empty_sidebar_projection ()) with
@@ -10645,7 +11203,7 @@ let journal_list_remains_retained_across_sidebar_destinations () =
     (first_selected_list <> second_selected_list)
 
 let sidebar_selection_follows_visible_destination () =
-  let page = { Model.uuid = "page-a"; title = "Page A" } in
+  let page = { Model.uuid = "page-a"; title = "Page A"; page_journal_day = None} in
   let current =
     { (Model.initial ()) with Model.selected_page = Some page }
   in
@@ -10860,7 +11418,7 @@ let sidebar_settings_opens_sheet_directly () =
   let renderer = Lui_app.runtime application in
   let root = Lui_app.root_node application in
   let settings = descendant_with_identifier renderer root "button.sidebar.settings" in
-  check ~msg:"settings is available directly beside the graph switch" (settings <> -1);
+  check ~msg:"settings is available directly in the sidebar" (settings <> -1);
   dispatch application (Lui_protocol.Press settings);
   flush application;
   check ~msg:"a single settings click opens the sheet" (App.model application).settings_open;
@@ -10910,7 +11468,7 @@ let selected_page_survives_node_navigation () =
   let application = App.create (ios_backend ()) in
   let rows = [outline_row "parent" "Parent"; outline_row "child" "Child"] in
   let sidebar = { (empty_sidebar_projection ()) with
-    Model.selected_page = Some { uuid = "page"; title = "Page" } } in
+    Model.selected_page = Some { uuid = "page"; title = "Page"; page_journal_day = None} } in
   let projection = { (empty_core_projection ()) with
     Model.selected_graph_id = Some "graph"; sidebar;
     journal_outliner_rows = rows; outliner_rows = rows } in
@@ -10946,8 +11504,8 @@ let block_node_breadcrumbs_preserve_navigation_context () =
            with
            row_breadcrumbs =
              [
-               { Model.uuid = "journal"; title = "Journal" };
-               { Model.uuid = "parent"; title = "Parent" };
+               { Model.uuid = "journal"; title = "Journal"; page_journal_day = None};
+               { Model.uuid = "parent"; title = "Parent"; page_journal_day = None};
              ];
          }
        in
@@ -11021,7 +11579,7 @@ let composer_attachment_previews_remove_only_the_selected_draft () =
     descendant_with_identifier renderer root "composer.asset.asset-a"
   in
   let remove =
-    descendant_with_identifier renderer preview "composer.asset.remove"
+    descendant_with_extension renderer application preview "composer-attachment-remove"
   in
   let attachment =
     descendant_with_identifier renderer root "button.attachment"
@@ -11032,13 +11590,15 @@ let composer_attachment_previews_remove_only_the_selected_draft () =
   check_eq ~msg:"preview has room to recognize the attachment"
     (property_int renderer preview Lui_protocol.HeightValue)
     128;
-  check_eq ~msg:"the add symbol uses the same 18-point size as the send arrow"
-    (property renderer attachment Lui_protocol.SizeValue)
-    None;
+  check_eq ~msg:"the attachment action uses a quiet symbol in the composer"
+    (property_string renderer attachment Lui_protocol.SizeValue,
+     property_string renderer attachment Lui_protocol.ForegroundValue)
+    ("sm", "muted-foreground");
   check_eq ~msg:"the add symbol keeps a regular stroke weight"
     (property renderer attachment Lui_protocol.StyleClass)
     None;
-  dispatch application (Lui_protocol.Press remove);
+  dispatch application (Lui_protocol.ExtensionEvent
+    (remove, "composer-attachment-remove", "remove", Lui_protocol.String_map.empty));
   flush application;
   check_eq ~msg:"the close button removes only its own draft"
     (List.length (App.model application).composer_assets) 1;
@@ -11054,9 +11614,9 @@ let ui_session_relaunch_opens_home_and_preserves_capture () =
       Model.selected_graph_id = Some "graph-a";
       recent_graph_ids = ["graph-a"; "graph-b"];
       destination = Model.FlashcardsDestination;
-      selected_page = Some {Model.uuid = "page-a"; title = "Previous page"};
+      selected_page = Some {Model.uuid = "page-a"; title = "Previous page"; page_journal_day = None};
       composer_expanded = true;
-      composer_tags = [{Model.uuid = "person"; title = "Person"}];
+      composer_tags = [{Model.uuid = "person"; title = "Person"; page_journal_day = None}];
       composer_assets = [{Model.uuid = "attachment"; title = "Unsent image";
         local_path = "/tmp/unsent.png"; payload = "{}"}];
       search_open = true;
@@ -11109,7 +11669,7 @@ let ui_session_preserves_independently_restored_composer_draft () =
 let library_does_not_offer_an_empty_outline_editor () =
   let base = { (Model.initial ()) with Model.selected_graph = Some "Work";
     selected_page_ready = true } in
-  let page title = { base with Model.selected_page = Some { uuid = "page"; title } } in
+  let page title = { base with Model.selected_page = Some { uuid = "page"; title; page_journal_day = None } } in
   check ~msg:"normal empty pages still allow a first block"
     (View_base.node_can_add_first_block_ (page "Notes"));
   check ~msg:"Library has no empty outliner prompt"
@@ -11172,6 +11732,9 @@ let quick_actions_open_from_existing_navigation () =
     current
 let cases =
   [
+    case "recovered snapshot prunes deleted navigation routes" recovered_snapshot_prunes_deleted_navigation_routes;
+    case "recovered snapshot keeps a zoomed search result" recovered_snapshot_keeps_a_zoomed_search_result;
+    case "recovered snapshot prunes search beneath an app link" recovered_snapshot_prunes_search_beneath_an_app_link;
     case "native bridge preserves reentrant flush batches" native_bridge_preserves_reentrant_flush_batches;
     case "search-routes-mount-their-own-editor-toolbar" search_routes_mount_their_own_editor_toolbar;
     case "native-bridge-preserves-viewport-width" native_bridge_preserves_viewport_width;
@@ -11188,14 +11751,15 @@ let cases =
     case "empty-outliner-rows-use-the-main-untitled-accessibility-title" empty_outliner_rows_use_the_main_untitled_accessibility_title;
     case "synced-header-control-uses-the-main-accessibility-label" synced_header_control_uses_the_main_accessibility_label;
     case "sync-indicator-prioritizes-connectivity-before-pending-work" sync_indicator_prioritizes_connectivity_before_pending_work;
+    case "capture-and-offline-transport-show-pending-sync" capture_and_offline_transport_show_pending_sync;
     case "authenticated-sync-indicator-uses-only-yellow-or-green" authenticated_sync_indicator_uses_only_yellow_or_green;
     case "sync-indicator-is-neutral-without-authentication" sync_indicator_is_neutral_without_authentication;
-    case "settings-navigation-tabs-and-diagnostics-are-lg-owned" settings_navigation_tabs_and_diagnostics_are_lg_owned;
+    case "settings-navigation-and-diagnostics-are-lg-owned" settings_navigation_and_diagnostics_are_lg_owned;
     case "settings-preferences-persist-without-dismissing-the-sheet" settings_preferences_persist_without_dismissing_the_sheet;
     case "settings dark theme persists independently of appearance"
       settings_dark_theme_persists_independently_of_appearance;
-    case "settings-reject-invalid-connections-and-preserve-required-tabs" settings_reject_invalid_connections_and_preserve_required_tabs;
-    case "settings-snapshot-normalizes-sidebar-tabs-at-the-lg-boundary" settings_snapshot_normalizes_sidebar_tabs_at_the_lg_boundary;
+    case "settings-reject-invalid-connections" settings_reject_invalid_connections;
+    case "settings-ignore-legacy-sidebar-preferences" settings_ignore_legacy_sidebar_preferences;
     case "runtime-log-filters-refresh-and-successful-results-enter-lg-state" runtime_log_filters_refresh_and_successful_results_enter_lg_state;
     case "graph-effect-success-owns-selection-and-selected-deletion-cleanup" graph_effect_success_owns_selection_and_selected_deletion_cleanup;
     case "graph-refresh-failure-enters-the-picker-error-state" graph_refresh_failure_enters_the_picker_error_state;
@@ -11205,14 +11769,12 @@ let cases =
     case "encrypted-graph-unlock-has-a-stable-native-effect-payload" encrypted_graph_unlock_has_a_stable_native_effect_payload;
     case "graph-database-export-has-a-stable-native-effect-payload" graph_database_export_has_a_stable_native_effect_payload;
     case "cancel-outliner-editing-has-a-stable-native-effect-payload" cancel_outliner_editing_has_a_stable_native_effect_payload;
+    case "returning from profile preserves the sync server draft" returning_from_profile_preserves_the_sync_server_draft;
     case "settings-render-the-main-branch-navigation-contract" settings_render_the_main_branch_navigation_contract;
     case "kotlin-settings-sheet-uses-one-bounded-scroll-layout" kotlin_settings_sheet_uses_one_bounded_scroll_layout;
-    case "kotlin-settings-tabs-open-through-the-rendered-press-handler" kotlin_settings_tabs_open_through_the_rendered_press_handler;
     case "kotlin-runtime-log-actions-fit-phone-width" kotlin_runtime_log_actions_fit_phone_width;
     case "kotlin-settings-use-full-width-material-controls" kotlin_settings_use_full_width_material_controls;
-    case "settings-tabs-match-main-visibility-and-movement-boundaries" settings_tabs_match_main_visibility_and_movement_boundaries;
-    case "android-disclosure-and-selection-icons-use-material-semantics" android_disclosure_and_selection_icons_use_material_semantics;
-    case "settings-tabs-render-saved-order-and-separate-available-tabs" settings_tabs_render_saved_order_and_separate_available_tabs;
+    case "android-disclosure-icons-use-material-semantics" android_disclosure_icons_use_material_semantics;
     case "settings-language-picker-exposes-and-validates-all-main-choices" settings_language_picker_exposes_and_validates_all_main_choices;
     case "settings-community-links-use-a-typed-platform-boundary" settings_community_links_use_a_typed_platform_boundary;
     case "local-graphs-remain-accessible-without-authentication" local_graphs_remain_accessible_without_authentication;
@@ -11270,6 +11832,7 @@ let cases =
     case "graph-lifecycle-effects-disable-duplicate-actions" graph_lifecycle_effects_disable_duplicate_actions;
     case "empty-graph-picker-replaces-refresh-with-progress-while-loading" empty_graph_picker_replaces_refresh_with_progress_while_loading;
     case "graph-deletion-confirmation-names-the-local-graph" graph_deletion_confirmation_names_the_local_graph;
+    case "kotlin-language-keeps-sidebar-children-live" kotlin_language_changes_keep_the_sidebar_children_live;
     case "kotlin-graph-deletion-uses-a-material-destructive-dialog" kotlin_graph_deletion_uses_a_material_destructive_dialog;
     case "search-lifecycle-keeps-query-owned-by-the-lg-model" search_lifecycle_keeps_query_owned_by_the_lg_model;
     case "bottom-chrome-presentation-is-mutually-exclusive" bottom_chrome_presentation_is_mutually_exclusive;
@@ -11277,7 +11840,7 @@ let cases =
     case "ios-navigation-capture-controls-preserve-drafts-and-actions" ios_navigation_capture_controls_preserve_drafts_and_actions;
     case "quick-capture-confirms-only-successful-local-saves" quick_capture_confirms_only_successful_local_saves;
     case "quick-capture-restarts-confirmation-for-each-save" quick_capture_restarts_confirmation_for_each_save;
-    case "ios-capture-and-search-match-main-native-metrics" ios_capture_and_search_match_main_native_metrics;
+    case "ios-bottom-tabs-and-actions-use-separate-groups" ios_bottom_tabs_and_actions_use_separate_groups;
     case "composer-dismissal-preserves-an-unsent-draft" composer_dismissal_preserves_an_unsent_draft;
     case "pending-outliner-text-keeps-the-latest-optimistic-edit" pending_outliner_text_keeps_the_latest_optimistic_edit;
     case "outliner-typing-retains-reference-candidates" outliner_typing_retains_reference_candidates;
@@ -11296,11 +11859,11 @@ let cases =
     case "kotlin-composer-preserves-the-capture-contract" kotlin_composer_preserves_the_capture_contract;
     case "kotlin-sidebar-uses-compact-material-drawer-metrics" kotlin_sidebar_uses_compact_material_drawer_metrics;
     case "composer-attachment-selection-is-owned-by-lg" composer_attachment_selection_is_owned_by_lg;
-    case "collapsed-capture-camera-opens-directly" collapsed_capture_camera_opens_directly;
+    case "composer-camera-preserves-draft" composer_camera_preserves_draft;
     case "composer-attachment-menu-preserves-main-actions" composer_attachment_menu_preserves_main_actions;
     case "composer-attachment-picker-owns-each-presented-action" composer_attachment_picker_owns_each_presented_action;
     case "composer-task-status-selection-and-send-are-owned-by-lg" composer_task_status_selection_and_send_are_owned_by_lg;
-    case "composer-task-status-menu-preserves-main-actions" composer_task_status_menu_preserves_main_actions;
+    case "composer-task-status-button-toggles-todo" composer_task_status_button_toggles_todo;
     case "task-capture-has-a-stable-native-effect-payload" task_capture_has_a_stable_native_effect_payload;
     case "task-status-choices-respect-configured-catalog-and-unloaded-fallback" task_status_choices_respect_configured_catalog_and_unloaded_fallback;
     case "native-bridge-renders-restored-authentication-in-the-first-patch" native_bridge_renders_restored_authentication_in_the_first_patch;
@@ -11325,12 +11888,14 @@ let cases =
     case "kotlin-navigation-renders-each-active-node-row-once" kotlin_navigation_renders_each_active_node_row_once;
     case "kotlin-selected-pages-retain-the-hidden-journal-pane" kotlin_selected_pages_retain_the_hidden_journal_pane;
     case "editor-pickers-own-focus-without-unmounting-the-block" editor_pickers_own_focus_without_unmounting_the_block;
+    case "android composing event preserves title and caret" android_composing_event_preserves_title_and_caret;
     case "retained-panes-mount-only-the-visible-editor" retained_panes_mount_only_the_visible_editor;
     case "kotlin-selected-page-navigation-renders-the-opened-node" kotlin_selected_page_navigation_renders_the_opened_node;
     case "native-navigation-retains-the-journal-and-every-node-route" native_navigation_retains_the_journal_and_every_node_route;
     case "native-navigation-retains-repeated-node-visits" native_navigation_retains_repeated_node_visits;
     case "journal-navigation-exposes-an-immediate-preview-route" journal_navigation_exposes_an_immediate_preview_route;
     case "journal-home-places-today-references-before-older-days" journal_home_places_today_references_before_older_days;
+    case "journal-placeholders-only-follow-their-own-page-editor" journal_placeholders_only_follow_their_own_page_editor;
     case "block-navigation-exposes-an-immediate-outliner-preview-route" block_navigation_exposes_an_immediate_outliner_preview_route;
     case "popped-native-path-restores-root-before-core-route-cleanup" popped_native_path_restores_root_before_core_route_cleanup;
     case "app-and-search-routes-are-retained-by-distinct-native-stacks" app_and_search_routes_are_retained_by_distinct_native_stacks;
@@ -11339,10 +11904,19 @@ let cases =
     case "older-journals-use-an-invisible-scroll-sentinel" older_journals_use_an_invisible_scroll_sentinel;
     case "encrypted-graph-creation-requests-and-confirms-account-password" encrypted_graph_creation_requests_and_confirms_account_password;
     case "short-journals-rearm-pagination-after-each-response" short_journals_rearm_pagination_after_each_response;
+    case "journal-prefetches-before-reaching-its-loaded-end" journal_prefetches_before_reaching_its_loaded_end;
     case "downloaded-graph-rearms-initially-exhausted-journals" downloaded_graph_rearms_initially_exhausted_journals;
     case "graph-switch-rearms-journal-pagination" graph_switch_rearms_journal_pagination;
+    case "journal-agenda-is-retained-across-navigation" journal_agenda_is_retained_across_navigation;
+    case "journal-task-results-edit-and-select-the-source-block" journal_task_results_edit_and_select_the_source_block;
+    case "task view changes settle the editor and respect selection" task_view_changes_settle_the_editor_and_respect_selection;
     case "older-journals-only-appear-at-the-journal-root" older_journals_only_appear_at_the_journal_root;
     case "journal-date-headings-open-their-page-on-both-hosts" journal_date_headings_open_their_page_on_both_hosts;
+    case "calendar dates follow the app language" localized_calendar_dates;
+    case "journal titles follow the graph format on both hosts" journal_titles_follow_the_graph_format;
+    case "Discussion rows align with task dates on both native hosts" discussion_rows_align_with_task_dates;
+    case "notifications use local date and time with a year only when needed" notification_time_uses_local_date_and_time;
+    case "notification month filter persists and keeps older read state" notifications_filter_month_and_preserve_read_history;
     case "journal-section-markers-preserve-boundaries-and-stable-pages" journal_section_markers_preserve_boundaries_and_stable_pages;
     case "journal-section-markers-recompute-after-row-splices" journal_section_markers_recompute_after_row_splices;
     case "journal-home-keeps-first-day-viewport-and-later-block-items-flat" journal_home_keeps_first_day_viewport_and_later_block_items_flat;

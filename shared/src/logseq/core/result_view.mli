@@ -14,7 +14,7 @@ val mutation :
   Datascript.db -> now:int -> fresh_uuid:(unit -> string) -> Yojson.Basic.t ->
   (Pending_ops.pending_intent, string) result
 
-val property_json : ?include_candidates:bool -> Datascript.db -> owner:string -> attr:string ->
+val property_json : ?include_candidates:bool -> ?defer_values:bool -> Datascript.db -> owner:string -> attr:string ->
   encode_block:(Cache_model.block -> Yojson.Basic.t) -> Yojson.Basic.t
 val property_metadata : Datascript.db -> string -> Yojson.Basic.t
 
@@ -23,5 +23,9 @@ val edit_property : ?text_value:bool -> ?allow_builtin:bool -> Datascript.db -> 
 
 val begin_text_edit : Datascript.db -> now:int -> fresh_uuid:(unit -> string) ->
   Yojson.Basic.t -> string * Pending_ops.pending_intent option
+
+val query_definition_json : Datascript.db -> string -> Yojson.Basic.t
+val save_query_definition : Datascript.db -> now:int -> fresh_uuid:(unit -> string) ->
+  Yojson.Basic.t -> Pending_ops.pending_intent
 
 val filter_values : Datascript.db -> owner:string -> feature:string -> attr:string -> Yojson.Basic.t

@@ -5,7 +5,6 @@ import Observation
 import SwiftUI
 #if os(iOS)
 import UIKit
-import UniformTypeIdentifiers
 import QuickLook
 #endif
 
@@ -13,7 +12,10 @@ import QuickLook
 enum LGExtensionRegistry {
     static func makeRegistry() throws -> LUIAppleExtensionRegistry {
         let registry = LUIAppleExtensionRegistry()
+        try LGUIStateTweak.register(in: registry)
         try LGLiquidGlassTweak.register(in: registry)
+        try LGBottomChromeSwitch.register(in: registry)
+        try LGBottomTabStrip.register(in: registry)
         try LGNavigationExtension.register(in: registry)
         try LGPDFWorkspaceExtension.register(in: registry)
         try LGPropertyExtension.register(in: registry)
@@ -25,6 +27,11 @@ enum LGExtensionRegistry {
             playback: LGYouTubePlaybackState()
         )
         try OutlinerRowExtension.register(in: registry, playback: LGYouTubePlaybackState())
+        #if os(iOS)
+        try LGComposerAttachmentRemove.register(in: registry)
+        try OutlinerSelectionToolbar.register(in: registry)
+        try LGReactionPickerExtension.register(in: registry)
+        #endif
         return registry
     }
 }
@@ -33,12 +40,6 @@ enum LGExtensionRegistry {
 @Observable
 final class LGYouTubePlaybackState {
     var starts: [String: Int] = [:]
-}
-
-@Observable
-final class OutlinerRowDropGeometry {
-    var height: CGFloat = 44
-    var placement: OutlinerDropPlacement?
 }
 
 struct OutlinerDropIndicator: View {
@@ -66,44 +67,10 @@ struct OutlinerDropIndicator: View {
     }
 }
 
-#if os(iOS)
-struct OutlinerRowDropDelegate: DropDelegate {
-    let geometry: OutlinerRowDropGeometry
-    var depth: Int = 0
-    let onDrop: (OutlinerDropPlacement) -> Bool
-
-    func validateDrop(info: DropInfo) -> Bool {
-        info.hasItemsConforming(to: [UTType.plainText])
-    }
-
-    func dropEntered(info: DropInfo) {
-        geometry.placement = OutlinerDropZone.placement(locationX: info.location.x, locationY: info.location.y, rowHeight: geometry.height, depth: depth)
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        dropEntered(info: info)
-        return DropProposal(operation: .move)
-    }
-
-    func dropExited(info: DropInfo) { geometry.placement = nil }
-
-    func performDrop(info: DropInfo) -> Bool {
-        defer { geometry.placement = nil }
-        return onDrop(OutlinerDropZone.placement(
-            locationX: info.location.x,
-            locationY: info.location.y,
-            rowHeight: geometry.height,
-            depth: depth
-        ))
-    }
-}
-
-#endif
-
 @MainActor
 private enum LGRichBlockExtension {
     static let identifier = "outliner-block-content"
-    static let fingerprint = "lui-extension-v1|22:outliner-block-content|profiles:android/kotlin,ios/swiftui|standard-children:0|children:|properties:10:asset-type:string:required:none,10:local-path:string:required:none,11:markup-json:string:required:none,12:is-completed:bool:required:none,18:show-code-language:bool:optional:none,18:youtube-target-url:string:required:none,5:title:string:required:none,8:block-id:string:required:none,8:is-asset:bool:required:none|events:10:drag-start[4:uuid:string:required],4:drop[4:uuid:string:required,9:placement:string:required],4:edit[4:uuid:string:required],9:open-node[4:uuid:string:required]"
+    static let fingerprint = "lui-extension-v1|22:outliner-block-content|profiles:android/kotlin,ios/swiftui|standard-children:0|children:|properties:10:asset-type:string:required:none,10:local-path:string:required:none,11:interaction:string:optional:none,11:markup-json:string:required:none,11:row-actions:string:optional:none,12:is-completed:bool:required:none,18:show-code-language:bool:optional:none,18:youtube-target-url:string:required:none,5:title:string:required:none,8:block-id:string:required:none,8:is-asset:bool:required:none|events:10:drag-start[4:uuid:string:required],10:set-status[4:uuid:string:required,5:count:int:required],11:menu-action[7:payload:string:required],16:toggle-selection[4:uuid:string:required],4:drop[4:uuid:string:required,9:placement:string:required],4:edit[4:uuid:string:required],9:open-node[4:uuid:string:required]"
 
     static func register(
         in registry: LUIAppleExtensionRegistry,
@@ -123,10 +90,20 @@ private enum LGRichBlockExtension {
                     .init(name: "show-code-language", kind: .bool, isRequired: false),
                     .init(name: "asset-type", kind: .string, isRequired: true),
                     .init(name: "local-path", kind: .string, isRequired: true),
+                    .init(name: "row-actions", kind: .string),
+                    .init(name: "interaction", kind: .string),
                 ],
                 events: [
                     .init(name: "drag-start", fields: [
                         .init(name: "uuid", kind: .string, isRequired: true),
+                    ]),
+                    .init(name: "toggle-selection", fields: [
+                        .init(name: "uuid", kind: .string, isRequired: true),
+                    ]),
+                    .init(name: "menu-action", fields: [.init(name: "payload", kind: .string, isRequired: true)]),
+                    .init(name: "set-status", fields: [
+                        .init(name: "uuid", kind: .string, isRequired: true),
+                        .init(name: "count", kind: .int, isRequired: true),
                     ]),
                     .init(name: "drop", fields: [
                         .init(name: "uuid", kind: .string, isRequired: true),
@@ -150,30 +127,16 @@ private enum LGRichBlockExtension {
 private struct LGRichBlock: View {
     let context: LUIAppleExtensionViewContext
     let playback: LGYouTubePlaybackState
-    @State private var dropGeometry = OutlinerRowDropGeometry()
     @Environment(\.lgPropertyValue) private var propertyValue
+    private var interaction: String { stringProperty("interaction") }
+    private var isPreview: Bool { interaction == "preview" }
 
     var body: some View {
-        #if os(iOS)
-        content
-            .overlay { OutlinerDropIndicator(placement: dropGeometry.placement, depth: 0) }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                dropGeometry.height = height
-            }
-            .onDrag {
-                emitDragStart()
-                return NSItemProvider(object: blockID as NSString)
-            }
-            .onDrop(
-                of: [UTType.plainText],
-                delegate: OutlinerRowDropDelegate(
-                    geometry: dropGeometry,
-                    onDrop: emitDrop
-                )
-            )
-        #else
-        content
-        #endif
+        if isPreview {
+            content.lineLimit(5).allowsHitTesting(false).accessibilityHidden(true)
+        } else {
+            content
+        }
     }
 
     private var content: some View {
@@ -184,7 +147,7 @@ private struct LGRichBlock: View {
                     title: stringProperty("title"),
                     assetType: stringProperty("asset-type"),
                     localPath: stringProperty("local-path"),
-                    allowsInteraction: { context.isUserInteractionEnabled }
+                    allowsInteraction: { context.isUserInteractionEnabled && !isPreview }
                 )
             } else {
                 OutlinerMixedRichMarkupContent(
@@ -194,14 +157,14 @@ private struct LGRichBlock: View {
                     onSeekYouTube: { url, seconds in
                         playback.starts[url] = seconds
                     },
-                    allowsLinkInteraction: { context.isUserInteractionEnabled },
+                    allowsLinkInteraction: { context.isUserInteractionEnabled && !isPreview },
                     onOpenMarkupLink: { link in
                         switch link {
                         case .node(let uuid):
                             emitOpenNode(uuid)
                         }
                     },
-                    onEdit: emitEdit
+                    onEdit: editAction
                 )
                 .padding(.vertical, titleVerticalInset)
                 .environment(\.lgShowCodeLanguage, {
@@ -223,6 +186,11 @@ private struct LGRichBlock: View {
 
     private var blockID: String {
         stringProperty("block-id")
+    }
+
+    private var editAction: (() -> Void)? {
+        guard interaction.isEmpty else { return nil }
+        return { emitEdit() }
     }
 
     private var titleVerticalInset: CGFloat {
@@ -274,27 +242,6 @@ private struct LGRichBlock: View {
             logger.error("Could not emit rich block event: \(String(describing: error))")
         }
     }
-
-    private func emitDragStart() {
-        do {
-            try context.emit(name: "drag-start", values: ["uuid": .string(blockID)])
-        } catch {
-            logger.error("Could not emit block drag event: \(String(describing: error))")
-        }
-    }
-
-    private func emitDrop(_ placement: OutlinerDropPlacement) -> Bool {
-        do {
-            try context.emit(name: "drop", values: [
-                "uuid": .string(blockID),
-                "placement": .string(placement.eventValue),
-            ])
-            return true
-        } catch {
-            logger.error("Could not emit block drop event: \(String(describing: error))")
-            return false
-        }
-    }
 }
 
 @MainActor
@@ -314,7 +261,12 @@ struct LGAssetPreview: View {
     let title: String
     let assetType: String
     let localPath: String
+    var imageDimensions: LGImageDimensions? = nil
     var allowsInteraction: () -> Bool = { true }
+    var selectBlock: (() -> Void)?
+    var selectionLabel: String?
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.luiSemanticColors) private var semanticColors
     @Environment(\.lgImagePreviews) private var imagePreviews
     @Environment(\.lgOpenPDF) private var openPDF
     @State private var downloadedURL: URL?
@@ -329,20 +281,28 @@ struct LGAssetPreview: View {
             Group {
                 if let url = downloadedURL ?? LocalAssetPath.resolve(localPath, title: title, assetType: assetType) {
                     Button {
+                        guard allowsInteraction() else { return }
+                        if let selectBlock { selectBlock(); return }
                         Task { await imagePreviews?.present(uuid: uuid, fallback: url) }
                     } label: {
-                        LGInlineImage(url: url)
+                        LGInlineImage(url: url, dimensions: imageDimensions)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Preview image")
+                    .accessibilityLabel(selectionLabel.map(Text.init(verbatim:)) ?? Text("Preview image"))
                     .accessibilityIdentifier("image.open." + uuid)
                 } else if let downloadError {
-                    Button { retry += 1 } label: {
-                        SwiftUI.Label("Retry image", systemImage: "arrow.clockwise")
+                    LGInlineImage.placeholder(size: imageDimensions?.previewSize) {
+                        Button {
+                            guard allowsInteraction() else { return }
+                            if let selectBlock { selectBlock() } else { retry += 1 }
+                        } label: {
+                            SwiftUI.Label("Retry image", systemImage: "arrow.clockwise")
+                        }
+                        .accessibilityLabel(selectionLabel.map(Text.init(verbatim:)) ?? Text("Retry image"))
+                        .accessibilityHint(downloadError)
                     }
-                    .accessibilityHint(downloadError)
                 } else {
-                    ProgressView().frame(height: 120)
+                    LGInlineImage.placeholder(size: imageDimensions?.previewSize) { ProgressView() }
                 }
             }
             .task(id: "\(uuid):\(retry)") {
@@ -367,13 +327,23 @@ struct LGAssetPreview: View {
             title: title,
             assetType: assetType
         ) {
-            VStack(alignment: .leading, spacing: 8) {
+            let audio = VStack(alignment: .leading, spacing: 8) {
                 Text(verbatim: title.isEmpty ? "Untitled file" : title)
                     .font(.body)
                     .fontWeight(.medium)
                     .lineLimit(3)
                 AssetAudioPlayer(path: url.path)
                     .frame(height: 44)
+            }
+            if let selectBlock {
+                Button {
+                    if allowsInteraction() { selectBlock() }
+                } label: {
+                    audio.allowsHitTesting(false)
+                }
+                .buttonStyle(.plain)
+            } else {
+                audio
             }
         } else {
             filePreview
@@ -388,14 +358,19 @@ struct LGAssetPreview: View {
         AssetPresentationPolicy.kind(assetType: assetType, localPath: localPath)
     }
 
+    private var isPDF: Bool {
+        AssetPresentationPolicy.isPDF(assetType: assetType, path: localPath.isEmpty ? title : localPath)
+    }
+
     #if os(iOS)
     private var filePreview: some View {
         Button {
             guard allowsInteraction() else { return }
+            if let selectBlock { selectBlock(); return }
             downloadError = nil
             isLoadingFile = true
         } label: {
-            HStack {
+            HStack(alignment: isPDF ? .top : .center) {
                 fileSummary
                 if isLoadingFile { ProgressView() }
             }
@@ -425,7 +400,7 @@ struct LGAssetPreview: View {
                 }
                 try Task.checkCancellation()
                 guard allowsInteraction() else { return }
-                if assetType.lowercased() == "pdf" || assetType.lowercased() == "application/pdf" || url.pathExtension.lowercased() == "pdf",
+                if AssetPresentationPolicy.isPDF(assetType: assetType, path: url.path),
                    let openPDF {
                     openPDF(uuid, title, url)
                 } else { filePreviewURL = url }
@@ -441,12 +416,25 @@ struct LGAssetPreview: View {
 
     private var fileSummary: some View {
         HStack(spacing: 8) {
-            IconImage(name: kind == .audio ? "audio" : "paperclip")
-                .frame(width: 18, height: 18)
-            Text(verbatim: title.isEmpty ? "Untitled file" : title)
+            if !isPDF {
+                IconImage(name: kind == .audio ? "audio" : "paperclip")
+                    .frame(width: 18, height: 18)
+            }
+            let label = Text(verbatim: title.isEmpty ? "Untitled file" : title)
                 .font(.body)
                 .fontWeight(.medium)
                 .lineLimit(3)
+            if isPDF {
+                label.foregroundStyle(semanticColors["link"] ?? LogseqThemePolicy.linkColor(isDark: colorScheme == .dark))
+            } else {
+                label
+            }
         }
+        #if os(iOS)
+        .padding(.vertical, isPDF ? OutlinerNativeTextLayoutPolicy.verticalInset(
+            fontLineHeight: UIFont.preferredFont(forTextStyle: .body).lineHeight,
+            minimumLineHeight: OutlinerLayoutMetrics.titleLineHeight
+        ) : 0)
+        #endif
     }
 }

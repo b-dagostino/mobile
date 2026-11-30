@@ -1,5 +1,14 @@
 import Foundation
 
+public struct LogseqImageDimensions: Codable, Equatable, Sendable {
+    public let width: Int
+    public let height: Int
+
+    public init(width: Int, height: Int) {
+        self.width = width
+        self.height = height
+    }
+}
 
 public struct LogseqEntitySummary: Codable, Hashable, Identifiable, Sendable {
     public let uuid: String
@@ -474,24 +483,37 @@ public struct LogseqOutlinerState: Codable, Equatable, Sendable {
 }
 
 public struct LogseqOutlinerCommand: Codable, Equatable, Sendable {
+    public struct ImageClipboard: Codable, Equatable, Sendable {
+        public struct Asset: Codable, Equatable, Sendable {
+            public let uuid: String
+            public let assetType: String
+        }
+
+        public let graphId: String
+        public let images: [Asset]
+    }
+
     public let type: String
     public let style: String?
     public let uuid: String?
     public let uuids: [String]?
     public let text: String?
+    public let imageClipboard: ImageClipboard?
 
     public init(
         type: String,
         style: String? = nil,
         uuid: String? = nil,
         uuids: [String]? = nil,
-        text: String? = nil
+        text: String? = nil,
+        imageClipboard: ImageClipboard? = nil
     ) {
         self.type = type
         self.style = style
         self.uuid = uuid
         self.uuids = uuids
         self.text = text
+        self.imageClipboard = imageClipboard
     }
 }
 
@@ -588,7 +610,7 @@ public struct LogseqSnapshot: Codable {
     public let selectedPage: LogseqSidebarPage?
     public let selectedPageIsTag: Bool?
     public let selectedPageIsProperty: Bool?
-    public let appliedServerT: Int?
+    public private(set) var appliedServerT: Int?
     public let syncConnected: Bool?
     public let relatedBlocks: [LogseqBlock]?
     public let linkedReferenceBlocks: [LogseqBlock]?
@@ -599,7 +621,7 @@ public struct LogseqSnapshot: Codable {
     public let taskStatuses: [LogseqTaskStatus]?
     public let isGraphEncrypted: Bool?
     public let isGraphUnlocked: Bool?
-    public let pendingSyncRequest: LogseqPendingSyncRequest?
+    public private(set) var pendingSyncRequest: LogseqPendingSyncRequest?
     public let outlinerState: LogseqOutlinerState
     public let outlinerCommandRevision: Int
     public let outlinerCommands: [LogseqOutlinerCommand]
@@ -607,7 +629,7 @@ public struct LogseqSnapshot: Codable {
     public let outlinerRows: [LogseqOutlineRow]
     public let deletedBlockIds: [String]
     public let outlinerRowSplices: [LogseqOutlinerRowSplice]
-    public let hasPendingSemanticOperations: Bool
+    public private(set) var hasPendingSemanticOperations: Bool
     public let hasOlderJournals: Bool
     public let isOutlinerPatch: Bool
     public let isPendingSyncPatch: Bool
@@ -678,6 +700,12 @@ public struct LogseqSnapshot: Codable {
         self.hasOlderJournals = hasOlderJournals
         self.isOutlinerPatch = isOutlinerPatch
         self.isPendingSyncPatch = isPendingSyncPatch
+    }
+
+    mutating func applyPendingSyncPatch(_ patch: LogseqSnapshot) {
+        appliedServerT = patch.appliedServerT
+        pendingSyncRequest = patch.pendingSyncRequest
+        hasPendingSemanticOperations = patch.hasPendingSemanticOperations
     }
 
     private enum CodingKeys: String, CodingKey {

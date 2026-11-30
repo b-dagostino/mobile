@@ -2,12 +2,15 @@ appId: com.logseq.logseq
 ---
 - assertVisible:
     id: button.composer.expand
-- tapOn:
-    retryTapIfNoChange: false
-    id: button.sidebar
+- longPressOn:
+    id: button.composer.expand
+- assertVisible: All Photos
+- tapOn: Cancel
+- assertVisible:
+    id: button.composer.expand
 - assertVisible:
     id: button.graph-switch
-- takeScreenshot: native-sidebar-toolbar-alignment
+- takeScreenshot: native-graph-header
 - tapOn:
     retryTapIfNoChange: false
     id: button.graph-switch
@@ -21,7 +24,6 @@ appId: com.logseq.logseq
 - tapOn:
     retryTapIfNoChange: false
     id: button.composer.expand
-    point: 20%,50%
 - tapOn:
     retryTapIfNoChange: false
     id: button.attachment
@@ -100,47 +102,14 @@ appId: com.logseq.logseq
 - tapOn:
     retryTapIfNoChange: false
     id: button.task-status
+- assertVisible:
+    id: button.composer.scheduled
 - takeScreenshot: composer-native-status-order
 - tapOn:
-    text: Backlog
-    retryTapIfNoChange: false
-- tapOn:
     retryTapIfNoChange: false
     id: button.task-status
-- assertVisible: Clear task status
-- tapOn:
-    text: Todo
-    retryTapIfNoChange: false
-- tapOn:
-    retryTapIfNoChange: false
-    id: button.task-status
-- tapOn:
-    text: Doing
-    retryTapIfNoChange: false
-- tapOn:
-    retryTapIfNoChange: false
-    id: button.task-status
-- tapOn:
-    text: In Review
-    retryTapIfNoChange: false
-- tapOn:
-    retryTapIfNoChange: false
-    id: button.task-status
-- tapOn:
-    text: Done
-    retryTapIfNoChange: false
-- tapOn:
-    retryTapIfNoChange: false
-    id: button.task-status
-- tapOn:
-    text: Canceled
-    retryTapIfNoChange: false
-- tapOn:
-    retryTapIfNoChange: false
-    id: button.task-status
-- tapOn:
-    text: Clear task status
-    retryTapIfNoChange: false
+- assertNotVisible:
+    id: button.composer.scheduled
 - tapOn:
     retryTapIfNoChange: false
     id: spacer.composer.controls

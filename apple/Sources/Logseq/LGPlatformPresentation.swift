@@ -14,6 +14,18 @@ public enum LGAttachmentService: String, CaseIterable, Sendable {
     case camera
     case photos
     case audio
+    #if os(iOS)
+    case quickPhotos = "quick-photos"
+    #endif
+}
+
+extension PhotosPickerItem {
+    func loadImageForAttachment() async throws -> (Data, String) {
+        guard let data = try await loadTransferable(type: Data.self) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return (data, supportedContentTypes.first?.preferredFilenameExtension ?? "jpg")
+    }
 }
 
 struct LGAttachmentRequest {
@@ -52,8 +64,6 @@ public final class LGPlatformPresentationCoordinator {
         guard let service = LGAttachmentService(rawValue: rawValue) else {
             return false
         }
-        // Returning from a lock-screen activity must keep the current capture.
-        if service == .audio, attachmentService == .audio { return true }
         attachmentRequestID = UUID()
         attachmentService = service
         attachmentTargetBlockID = targetBlockID
@@ -80,6 +90,26 @@ public final class LGPlatformPresentationCoordinator {
     }
 
     #if os(iOS)
+    private(set) var taskDateSheet: LGTaskDateSheetRequest?
+    var shortcutCameraGraph: LogseqJournalShortcutCapture.Graph?
+
+    func presentTaskDateSheet(_ request: LGTaskDateSheetRequest) {
+        // Patches may disable animation while applying model changes. Let the
+        // persistent sheet host use the system presentation transaction.
+        withTransaction(Transaction()) { taskDateSheet = request }
+    }
+
+    func dismissTaskDateSheet(_ request: LGTaskDateSheetRequest) {
+        guard taskDateSheet === request else { return }
+        withTransaction(Transaction()) { taskDateSheet = nil }
+    }
+
+    func taskDateSheetDismissedByUser() {
+        guard let request = taskDateSheet else { return }
+        dismissTaskDateSheet(request)
+        try? request.context.emit(name: "dismiss", values: [:])
+    }
+
     @discardableResult
     public func presentPageShare(_ payload: LGPageSharePayload) -> Bool {
         return presentShareSheet(
@@ -134,6 +164,11 @@ public final class LGPlatformPresentationCoordinator {
     #endif
 }
 
+#if os(iOS)
+extension EnvironmentValues {
+    @Entry var lgPlatformPresentation: LGPlatformPresentationCoordinator? = nil
+}
+#endif
 
 #if os(iOS)
 private struct LGSheetSurface: ViewModifier {
@@ -147,6 +182,13 @@ private struct LGSheetSurface: ViewModifier {
             .background(background.ignoresSafeArea())
             .presentationBackground(background)
             .tint(LogseqThemePolicy.accent)
+    }
+}
+
+private extension View {
+    func lgCalendarSheet() -> some View {
+        modifier(LGSheetSurface())
+            .presentationDetents([.height(460)])
     }
 }
 
@@ -217,18 +259,30 @@ struct LGPlatformPresentationHost: ViewModifier {
                 importPhotos(items)
             }
             #endif
-            .alert(deletionTitle, isPresented: deletionBinding) {
-                Button("Delete", role: .destructive) {
-                    confirmOutlinerDelete()
-                    coordinator.dismissDeletion()
-                }
-                Button("Cancel", role: .cancel) {
-                    coordinator.dismissDeletion()
-                }
-            } message: {
-                Text("This deletes the block and all of its children. Pages use Recycle instead.")
+            .background {
+                Color.clear
+                    .alert(deletionTitle, isPresented: deletionBinding) {
+                        Button("Delete", role: .destructive) {
+                            confirmOutlinerDelete()
+                            coordinator.dismissDeletion()
+                        }
+                        Button("Cancel", role: .cancel) {
+                            coordinator.dismissDeletion()
+                        }
+                    } message: {
+                        Text("This deletes the block and all of its children. Pages use Recycle instead.")
+                    }
+                    .tint(.primary)
             }
             #if os(iOS)
+            .environment(\.lgPlatformPresentation, coordinator)
+            .onChange(of: coordinator.journalCalendarPresented || coordinator.graphDownloadProgress != nil
+                      || coordinator.taskDateSheet != nil || coordinator.attachmentService != nil
+                      || coordinator.shortcutCameraGraph != nil
+                      || !coordinator.pendingDeletionBlockIDs.isEmpty,
+                      initial: true) { _, open in
+                LogseqCrashReporting.presentation(.platform, open: open)
+            }
             .sheet(item: Binding(
                 get: { coordinator.graphDownloadProgress },
                 set: { _ in }
@@ -246,8 +300,19 @@ struct LGPlatformPresentationHost: ViewModifier {
                         catch { logger.error("Could not open journal: \(error.localizedDescription)") }
                     }
                 }
-                .modifier(LGSheetSurface())
-                .presentationDetents([.height(460)])
+                .lgCalendarSheet()
+            }
+            .fullScreenCover(item: $coordinator.shortcutCameraGraph) { graph in
+                LGJournalShortcutCamera(graph: graph)
+            }
+            .sheet(item: Binding(
+                get: { coordinator.taskDateSheet },
+                set: { if $0 == nil { coordinator.taskDateSheetDismissedByUser() } }
+            )) { request in
+                LGTaskDateSheet(request: request)
+                    .modifier(LGSheetSurface())
+                    .presentationDetents([.custom(LGTaskDateSheetDetent.self)])
+                    .presentationContentInteraction(.scrolls)
             }
             .sheet(isPresented: mediaPanelBinding) {
                 let request = coordinator.attachmentRequest
@@ -267,8 +332,17 @@ struct LGPlatformPresentationHost: ViewModifier {
                 .presentationDragIndicator(.hidden)
                 .presentationCornerRadius(32)
             }
+            .sheet(isPresented: presentationBinding(for: .quickPhotos)) {
+                LGQuickPhotoPicker { data, fileExtension in
+                    try await importPhoto(data, fileExtension: fileExtension, targetBlockID: request.targetBlockID)
+                    coordinator.completeAttachment(requestID: request.id)
+                }
+                .id(request.id)
+                .modifier(LGSheetSurface())
+                .presentationDetents([.height(164)])
+                .presentationDragIndicator(.hidden)
+            }
             .sheet(isPresented: presentationBinding(for: .audio)) {
-                let request = coordinator.attachmentRequest
                 AudioRecorderSheet(
                     targetBlockID: request.targetBlockID
                 ) { asset, targetBlockID, transcript in
@@ -278,6 +352,7 @@ struct LGPlatformPresentationHost: ViewModifier {
                     ), targetBlockID: targetBlockID, transcript: transcript)
                     coordinator.completeAttachment(requestID: request.id)
                 }
+                .id(request.id)
                 .modifier(LGSheetSurface())
             }
             #endif
@@ -352,19 +427,20 @@ struct LGPlatformPresentationHost: ViewModifier {
         Task {
             for item in items {
                 do {
-                    guard let data = try await item.loadTransferable(type: Data.self) else { continue }
-                    let fileExtension = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
-                    let title = "Photo-\(UUID().uuidString).\(fileExtension)"
-                    try addImportedAsset(
-                        try await LGAssetImporter.persist(data: data, title: title),
-                        targetBlockID: request.targetBlockID
-                    )
+                    let (data, fileExtension) = try await item.loadImageForAttachment()
+                    try await importPhoto(data, fileExtension: fileExtension, targetBlockID: request.targetBlockID)
                 } catch {
                     logger.error("Photo import failed: \(String(describing: error))")
                 }
             }
             if closeWhenFinished { coordinator.completeAttachment(requestID: request.id) }
         }
+    }
+
+    private func importPhoto(_ data: Data, fileExtension: String, targetBlockID: String?) async throws {
+        let title = "Photo-\(UUID().uuidString).\(fileExtension)"
+        let asset = try await LGAssetImporter.persist(data: data, title: title)
+        try addImportedAsset(asset, targetBlockID: targetBlockID)
     }
 
     #if os(iOS)

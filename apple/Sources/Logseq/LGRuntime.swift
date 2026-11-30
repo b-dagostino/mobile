@@ -70,14 +70,9 @@ public enum LGRuntimeError: Error, Equatable {
 @MainActor
 public final class LGRuntime {
     public let renderer: LGRenderer
-    public private(set) var lastError: String? {
-        didSet {
-            if let lastError, lastError != oldValue {
-                LogseqRuntimeLog.shared.append(level: .error, source: .ui, message: lastError)
-            }
-        }
-    }
+    public private(set) var lastError: String?
     public private(set) var isStarted = false
+    var didSaveOutlinerEditing: (() -> Void)?
 
     @ObservationIgnored
     private let native: any LGNativeCalling
@@ -171,15 +166,20 @@ public final class LGRuntime {
         #if os(iOS)
         LogseqCrashReporting.runtime(.started)
         #endif
-        while !pendingCoreResponses.isEmpty {
-            let response = pendingCoreResponses.removeFirst()
-            try applyCoreResponse(response, synchronously: true)
-        }
         while !pendingHostUpdates.isEmpty {
             let update = pendingHostUpdates.removeFirst()
             try apply(native.applyHostUpdate(kind: update.kind, payload: update.payload))
         }
+        while !pendingCoreResponses.isEmpty {
+            let response = pendingCoreResponses.removeFirst()
+            try applyCoreResponse(response, synchronously: true)
+        }
         scheduleEffectDrain()
+    }
+
+    private func reportRuntimeError(_ message: String) {
+        lastError = message
+        LogseqRuntimeLog.shared.append(level: .error, source: .ui, message: message)
     }
 
     public func stop() {
@@ -190,7 +190,7 @@ public final class LGRuntime {
         do {
             try apply(native.dispose())
         } catch {
-            lastError = String(describing: error)
+            reportRuntimeError(String(describing: error))
             #if DEBUG
             print("Logseq renderer event failed: \(lastError ?? "unknown error")")
             #endif
@@ -295,6 +295,11 @@ public final class LGRuntime {
         enqueueNative(.hostUpdate(kind, payload))
     }
 
+    func waitForQueuedPatches() async {
+        await nativeTail?.value
+        await patchTail?.value
+    }
+
     private func receive(_ event: LGRendererEvent) {
         LGInteractionDiagnostics.event("ui.event", "kind=\(event.kind) node=\(event.nodeID) extension=\(event.extensionName ?? "") first=\(event.first ?? -1) last=\(event.last ?? -1)")
         let operation: LGNativeOperation
@@ -329,7 +334,7 @@ public final class LGRuntime {
             guard let identifier = event.extensionIdentifier,
                   let name = event.extensionName,
                   let values = event.extensionValues else {
-                lastError = "Invalid LG extension event"
+                reportRuntimeError("Invalid LG extension event")
                 return
             }
             let text = Self.extensionString(values, name: "title")
@@ -344,11 +349,28 @@ public final class LGRuntime {
                 ?? Self.extensionInt(values, name: "selection-length")
                 ?? Self.extensionInt(values, name: "count")
                 ?? Self.extensionInt(values, name: "width")
+                ?? Self.extensionInt(values, name: "index")
                 ?? Self.extensionPlacement(values)
                 ?? (identifier == "outliner-block-row" && name == "edit" ? -1 : 0)
             operation = .extensionEvent(event.nodeID, identifier, name, text, value)
         }
 
+        #if os(iOS)
+        if event.kind == .appear,
+           renderer.backend.styleClass(of: event.nodeID) == "graph-delete-presentation-gate" {
+            // Let UIKit finish its context menu transition. Keep this UI event
+            // independent from network work in the effect drain.
+            let epoch = patchApplyEpoch
+            Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                guard let self, self.patchApplyEpoch == epoch,
+                      self.renderer.backend.styleClass(of: event.nodeID) == "graph-delete-presentation-gate" else { return }
+                self.enqueueNative(operation)
+                self.scheduleEffectDrain()
+            }
+            return
+        }
+        #endif
         enqueueNative(operation)
         scheduleEffectDrain()
     }
@@ -489,13 +511,21 @@ public final class LGRuntime {
                     effect = try JSONDecoder().decode(LGEffect.self, from: data)
                 }
             } catch {
-                lastError = "Invalid LG effect: \(String(describing: error))"
+                reportRuntimeError("Invalid LG effect: \(String(describing: error))")
                 return
             }
 
             Self.log.notice("effect start id=\(effect.id, privacy: .public) kind=\(effect.kind, privacy: .public)")
             LGInteractionDiagnostics.event("effect.start", "id=\(effect.id) kind=\(effect.kind)")
+            #if os(iOS)
+            let keyboardDismissal = effect.kind == "outliner-toolbar" && effect.text == "hideKeyboard"
+                ? OutlinerInlineEditor.prepareForKeyboardDismissal() : nil
+            #endif
             let resolution = await effectExecutor.execute(effect)
+            #if os(iOS)
+            if resolution.succeeded, epoch == patchApplyEpoch { await keyboardDismissal?.dismiss() }
+            else { keyboardDismissal?.cancel() }
+            #endif
             LGInteractionDiagnostics.event("effect.end", "id=\(effect.id) kind=\(effect.kind) success=\(resolution.succeeded)")
             guard epoch == patchApplyEpoch else { return }
             Self.log.notice("effect resolved id=\(effect.id, privacy: .public) kind=\(effect.kind, privacy: .public) succeeded=\(resolution.succeeded, privacy: .public)")
@@ -522,6 +552,9 @@ public final class LGRuntime {
             if resolution.succeeded && (effect.kind == "send-asset" || effect.kind == "send-capture" || effect.kind == "send-task" || effect.kind == "send-tagged") {
                 // A send may finish while backgrounded; do not restore already submitted drafts.
                 _ = await enqueueNative(.hostUpdate("save-ui-session", "null")).value
+            }
+            if resolution.succeeded && effect.kind == "save-outliner-editing" {
+                didSaveOutlinerEditing?()
             }
             lastError = resolution.succeeded ? nil : resolution.message
         }
@@ -586,7 +619,7 @@ public final class LGRuntime {
                 LGInteractionDiagnostics.event("patch.apply", "generation=\(decoded.generation) bytes=\(patch.utf8.count) ms=\(Int((ProcessInfo.processInfo.systemUptime - started) * 1_000))")
             } catch {
                 guard epoch == self.patchApplyEpoch else { return }
-                self.lastError = String(describing: error)
+                self.reportRuntimeError(String(describing: error))
                 Self.log.error("renderer apply failed: \(self.lastError ?? "unknown", privacy: .public)")
             }
         }

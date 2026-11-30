@@ -47,6 +47,12 @@ public final class LogseqCore {
         )
     }
 
+    public func warmUp() {
+        #if LOGSEQ_CORE
+        _ = LogseqCoreExecutor.shared
+        #endif
+    }
+
     public func initialize() {
         #if LOGSEQ_CORE
         _ = invokeCore { "" }
@@ -87,7 +93,7 @@ public final class LogseqCore {
               let requestJSON = String(data: data, encoding: .utf8) else {
             return ""
         }
-        var maintenance = request.params.action == "maintainSearchIndex"
+        var maintenance = request.params.action == "maintainSearchIndex" || request.params.action == "widgetSnapshot"
         if request.params.action == "executeEffect", let payload = request.params.payload,
            let effect = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] {
             maintenance = effect["kind"] as? String == "maintain-search-index"
@@ -397,6 +403,8 @@ private struct AddAssetPayload: Encodable {
     let assetChecksum: String
     let localPath: String
     let targetBlockId: String?
+    let imageDimensions: LogseqImageDimensions?
+    var graphId: String? = nil
 }
 
 private struct ImportSnapshotPayload: Encodable {
@@ -439,7 +447,9 @@ private struct CreateSyncGraphPayload: Encodable {
     public private(set) var syncError: LogseqCoreError? {
         didSet {
             if let syncError, syncError != oldValue {
-                LogseqRuntimeLog.shared.append(level: .error, source: .core, message: syncError.message)
+                let offline = syncError.code == pendingSyncNetworkUnavailable ||
+                    pendingSyncErrorIsOffline(syncError.message)
+                LogseqRuntimeLog.shared.append(level: offline ? .info : .error, source: .core, message: syncError.message)
             }
         }
     }
@@ -532,7 +542,8 @@ private struct CreateSyncGraphPayload: Encodable {
     public func applyLaunchResponse(
         _ responseJSON: String,
         actionName: String,
-        databasePath: String
+        databasePath: String,
+        loadSidebar: Bool = true
     ) {
         openedDatabasePath = databasePath
         apply(responseJSON: responseJSON, actionName: actionName)
@@ -544,10 +555,20 @@ private struct CreateSyncGraphPayload: Encodable {
             // The first snapshot after openGraph ships an empty sidebar so
             // it stays off the launch critical path; fetch it right after
             // the journal renders.
-            Task { [weak self] in
-                await self?.dispatchRawAndWait("loadSidebar")
+            if loadSidebar {
+                Task { [weak self] in
+                    await self?.loadLaunchSidebar(graphID: graphID)
+                }
             }
         }
+    }
+
+    public func loadLaunchSidebar(graphID: String) async {
+        guard snapshot.selectedGraphId == graphID else { return }
+        await performAsyncAndWait(
+            LogseqRPCRequest(method: "dispatch", params: LogseqRPCParams(action: "loadSidebar")),
+            shouldApply: { self.snapshot.selectedGraphId == graphID }
+        )
     }
 
     public func resetToCatalog(applyResponse: Bool = true) async {
@@ -858,7 +879,7 @@ private struct CreateSyncGraphPayload: Encodable {
                                     }
                                 }
                             } catch {
-                                uploads.close(error.localizedDescription)
+                                uploads.close(pendingSyncConnectionError(error) ?? error.localizedDescription)
                                 continuation.finish(throwing: error)
                             }
                         }
@@ -903,11 +924,12 @@ private struct CreateSyncGraphPayload: Encodable {
             // A cancelled URLSession transport still needs recovery while its owning task is active.
             let cancelled = Task.isCancelled
             let commands = await event(cancelled ? "cancelled" : "failed",
-                message: LogseqGraphWebSocketFailurePolicy.userFacingMessage(error))
+                message: cancelled ? nil : LogseqGraphWebSocketFailurePolicy.syncDriverMessage(error))
             graphEventsRetryDelayMilliseconds = commands.first(where: { $0.type == "retry" })?.delayMs ?? 0
             logger.info("Logseq sync transport ended domain=\(transportError.domain) code=\(transportError.code) closeCode=\(closeCode) ownerCancelled=\(cancelled) lifetimeSeconds=\(Int(Date().timeIntervalSince(startedAt))) retryMs=\(graphEventsRetryDelayMilliseconds)")
             if !cancelled {
-                syncError = LogseqCoreError(code: "websocket_connection_failed",
+                let code = pendingSyncConnectionError(error) ?? "websocket_connection_failed"
+                syncError = LogseqCoreError(code: code,
                     message: LogseqGraphWebSocketFailurePolicy.userFacingMessage(error))
             }
             lastError = nil
@@ -938,6 +960,10 @@ private struct CreateSyncGraphPayload: Encodable {
             ),
             shouldApply: shouldApply
         )
+    }
+
+    public func updateAccessToken(_ token: String) async {
+        await dispatchRawAndWait("setAccessToken", payload: token)
     }
 
     private func dispatchRawAndWait(_ action: String, payload: String? = nil) async {
@@ -996,13 +1022,28 @@ private struct CreateSyncGraphPayload: Encodable {
         return true
     }
 
+    public func setWidgetTaskStatus(
+        graphId: String,
+        uuid: String,
+        expectedStatusUuid: String,
+        statusUuid: String
+    ) async -> Bool {
+        lastError = nil
+        await dispatchEncodedAndWait("setWidgetTaskStatus", [
+            "graphId": graphId, "uuid": uuid, "expectedStatusUuid": expectedStatusUuid, "statusUuid": statusUuid
+        ])
+        return lastError == nil
+    }
+
     public func captureSharedAsset(
         id: String,
         title: String,
         assetType: String,
         assetSize: Int,
         assetChecksum: String,
-        localPath: String
+        localPath: String,
+        imageDimensions: LogseqImageDimensions? = nil,
+        graphID: String? = nil
     ) async -> Bool {
         lastError = nil
         await dispatchEncodedAndWait(
@@ -1015,7 +1056,9 @@ private struct CreateSyncGraphPayload: Encodable {
                 assetSize: assetSize,
                 assetChecksum: assetChecksum,
                 localPath: localPath,
-                targetBlockId: nil
+                targetBlockId: nil,
+                imageDimensions: imageDimensions,
+                graphId: graphID
             )
         )
         guard lastError == nil else { return false }
@@ -1070,7 +1113,7 @@ private struct CreateSyncGraphPayload: Encodable {
             await performAsyncAndWait(
                 LogseqRPCRequest(
                     method: "dispatch",
-                    params: LogseqRPCParams(action: "beginPendingSync")
+                    params: LogseqRPCParams(action: "beginPendingSync", projection: "patch")
                 )
             )
             var pending = snapshot.pendingSyncRequest
@@ -1155,7 +1198,7 @@ private struct CreateSyncGraphPayload: Encodable {
         do {
             let params = request.params
             let projectedRequest = LogseqRPCRequest(method: request.method, params: LogseqRPCParams(
-                action: params.action, payload: params.payload, path: params.path, projection: "snapshot"
+                action: params.action, payload: params.payload, path: params.path, projection: params.projection ?? "snapshot"
             ))
             let requestData = try JSONEncoder().encode(projectedRequest)
             guard let requestJSON = String(data: requestData, encoding: .utf8) else {
@@ -1236,7 +1279,11 @@ private struct CreateSyncGraphPayload: Encodable {
                 logger.info(
                     "Core action applied: \(actionName), revision: \(result.revision), blocks: \(result.blocks.count), graph: \(result.graphName ?? "none")"
                 )
-                snapshot = result
+                if result.isPendingSyncPatch {
+                    snapshot.applyPendingSyncPatch(result)
+                } else {
+                    snapshot = result
+                }
                 lastError = nil
                 if actionName == "openGraph" {
                     debugDatabaseRoute = "graph:\(result.selectedGraphId ?? "unknown")"
@@ -1291,7 +1338,7 @@ private struct CreateSyncGraphPayload: Encodable {
             return .interaction
         case "open", "configure", "refresh", "refreshGraphCatalog", "createSyncGraph", "openGraph",
              "importSnapshot", "startWebSocket", "applySyncEvent", "stopWebSocket", "beginPendingSync",
-             "completePendingSync", "cancelPendingSync":
+             "completePendingSync", "cancelPendingSync", "loadSidebar":
             return .maintenance
         default:
             return .normal

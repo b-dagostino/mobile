@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
@@ -102,20 +103,28 @@ internal fun LogseqApp(runtime: LogseqRuntime) {
                     AndroidRuntimeLogs.errors.collect { LogseqDialogs.notifyError(it) }
                 }
             }
+            if (runtime.accountProfileOpen) AccountProfileSheet(
+                readProfile = runtime.authentication::readProfile,
+                updateProfile = { name, photo ->
+                    runtime.authentication.updateProfile(name, photo)
+                    runtime.refreshAccountProfileToken()
+                },
+                dismiss = runtime::closeAccountProfile,
+            )
             Scaffold { padding ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(padding)
-                        .consumeWindowInsets(padding)
-                        .logseqContentHostInsets()
-                        // Expose LUI accessibility-identifier testTags as
-                        // resource-ids so Maestro `id:` selectors resolve.
-                        .semantics { testTagsAsResourceId = true },
-                ) {
-                    val rootId = runtime.rootNodeId
-                    if (rootId != null) {
+                // Expose test tags as accessibility resource IDs for Maestro.
+                val host = Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }
+                val rootId = runtime.rootNodeId
+                val loading = runtime.isOpeningInitialWidgetBlock || runtime.isRestoringInitialGraph ||
+                    (rootId == null && runtime.startupError == null)
+                if (loading) {
+                    Box(host, contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.testTag("spinner.graph-loading"))
+                    }
+                } else if (rootId != null) {
+                    Box(host.padding(padding).consumeWindowInsets(padding).logseqContentHostInsets()) {
                         runtime.backend.Content(rootId)
+                        DeleteConfirmationDialog()
                     }
                 }
             }
@@ -129,7 +138,6 @@ internal fun LogseqApp(runtime: LogseqRuntime) {
                 )
             }
             AudioRecordingDialog(runtime.audioRecorder)
-            DeleteConfirmationDialog()
             JournalCalendarDialog()
             ImageGalleryHost()
             GraphProgressDialog(runtime.graphProgress)
@@ -151,6 +159,7 @@ private fun AudioRecordingDialog(recorder: com.logseq.logseq.AndroidAudioRecorde
     val scope = request.scope
     val locked = state.preparing || request.busy
     val transcriptScroll = rememberScrollState()
+    val error = request.error ?: state.error
 
     fun startRecording() {
         if (request.busy || state.hasRecording || state.preparing) return
@@ -197,6 +206,8 @@ private fun AudioRecordingDialog(recorder: com.logseq.logseq.AndroidAudioRecorde
                         Checkbox(
                             checked = request.transcriptionEnabled,
                             enabled = !locked,
+                            modifier = Modifier.testTag("toggle.audio.transcription")
+                                .semantics { testTagsAsResourceId = true },
                             onCheckedChange = {
                                 request.transcriptionEnabled = it
                                 preferences.edit { putBoolean("transcribe", it) }
@@ -224,13 +235,13 @@ private fun AudioRecordingDialog(recorder: com.logseq.logseq.AndroidAudioRecorde
                         }
                     }
                 }
-                if (request.transcriptionEnabled) {
+                if (request.transcriptionEnabled && (error == null || state.transcript.isNotBlank())) {
                     Column(modifier = Modifier.padding(top = 12.dp).height(180.dp).verticalScroll(transcriptScroll)) {
-                        if (state.preparing || state.preparingTranscription) {
+                        if (error == null && (state.preparing || state.preparingTranscription)) {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                             Text(stringResource(R.string.audio_preparing), modifier = Modifier.padding(top = 8.dp))
                         }
-                        if (state.transcript.isNotBlank() || (!state.preparing && !state.preparingTranscription)) {
+                        if (state.transcript.isNotBlank() || (state.recording && !state.preparingTranscription)) {
                             SelectionContainer {
                                 Text(state.transcript.ifBlank { stringResource(R.string.audio_listening) },
                                     modifier = Modifier.testTag("audio.transcript"))
@@ -238,7 +249,7 @@ private fun AudioRecordingDialog(recorder: com.logseq.logseq.AndroidAudioRecorde
                         }
                     }
                 }
-                (request.error ?: state.error)?.let {
+                error?.let {
                     Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
                 }
             }
@@ -290,6 +301,7 @@ private fun AudioRecordingDialog(recorder: com.logseq.logseq.AndroidAudioRecorde
 private fun DeleteConfirmationDialog() {
     val request = LogseqDialogs.deleteConfirmation ?: return
     AlertDialog(
+        modifier = androidx.compose.ui.Modifier.semantics { testTagsAsResourceId = true },
         onDismissRequest = { request.result.complete(false) },
         title = { Text(if (request.multiple) "Delete blocks?" else "Delete block?") },
         text = {
@@ -303,7 +315,7 @@ private fun DeleteConfirmationDialog() {
         },
         confirmButton = {
             TextButton(
-                modifier = Modifier.testTag("button.confirm-delete"),
+                modifier = Modifier.testTag("button.outliner-delete.confirm"),
                 onClick = { request.result.complete(true) },
             ) { Text("Delete") }
         },

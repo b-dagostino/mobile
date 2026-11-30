@@ -3,7 +3,6 @@ import SwiftUI
 import LogseqModel
 import LUIAppleBackend
 #if os(iOS)
-import UniformTypeIdentifiers
 import UIKit
 #endif
 
@@ -48,6 +47,7 @@ struct OutlinerRowPayload: Decodable, Equatable {
         }
     }
     let uuid: String
+    let scrollAnchorID: String?
     let embedSourceUuid: String?
     let title: String
     let markup: [LogseqMarkupNode]
@@ -56,11 +56,27 @@ struct OutlinerRowPayload: Decodable, Equatable {
     let collapsed: Bool
     let isAsset: Bool
     let assetType: String
+    let imageDimensions: LGImageDimensions?
     let localPath: String
     let youtubeURL: String
     let completed: Bool
     let selected: Bool
+    let selectionMode: Bool?
+    let selectionMember: Bool?
+    let isTask: Bool?
+    let menuLabels: [String: String]?
+    struct ReactionChoice: Decodable, Equatable {
+        let id: String
+        let emoji: String
+        let name: String
+        let selected: Bool
+    }
+    let discussionsAvailable: Bool?
+    let reactionChoices: [ReactionChoice]?
+    let isComment: Bool?
     let editing: Bool?
+    let allowsDrag: Bool?
+    let trailingInset: CGFloat?
     let hasCustomContent: Bool?
     let opensAsPage: Bool
     let nodeIcon: NodeIconPayload?
@@ -75,7 +91,175 @@ struct OutlinerRowPayload: Decodable, Equatable {
     let canRemoveTags: Bool?
     let removeTagTitle: String?
     let pdfAnnotation: PDFReference?
+    /// Translated in the shared catalog. Older payloads fall back to the English source.
+    let openLabel: String?
+    let editLabel: String?
+    let collapseLabel: String?
+
+    var openAccessibilityLabel: String { openLabel ?? "Open block" }
+    var editAccessibilityLabel: String { editLabel ?? "Edit block " + title }
+    var collapseAccessibilityLabel: String {
+        collapseLabel ?? (collapsed ? "Expand block" : "Collapse block")
+    }
+
+    var disclosureGutter: CGFloat { hasChildren ? trailingInset ?? 0 : 0 }
 }
+
+#if os(iOS)
+@MainActor final class OutlinerBlockInteractions: NSObject, UIContextMenuInteractionDelegate, UIDragInteractionDelegate, UIDropInteractionDelegate {
+    struct DropTarget {
+        let id: String
+        let depth: Int
+        let showPlacement: (OutlinerDropPlacement?) -> Void
+        let drop: (OutlinerDropPlacement) -> Void
+    }
+
+    struct Configuration {
+        let menu: () -> UIMenu?
+        let dragID: String?
+        let beginDrag: () -> Void
+        let previewBackground: () -> UIColor
+        var dropTarget: DropTarget? = nil
+    }
+
+    private struct DragOrigin {
+        let id: String
+        let x: CGFloat
+    }
+
+    private lazy var dragInteraction = UIDragInteraction(delegate: self)
+
+    var configuration: Configuration? {
+        didSet {
+            let enabled = configuration?.dragID != nil
+            if dragInteraction.isEnabled != enabled { dragInteraction.isEnabled = enabled }
+        }
+    }
+
+    func install(on view: UIView) {
+        // UIKit can hand off from the context menu to drag when they share a view.
+        view.addInteraction(dragInteraction)
+        view.addInteraction(UIDropInteraction(delegate: self))
+        view.addInteraction(UIContextMenuInteraction(delegate: self))
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        guard let menu = configuration?.menu() else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        preview(for: interaction.view)
+    }
+
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                previewForDismissingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        preview(for: interaction.view)
+    }
+
+    private func preview(for view: UIView?) -> UITargetedPreview? {
+        guard let view, view.window != nil, !view.bounds.isEmpty else { return nil }
+        // Keep the entire bullet slot so the preview includes its leading gutter.
+        let parameters = UIPreviewParameters()
+        parameters.visiblePath = UIBezierPath(roundedRect: view.bounds, cornerRadius: 10)
+        if let background = configuration?.previewBackground() { parameters.backgroundColor = background }
+        return UITargetedPreview(view: view, parameters: parameters)
+    }
+
+    func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: any UIDragSession) -> [UIDragItem] {
+        guard let id = configuration?.dragID, let window = interaction.view?.window else { return [] }
+        session.localContext = DragOrigin(id: id, x: session.location(in: window).x)
+        return [UIDragItem(itemProvider: NSItemProvider(object: id as NSString))]
+    }
+
+    func dragInteraction(_ interaction: UIDragInteraction, sessionWillBegin session: any UIDragSession) {
+        // UIKit may request items while previewing the menu. Select only after lift.
+        configuration?.beginDrag()
+    }
+
+    private func origin(for session: any UIDropSession) -> DragOrigin? {
+        guard let target = configuration?.dropTarget,
+              let origin = session.localDragSession?.localContext as? DragOrigin,
+              origin.id != target.id else { return nil }
+        return origin
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: any UIDropSession) -> Bool {
+        origin(for: session) != nil
+    }
+
+    private func placement(for interaction: UIDropInteraction, session: any UIDropSession) -> OutlinerDropPlacement? {
+        guard let origin = origin(for: session), let target = configuration?.dropTarget,
+              let view = interaction.view, let window = view.window else { return nil }
+        let point = session.location(in: view)
+        return OutlinerDropZone.placement(startX: origin.x, dropX: session.location(in: window).x,
+            rowX: point.x, rowY: point.y, rowHeight: view.bounds.height, depth: target.depth)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: any UIDropSession) -> UIDropProposal {
+        let placement = placement(for: interaction, session: session)
+        configuration?.dropTarget?.showPlacement(placement)
+        return UIDropProposal(operation: placement == nil ? .cancel : .move)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, performDrop session: any UIDropSession) {
+        guard let placement = placement(for: interaction, session: session) else { return }
+        configuration?.dropTarget?.drop(placement)
+        configuration?.dropTarget?.showPlacement(nil)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit session: any UIDropSession) {
+        configuration?.dropTarget?.showPlacement(nil)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnd session: any UIDropSession) {
+        configuration?.dropTarget?.showPlacement(nil)
+    }
+}
+
+private struct OutlinerHostedBlockRow<Content: View>: UIViewControllerRepresentable {
+    let content: Content
+    let interactions: OutlinerBlockInteractions.Configuration
+    @Environment(\.self) private var environment
+
+    func makeCoordinator() -> OutlinerBlockInteractions { OutlinerBlockInteractions() }
+
+    func makeUIViewController(context: Context) -> UIHostingController<AnyView> {
+        let controller = UIHostingController(rootView: hostedContent)
+        controller.view.backgroundColor = .clear
+        controller.sizingOptions = .intrinsicContentSize
+        // The scroll view handles safe areas. Including them in a row's
+        // measured height changes its size as it moves under the chrome.
+        controller.safeAreaRegions = []
+        context.coordinator.install(on: controller.view)
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIHostingController<AnyView>, context: Context) {
+        controller.rootView = hostedContent
+        context.coordinator.configuration = interactions
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: UIHostingController<AnyView>, context: Context) -> CGSize? {
+        guard let width = proposal.width else { return nil }
+        return uiViewController.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
+    }
+
+    private var hostedContent: AnyView {
+        // Keep the row host's accessibility infrastructure while forwarding app settings.
+        AnyView(content
+            .environment(\.luiSemanticColors, environment.luiSemanticColors)
+            .environment(\.lgPropertyValue, environment.lgPropertyValue)
+            .environment(\.lgImagePreviews, environment.lgImagePreviews)
+            .environment(\.lgOpenPDF, environment.lgOpenPDF)
+            .environment(\.outlinerScrollRetention, environment.outlinerScrollRetention)
+            .environment(\.locale, environment.locale)
+            .environment(\.openURL, environment.openURL))
+    }
+}
+#endif
 
 @MainActor enum OutlinerRowExtension {
     private final class CachedPayload {
@@ -100,16 +284,17 @@ struct OutlinerRowPayload: Decodable, Equatable {
     }
 
     static let identifier = "outliner-block-row"
-    static let fingerprint = "lui-extension-v1|18:outliner-block-row|profiles:ios/swiftui|standard-children:1|children:|properties:7:payload:string:required:none|events:10:drag-start[4:uuid:string:required],10:long-press[4:uuid:string:required],10:remove-tag[4:uuid:string:required],10:set-status[4:uuid:string:required,5:count:int:required],12:set-priority[8:priority:string:required],4:drop[4:uuid:string:required,9:placement:string:required],4:edit[18:caret-utf16-offset:int:optional,4:uuid:string:required],8:collapse[4:uuid:string:required],9:open-node[4:uuid:string:required]"
+    static let fingerprint = "lui-extension-v1|18:outliner-block-row|profiles:android/kotlin,ios/swiftui|standard-children:1|children:|properties:7:payload:string:required:none|events:10:drag-start[4:uuid:string:required],10:long-press[4:uuid:string:required],10:remove-tag[4:uuid:string:required],10:set-status[4:uuid:string:required,5:count:int:required],11:menu-action[7:payload:string:required],12:set-priority[8:priority:string:required],16:toggle-selection[4:uuid:string:required],4:drop[4:uuid:string:required,9:placement:string:required],4:edit[18:caret-utf16-offset:int:optional,4:uuid:string:required],8:collapse[4:uuid:string:required],9:open-node[4:uuid:string:required]"
 
     static func register(in registry: LUIAppleExtensionRegistry, playback: LGYouTubePlaybackState) throws {
         let uuid = LUIExtensionEventField(name: "uuid", kind: .string, isRequired: true)
         try registry.register(LUIAppleExtension(identifier: identifier, fingerprint: fingerprint,
             acceptsStandardChildren: true,
             properties: [.init(name: "payload", kind: .string, isRequired: true)],
-            events: ["open-node", "remove-tag", "collapse", "long-press", "drag-start"].map {
+            events: ["open-node", "remove-tag", "collapse", "long-press", "drag-start", "toggle-selection"].map {
                 LUIExtensionEvent(name: $0, fields: [uuid])
             } + [.init(name: "edit", fields: [uuid, .init(name: "caret-utf16-offset", kind: .int, isRequired: false)]),
+                 .init(name: "menu-action", fields: [.init(name: "payload", kind: .string, isRequired: true)]),
                  .init(name: "drop", fields: [uuid, .init(name: "placement", kind: .string, isRequired: true)]),
                  .init(name: "set-status", fields: [uuid, .init(name: "count", kind: .int, isRequired: true)]),
                  .init(name: "set-priority", fields: [.init(name: "priority", kind: .string, isRequired: true)])]
@@ -127,11 +312,14 @@ struct OutlinerRowPayload: Decodable, Equatable {
     let context: LUIAppleExtensionViewContext
     let row: OutlinerRowPayload
     let playback: LGYouTubePlaybackState
-    @State private var dropGeometry = OutlinerRowDropGeometry()
+    @State private var dropPlacement: OutlinerDropPlacement?
     @State private var titleWidth: CGFloat = 0
     @Environment(\.luiSemanticColors) private var semanticColors
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.logseqDarkTheme) private var darkTheme
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.lgPropertyValue) private var propertyValue
     @Environment(\.lgOpenPDFAnnotation) private var openPDFAnnotation
 
     private var bulletForeground: Color {
@@ -146,48 +334,198 @@ struct OutlinerRowPayload: Decodable, Equatable {
         row.hasCustomContent ?? !context.childIDs.isEmpty
     }
 
+    private var selectionBackground: some View {
+        let accent = semanticColors["link"] ?? LogseqThemePolicy.linkColor(isDark: colorScheme == .dark)
+        return RoundedRectangle(cornerRadius: 10)
+            .fill(accent.opacity(row.selected ? 0.24 : 0))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: row.selected)
+    }
+
     @ViewBuilder var body: some View {
         #if os(iOS)
         if !(row.editing ?? !context.childIDs.isEmpty) {
-            content
-                .overlay { OutlinerDropIndicator(placement: dropGeometry.placement, depth: row.depth) }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dropGeometry.height = $0 }
+            let selectable = content(interactions: blockInteractions)
                 .contentShape(Rectangle())
-                .highPriorityGesture(LongPressGesture().onEnded { _ in emit("long-press") })
-                .onDrag { emit("drag-start"); return NSItemProvider(object: row.uuid as NSString) }
-                .onDrop(of: [UTType.plainText], delegate: OutlinerRowDropDelegate(geometry: dropGeometry, depth: row.depth) {
-                    emit("drop", extra: ["placement": .string($0.eventValue)])
-                    return true
-                })
-        } else { content }
+                .modifier(OutlinerSelectionSwipe { emit("toggle-selection") })
+                .accessibilityActions {
+                    if context.isUserInteractionEnabled {
+                        if row.discussionsAvailable == true, row.isComment != true {
+                            Button { emitMenuAction("comments") } label: { menuText("Add comment") }
+                        }
+                        if row.discussionsAvailable == true, !(row.reactionChoices ?? []).isEmpty {
+                            Button { emitMenuAction("reaction") } label: { menuText("Add reaction") }
+                        }
+                        if row.isTask == true {
+                            Button { emitMenuAction("scheduled") } label: { menuText("Scheduled") }
+                            Button { emitMenuAction("deadline") } label: { menuText("Deadline") }
+                        }
+                    }
+                }
+                .accessibilityAction(named: menuText(row.selectionMember == true ? "Unselect" : "Select")) {
+                    emit("toggle-selection")
+                }
+            if row.allowsDrag != false {
+                selectable
+                .overlay { OutlinerDropIndicator(placement: dropPlacement, depth: row.depth) }
+            } else {
+                selectable
+            }
+        } else { content() }
         #else
-        content
+        content()
         #endif
     }
 
-    @ViewBuilder private var content: some View {
+    #if os(iOS)
+    private func content(interactions: OutlinerBlockInteractions.Configuration? = nil) -> some View {
         Group {
-        #if os(iOS)
-        if !hasCustomContent && OutlinerTextRow.supports(row) {
-            OutlinerTextRow(row: row,
-                emit: { name, uuid, values in emit(name, uuid: uuid, extra: values) },
-                onOpenLink: { url in
-                    guard context.isUserInteractionEnabled else { return }
-                    if let link = OutlinerMarkupLink(url: url), case let .node(uuid) = link { emit("open-node", uuid: uuid) }
-                    else { openURL(url) }
-                })
-        } else { swiftUIContent }
-        #else
-        swiftUIContent
-        #endif
+            if !hasCustomContent && OutlinerTextRow.supports(row) {
+                OutlinerTextRow(row: row,
+                    emit: { name, uuid, values in emit(name, uuid: uuid, extra: values) },
+                    onOpenLink: { url in
+                        guard context.isUserInteractionEnabled else { return }
+                        if let link = OutlinerMarkupLink(url: url), case let .node(uuid) = link { emit("open-node", uuid: uuid) }
+                        else { openURL(url) }
+                    }, interactions: interactions)
+            } else if let interactions {
+                OutlinerHostedBlockRow(content: swiftUIContent, interactions: interactions)
+            } else {
+                swiftUIContent
+            }
         }
         .tint(semanticColors["link"] ?? LogseqThemePolicy.linkColor(isDark: colorScheme == .dark))
+        .padding(.trailing, row.hasChildren ? 0 : row.trailingInset ?? 0)
+        .background { selectionBackground }
     }
+    #else
+    private func content() -> some View {
+        swiftUIContent
+            .tint(semanticColors["link"] ?? LogseqThemePolicy.linkColor(isDark: colorScheme == .dark))
+            .padding(.trailing, row.hasChildren ? 0 : row.trailingInset ?? 0)
+            .background { selectionBackground }
+    }
+    #endif
+
+    #if os(iOS)
+    private var blockInteractions: OutlinerBlockInteractions.Configuration {
+        let dropTarget: OutlinerBlockInteractions.DropTarget? = context.isUserInteractionEnabled && row.allowsDrag != false
+            ? .init(id: row.uuid, depth: row.depth,
+                showPlacement: { dropPlacement = $0 },
+                drop: { emit("drop", extra: ["placement": .string($0.eventValue)]) })
+            : nil
+        return .init(
+            menu: { context.isUserInteractionEnabled ? blockMenu() : nil },
+            dragID: context.isUserInteractionEnabled && row.allowsDrag != false && !row.journalBullet ? row.uuid : nil,
+            beginDrag: { emit("drag-start") },
+            previewBackground: {
+                UIColor(LogseqThemePolicy.sheetBackground(isDark: colorScheme == .dark, darkTheme: darkTheme))
+            },
+            dropTarget: dropTarget
+        )
+    }
+
+    private func blockMenu() -> UIMenu {
+        var items: [UIMenuElement] = []
+        if row.discussionsAvailable == true, let choices = row.reactionChoices, !choices.isEmpty {
+            items.append(reactionPalette(choices))
+        }
+        var primary: [UIMenuElement] = [UIAction(title: menuTitle("Open block"), image: menuImage("arrow.up.right")) { _ in
+            emit("open-node", uuid: row.embedSourceUuid)
+        }]
+        if !propertyValue {
+            let selectionTitle = row.selectionMember == true ? "Unselect" : "Select"
+            primary.append(menuAction(selectionTitle, icon: "checkmark.circle", action: "select"))
+        }
+        if row.discussionsAvailable == true, row.isComment != true {
+            primary.append(menuAction("Add comment", icon: "bubble.left", action: "comments"))
+        }
+        items.append(UIMenu(options: .displayInline, children: primary))
+        if row.isTask == true {
+            var taskItems: [UIMenuElement] = [
+                menuAction("Scheduled", icon: "calendar", action: "scheduled"),
+                menuAction("Deadline", icon: "flag", action: "deadline")
+            ]
+            if !row.statuses.isEmpty {
+                let statuses = row.statuses.enumerated().map { index, status in
+                    UIAction(title: status.title, image: status.menuImage(in: semanticColors)) { _ in
+                        emit("set-status", extra: ["count": .int(index)])
+                    }
+                }
+                taskItems.append(UIMenu(title: menuTitle("Status"), image: menuImage("checkmark.circle"), children: statuses))
+            }
+            items.append(UIMenu(options: .displayInline, children: taskItems))
+        }
+        var clipboard = [menuAction("Copy", icon: "doc.on.doc", action: "copy")]
+        if !propertyValue { clipboard.append(menuAction("Cut", icon: "scissors", action: "cut")) }
+        clipboard.append(menuAction("Copy reference", icon: "r.square", action: "copyReference"))
+        clipboard.append(menuAction("Copy URL", icon: "link", action: "copyURL"))
+        items.append(UIMenu(options: .displayInline, children: clipboard))
+        items.append(UIMenu(title: menuTitle("Move"), image: menuImage("arrow.up.arrow.down"), children: [
+            menuAction("Move up", icon: "arrow.up", action: "moveUp"),
+            menuAction("Move down", icon: "arrow.down", action: "moveDown"),
+            menuAction("Outdent", icon: "arrow.left", action: "outdent"),
+            menuAction("Indent", icon: "arrow.right", action: "indent")
+        ]))
+        items.append(menuAction("Delete", icon: "trash", action: "delete", destructive: true))
+        return UIMenu(children: items)
+    }
+
+    private func reactionPalette(_ choices: [OutlinerRowPayload.ReactionChoice]) -> UIMenu {
+        let actions = choices.map { choice in
+            let action = UIAction(title: choice.name, image: menuEmoji(choice.emoji), state: choice.selected ? .on : .off) { _ in
+                emitMenuAction("reaction:" + choice.id)
+            }
+            if choice.selected {
+                action.selectedImage = menuEmoji(choice.emoji, selected: true)
+            }
+            return action
+        }
+        return UIMenu(options: [.displayInline, .displayAsPalette],
+                      children: actions + [menuAction("Add reaction", icon: "face.smiling", action: "reaction")])
+    }
+
+    private func menuEmoji(_ emoji: String, selected: Bool = false) -> UIImage {
+        let size = CGSize(width: 28, height: 28)
+        let glyph = emoji as NSString
+        let attributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 19)]
+        let textSize = glyph.size(withAttributes: attributes)
+        return UIGraphicsImageRenderer(size: size).image { _ in
+            if selected {
+                // Keep adjacent selection backgrounds apart inside the system palette cells.
+                UIColor.secondarySystemFill.resolvedColor(with: menuTraits).setFill()
+                let bounds = CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1)
+                UIBezierPath(roundedRect: bounds, cornerRadius: 7).fill()
+            }
+            glyph.draw(at: CGPoint(x: (size.width - textSize.width) / 2, y: (size.height - textSize.height) / 2),
+                       withAttributes: attributes)
+        }.withRenderingMode(.alwaysOriginal)
+    }
+
+    private func menuTitle(_ key: String) -> String { row.menuLabels?[key] ?? key }
+    private func menuText(_ key: String) -> Text { Text(verbatim: menuTitle(key)) }
+
+    private var menuTraits: UITraitCollection {
+        UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
+    }
+
+    private func menuImage(_ name: String, tint: UIColor = .label) -> UIImage? {
+        UIImage(systemName: name)?.withTintColor(tint.resolvedColor(with: menuTraits), renderingMode: .alwaysOriginal)
+    }
+
+    private func menuAction(_ title: String, icon: String, action: String, destructive: Bool = false) -> UIAction {
+        UIAction(title: menuTitle(title), image: menuImage(icon, tint: destructive ? .systemRed : .label),
+                 attributes: destructive ? .destructive : []) { _ in emitMenuAction(action) }
+    }
+
+    private func emitMenuAction(_ action: String) {
+        emit("menu-action", extra: ["payload": .string(action)])
+    }
+    #endif
 
     private var swiftUIContent: some View {
         HStack(alignment: .top, spacing: 0) {
             Color.clear.frame(width: CGFloat(max(0, row.depth)) * 22, height: 1)
-            Group {
+            let bullet = Group {
                 if row.journalBullet {
                     IconImage(name: row.collapsed && row.hasChildren ? "outliner_bullet_closed" : "outliner_bullet", size: 24).frame(height: 24)
                         .foregroundStyle(bulletForeground)
@@ -205,10 +543,11 @@ struct OutlinerRowPayload: Decodable, Equatable {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(bulletForeground)
-                    .accessibilityLabel("Open block")
+                    .accessibilityLabel(row.openAccessibilityLabel)
                     .accessibilityIdentifier("button.outliner.zoom." + row.uuid + "." + row.title)
                 }
             }
+            bullet
             .simultaneousGesture(LongPressGesture().onEnded { _ in
                 if row.editing == true { emit("long-press") }
             })
@@ -272,18 +611,25 @@ struct OutlinerRowPayload: Decodable, Equatable {
                 if hasCustomContent, let editor = context.childIDs.first {
                     context.content(for: editor)
                         .font(row.markup.contains { $0.type == .codeBlock } ? .caption : .body)
+                        #if os(iOS)
+                        .environment(\.outlinerAnchorID, row.scrollAnchorID ?? row.uuid)
+                        #endif
                 } else if row.isAsset {
                     LGAssetPreview(uuid: row.uuid, title: row.title, assetType: row.assetType, localPath: row.localPath,
-                        allowsInteraction: { context.isUserInteractionEnabled })
+                        imageDimensions: row.imageDimensions,
+                        allowsInteraction: { context.isUserInteractionEnabled },
+                        selectBlock: row.selectionMode == true ? { emit("toggle-selection") } : nil,
+                        selectionLabel: row.selectionMode == true ? row.editAccessibilityLabel : nil)
                 } else {
                     title
                         .accessibilityIdentifier("outliner.block-action." + row.uuid)
-                        .accessibilityLabel("Edit block " + row.title)
+                        .accessibilityLabel(row.editAccessibilityLabel)
                         .contentShape(Rectangle())
                         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { titleWidth = $0 }
                         .onTapGesture(coordinateSpace: .local) { point in
                             #if os(iOS)
-                            if !row.opensAsPage && !OutlinerRichMarkupPolicy.containsRich(row.markup) {
+                            if row.selectionMode == true { emit("toggle-selection") }
+                            else if !row.opensAsPage && !OutlinerRichMarkupPolicy.containsRich(row.markup) {
                                 emit("edit", extra: ["caret-utf16-offset": .int(OutlinerTapCaret.offset(
                                     at: point, width: titleWidth, title: row.title, nodes: row.markup))])
                             } else { emit(row.opensAsPage ? "open-node" : "edit") }
@@ -313,40 +659,43 @@ struct OutlinerRowPayload: Decodable, Equatable {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            #if os(iOS)
+            .background(OutlinerScrollAnchorMarker(blockID: row.uuid, anchorID: row.scrollAnchorID ?? row.uuid))
+            #endif
             if row.hasChildren {
-                Color.clear.frame(width: 44, height: 24)
+                let hitSize = OutlinerLayoutMetrics.disclosureHitSize
+                let hitWidth = hitSize + row.disclosureGutter
+                Color.clear.frame(width: hitWidth, height: OutlinerLayoutMetrics.titleLineHeight)
                     .overlay(alignment: .topTrailing) {
                         Button { emit("collapse") } label: {
                             HStack(spacing: 0) {
                                 Spacer(minLength: 0)
                                 Image(systemName: row.collapsed ? "arrowtriangle.right.fill" : "arrowtriangle.down.fill")
                                     .font(.system(size: 10)).foregroundStyle(.secondary)
-                                Color.clear.frame(width: 6)
+                                Color.clear.frame(width: OutlinerLayoutMetrics.disclosureGlyphInset + row.disclosureGutter)
                             }
-                            .frame(width: 44, height: 44)
+                            .frame(width: hitWidth, height: hitSize)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .offset(y: -10)
-                        .accessibilityLabel(row.collapsed ? "Expand block" : "Collapse block")
+                        .accessibilityLabel(row.collapseAccessibilityLabel)
                         .accessibilityIdentifier("button.outliner.collapse." + row.uuid)
                     }
             }
         }
         .font(.body)
-        .padding(.vertical, 2)
+        .padding(.vertical, OutlinerLayoutMetrics.rowVerticalPadding)
         .background { OutlinerIndentGuides(row: row) }
-        .background(row.selected ? Color.accentColor.opacity(0.12) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var title: some View {
         OutlinerMixedRichMarkupContent(nodes: row.markup, fallback: row.title,
             youtubePlaybackStarts: playback.starts,
             onSeekYouTube: { playback.starts[$0] = $1 },
-            allowsLinkInteraction: { context.isUserInteractionEnabled },
+            allowsLinkInteraction: { context.isUserInteractionEnabled && row.selectionMode != true },
             onOpenMarkupLink: { link in if case let .node(uuid) = link { emit("open-node", uuid: uuid) } },
-            onEdit: { emit(row.opensAsPage ? "open-node" : "edit") })
+            onEdit: { emit(row.selectionMode == true ? "toggle-selection" : row.opensAsPage ? "open-node" : "edit") })
             .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
             .strikethrough(row.completed)
             .foregroundStyle(row.completed ? .secondary : .primary)
@@ -365,7 +714,7 @@ struct OutlinerRowPayload: Decodable, Equatable {
     private func emit(_ name: String, uuid: String? = nil, extra: [String: LUIExtensionValue] = [:]) {
         guard context.isUserInteractionEnabled else { return }
         var values = extra
-        if name != "set-priority" { values["uuid"] = .string(uuid ?? row.uuid) }
+        if name != "set-priority" && name != "menu-action" { values["uuid"] = .string(uuid ?? row.uuid) }
         do { try context.emit(name: name, values: values) }
         catch { LogseqRuntimeLog.shared.append(level: .error, source: .ui, message: "Outliner interaction failed: \(error)") }
     }

@@ -80,6 +80,10 @@ type host_options =
   { configure_identity : (string -> unit) option
   ; storage : Datascript.storage option
   ; outliner_projection_limit : int option
+  ; show_journal_tasks : (unit -> bool) option
+  ; all_tasks_request : (unit -> Journal_task_dates.all_request) option
+  ; task_lookback : (unit -> Journal_task_dates.lookback) option
+  ; show_notifications : (unit -> bool) option
   ; open_graph : (string -> (unit, string) result) option
   ; close_graph : (string -> (unit, string) result) option
   ; import_snapshot : (string -> (unit, string) result) option
@@ -102,7 +106,7 @@ type host_options =
   ; graph_normalize_titles :
       (string -> string list -> string list * (string * string) list) option
   ; graph_search : (string -> Search.indexed_search_hit list) option
-  ; graph_search_page : (offset:int -> limit:int -> string -> Search_index.indexed_search_hit list * bool) option
+  ; graph_search_page : (?journal_day:int -> offset:int -> limit:int -> string -> Search_index.indexed_search_hit list * bool) option
   ; graph_maintain_search_index : (string -> bool) option
   ; graph_due_flashcards : (int -> Cards.due_card list) option
   ; graph_review_flashcard :
@@ -123,6 +127,7 @@ type host_options =
   ; encrypt_title : (string -> string -> (string, string) result) option
   ; import_asset_file : string -> string -> (string, string) result
   ; resolve_asset_path : string -> string
+  ; locate_asset_path : string -> string
   ; decrypt_asset : (string -> string -> (string, string) result) option
   ; encrypt_asset_file :
       (string -> string -> (string * int, string) result) option
@@ -161,6 +166,7 @@ type session_state =
   ; search_result_pages : Search.indexed_search_hit list list
   ; search_result_count : int
   ; search_query : string
+  ; search_journal_day : int option
   ; sync_transport : Sync_driver.t
   ; sync_connected : bool
   ; pending_sync : pending_sync option
@@ -184,7 +190,12 @@ type session =
   ; reference_cache : (string, Model.block list) Hashtbl.t
   ; reference_collapsed : (string option * string, bool) Hashtbl.t
   ; result_view_cache : Result_view.cache
+  ; discussion : (string * string) option ref
+  ; collaboration_inbox : (Datascript.db * string * Yojson.Basic.t list) option ref
   ; pdf_workspace : (string * string * Datascript.db) option ref
+  ; widget_snapshot : (string * Datascript.db * string) option ref
+  ; widget_random_sample : (string * int * int list) option ref
+  ; journal_tasks : Journal_task_dates.cache
   ; reference_generation : (string option * int option * int) option ref
   }
 
@@ -192,6 +203,10 @@ let default_options =
   { configure_identity = None;
     storage = None;
     outliner_projection_limit = None;
+    show_journal_tasks = None;
+    all_tasks_request = None;
+    task_lookback = None;
+    show_notifications = None;
     open_graph = None;
     close_graph = None;
     import_snapshot = None;
@@ -229,6 +244,7 @@ let default_options =
     encrypt_title = None;
     import_asset_file = (fun _ path -> Ok path);
     resolve_asset_path = (fun path -> path);
+    locate_asset_path = (fun path -> path);
     decrypt_asset = None;
     encrypt_asset_file = None;
     journal_page_id = None;
@@ -281,7 +297,7 @@ let record_accepted_server_t session accepted =
            | None -> accepted);
     }
 
-let create_session options =
+let create_session ?(journal_tasks = Journal_task_dates.create_cache ()) options =
   let options =
     {
       options with
@@ -308,8 +324,13 @@ let create_session options =
     reference_cache = Hashtbl.create 8;
     reference_collapsed = Hashtbl.create 32;
     result_view_cache = Result_view.create_cache ();
+    journal_tasks;
     reference_generation = ref None;
+    discussion = ref None;
+    collaboration_inbox = ref None;
     pdf_workspace = ref None;
+    widget_snapshot = ref None;
+    widget_random_sample = ref None;
     state =
       ref
         {
@@ -329,6 +350,7 @@ let create_session options =
           search_result_count = 0;
           search_has_more = false;
           search_query = "";
+          search_journal_day = None;
           sync_transport = Sync_driver.empty;
           sync_connected = false;
           pending_sync = None;

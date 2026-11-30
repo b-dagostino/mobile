@@ -25,12 +25,15 @@ let discard_value result =
   | Ok _ -> Ok ()
   | Error message -> Error message
 
-let host_options (database : Database.mobile_database) ring catalog =
+let host_options ?journal_tasks ?show_journal_tasks (database : Database.mobile_database) ring catalog =
   let graph = database.graph in
+  let visible_agenda () =
+    if Option.fold ~none:true ~some:(fun show -> show ()) show_journal_tasks then journal_tasks else None in
   {
     Rpc.default_options with
     Types.configure_identity = Some (Graph.configure_identity graph);
     outliner_projection_limit = Some 32;
+    show_journal_tasks;
     Types.load_graph_catalog =
       (match catalog with
        | Some catalog ->
@@ -61,7 +64,7 @@ let host_options (database : Database.mobile_database) ring catalog =
     model_for_graph =
       Some (fun graph_id -> Database.model_for_graph database graph_id);
     apply_sync_event =
-      Some (fun body -> Graph.apply_sync_event graph body);
+      Some (fun body -> Graph.apply_sync_event ?journal_tasks:(visible_agenda ()) graph body);
     sync_cursor = Some (fun () -> Graph.sync_cursor graph);
     graph_blocks = Some (fun () -> Graph.blocks graph);
     empty_journals = Some (fun () -> Graph.empty_journals graph);
@@ -86,7 +89,7 @@ let host_options (database : Database.mobile_database) ring catalog =
       Some (fun uuid titles -> Graph.normalize_titles graph uuid titles);
     graph_search = Some (fun query -> Graph.search graph query);
     graph_maintain_search_index = Some (Graph.maintain_search_index graph);
-    graph_search_page = Some (fun ~offset ~limit query -> Graph.search_page graph ~offset ~limit query);
+    graph_search_page = Some (Graph.search_page graph);
     graph_due_flashcards =
       Some (fun now -> Graph.due_flashcards graph now);
     graph_review_flashcard =
@@ -103,7 +106,7 @@ let host_options (database : Database.mobile_database) ring catalog =
     has_older_journals =
       Some (fun () -> Graph.has_older_journals graph);
     stage_operation =
-      Some (fun operation -> Graph.stage graph operation);
+      Some (fun operation -> Graph.stage ?journal_tasks:(visible_agenda ()) graph operation);
     prepare_operation =
       Some (fun operation -> Graph.prepare_sync graph operation);
     prepare_operations = Some (Graph.prepare_sync_batch graph);
@@ -129,6 +132,7 @@ let host_options (database : Database.mobile_database) ring catalog =
     import_asset_file = (fun uuid source_path -> Graph.import_asset_file graph uuid source_path);
     resolve_asset_path =
       (fun source_path -> Graph.resolve_asset_path graph source_path);
+    locate_asset_path = Graph.resolve_asset_path ~migrate:false graph;
     decrypt_asset = Some (fun graph_id bytes ->
       let ( let* ) = Result.bind in
       let* key = Keyring.graph_key ring graph_id in
@@ -142,7 +146,12 @@ let host_options (database : Database.mobile_database) ring catalog =
       Some (fun day -> Graph.journal_page_uuid graph day);
   }
 
-let create crypto_call =
+let create_rpc_session ?show_journal_tasks ?all_tasks_request ?task_lookback ?show_notifications database ring catalog =
+  let journal_tasks = Journal_task_dates.create_cache () in
+  let options = host_options ~journal_tasks ?show_journal_tasks database ring catalog in
+  Rpc.create_session ~journal_tasks {options with all_tasks_request; task_lookback; show_notifications}
+
+let create ?show_journal_tasks ?all_tasks_request ?task_lookback ?show_notifications crypto_call =
   let ring = Platform.create_keyring crypto_call Http.send in
   let graph =
     Graph.create
@@ -157,26 +166,95 @@ let create crypto_call =
       }
   in
   let database = Database.create graph in
-  let session = Rpc.create_session (host_options database ring None) in
+  let session = create_rpc_session ?show_journal_tasks ?all_tasks_request ?task_lookback ?show_notifications database ring None in
   session.Types.state :=
     { !(session.Types.state) with Types.sidebar_deferred = true };
   { database; keyring = ring; session = ref session }
+
+let shortcut_graphs catalog =
+  match Sqlite.restore_string catalog graph_catalog_address with
+  | Some body -> Api.graphs_from_graphs_body body
+  | None -> []
+
+let shortcut_action host action payload =
+  let module Wire = Rpc_wire in
+  Wire.action_response
+    (let ( let* ) = Result.bind in
+     let* fields = Wire.action_fields action (Option.value ~default:"" payload) in
+     let checked result = Wire.graph_workflow_result "capture_failed" result in
+     let* path = checked (Wire.required_string fields "catalogPath") in
+     if action = "shortcutGraphs" then
+       let graphs =
+         if not (Sys.file_exists path) then []
+         else
+           let catalog = Sqlite.open_session path in
+           Fun.protect ~finally:(fun () -> Sqlite.close catalog) (fun () -> shortcut_graphs catalog)
+       in
+       Ok (Wire.success (`List (List.filter_map (fun (graph : Api.api_graph) ->
+         if graph.ready then Some (`Assoc ["id", `String graph.id; "name", `String graph.name])
+         else None) graphs)))
+     else
+       let* graph_id = checked (Wire.required_string fields "graphId") in
+       let* token = checked (Wire.optional_string fields "token") in
+       let capture session =
+         let action = if action = "captureLocalShortcutPhoto" then "addAsset" else "captureShortcutText" in
+         Rpc.dispatch session action payload
+       in
+       match !(host.database.graph.current) with
+       | Some opened when opened.graph_id = graph_id ->
+         let creator = host.database.graph.creator in
+         let previous = !creator in
+         Option.iter (fun identity -> creator := Some identity) (Option.bind token Created_by.of_token);
+         Fun.protect ~finally:(fun () -> creator := previous) (fun () -> Ok (capture !(host.session)))
+       | _ ->
+         let* base_url = checked (Wire.required_string fields "baseUrl") in
+         let* active_path = checked (Wire.required_string fields "activePath") in
+         let* checkpoint_path = checked (Wire.required_string fields "checkpointPath") in
+         let* () = checked
+           (if List.for_all Sys.file_exists [path; active_path; checkpoint_path] then Ok ()
+            else Error "The selected graph is not downloaded") in
+         (* The foreground host may be editing or syncing another graph. *)
+         let database = Database.create (Graph.create host.database.graph.crypto) in
+         Fun.protect ~finally:(fun () -> Database.close database) (fun () ->
+           let catalog = Database.open_catalog database path in
+           let* graph = checked (Option.to_result ~none:"The selected graph is unavailable"
+             (List.find_opt (fun (graph : Api.api_graph) -> graph.id = graph_id && graph.ready)
+               (shortcut_graphs catalog))) in
+           let session = create_rpc_session database host.keyring (Some catalog) in
+           let dispatch action fields =
+             Rpc.dispatch session action (Some (Yojson.Basic.to_string (`Assoc fields))) in
+           ignore (dispatch "configure" ["baseUrl", `String base_url; "graphId", `String graph_id;
+             "token", `String (Option.value ~default:"" token)]);
+           let opened = dispatch "openGraph" ["graphId", `String graph_id; "activePath", `String active_path;
+             "checkpointPath", `String checkpoint_path; "isEncrypted", `Bool graph.e2ee] in
+           let response =
+             if Yojson.Basic.Util.member "ok" (Yojson.Basic.from_string opened) = `Bool true
+             then capture session else opened in
+           Ok response))
 
 let call (host : mobile_session) request =
   match Payload.database_open_path request with
   | Some path ->
     let catalog = Database.open_catalog host.database path in
-    let session =
-      Rpc.create_session
-        (host_options host.database host.keyring (Some catalog))
-    in
+    let options = Types.host !(host.session) in
+    let session = create_rpc_session ?show_journal_tasks:options.show_journal_tasks
+      ?all_tasks_request:options.all_tasks_request ?task_lookback:options.task_lookback
+      ?show_notifications:options.show_notifications host.database host.keyring (Some catalog) in
     session.Types.state :=
       { !(session.Types.state) with Types.sidebar_deferred = true };
     host.session := session;
     Rpc.call session snapshot_request
-  | None -> Rpc.call !(host.session) request
+  | None ->
+    let session = !(host.session) in
+    Rpc_wire.call (fun () -> Rpc.snapshot_visible session)
+      (fun action payload ->
+        match action with
+        | "shortcutGraphs" | "captureLocalShortcutText" | "captureLocalShortcutPhoto" ->
+          shortcut_action host action payload
+        | _ -> Rpc.dispatch session action payload)
+      request
 
-let start crypto_call =
-  let host = create crypto_call in
+let start ?show_journal_tasks ?all_tasks_request ?task_lookback ?show_notifications crypto_call =
+  let host = create ?show_journal_tasks ?all_tasks_request ?task_lookback ?show_notifications crypto_call in
   Callback.register "logseq_mobile_call" (fun request -> call host request);
   host

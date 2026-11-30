@@ -5,9 +5,15 @@ import com.logseq.logseq.CognitoAuthProvider
 import com.logseq.logseq.CognitoSessionUnavailableException
 import com.logseq.logseq.DEFAULT_BASE_URL
 import com.logseq.logseq.DEFAULT_DARK_THEME
+import com.logseq.logseq.DISCUSSION_PUSH_UNAVAILABLE
+import com.logseq.logseq.DiscussionPushException
+import com.logseq.logseq.DiscussionPushPreferences
+import com.logseq.logseq.E2EE_AUTHENTICATION_FAILURE
+import com.logseq.logseq.NETWORK_UNAVAILABLE
 import com.logseq.logseq.normalizedDarkTheme
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 
 // Kotlin port of the former android_platform_effects.dart. The previous
 // version reached these through MethodChannels; here the Kotlin platform
@@ -160,6 +166,9 @@ internal class AndroidPlatformEffects(
     private val platform: AndroidPlatformServices,
     private val attachmentsImporter: suspend (String) -> List<Map<String, Any>>,
     private val syncNow: () -> Boolean = { false },
+    private val setDiscussionPush: suspend (DiscussionPushPreferences) -> Unit = {},
+    private val revokeDiscussionPush: suspend () -> Unit = {},
+    private val persistUISession: (String) -> Unit = {},
     private val presentJournalCalendar: suspend () -> NativeEffectResolution = {
         NativeEffectResolution.Discard(succeeded = false, message = "Journal calendar is unavailable")
     },
@@ -194,7 +203,8 @@ internal class AndroidPlatformEffects(
         when (effect.kind) {
             "report-error" -> {
                 platform.appendRuntimeLog(
-                    if (effect.text == com.logseq.logseq.NETWORK_UNAVAILABLE) "INFO" else "ERROR",
+                    if (effect.text == NETWORK_UNAVAILABLE || effect.text == E2EE_AUTHENTICATION_FAILURE)
+                        "INFO" else "ERROR",
                     "ui", effect.text,
                 )
                 NativeEffectResolution.Discard()
@@ -244,7 +254,20 @@ internal class AndroidPlatformEffects(
             "sign-in" -> {
                 NativeEffectResolution.Discard(message = authentication.signIn(effect.text))
             }
+            "push-preference" -> try {
+                setDiscussionPush(DiscussionPushPreferences.decode(effect.text))
+                NativeEffectResolution.Discard()
+            } catch (error: DiscussionPushException) {
+                NativeEffectResolution.Discard(succeeded = false, message = error.userMessage)
+            } catch (_: IOException) {
+                NativeEffectResolution.Discard(succeeded = false, message = DISCUSSION_PUSH_UNAVAILABLE)
+            }
+            "persist-ui-session" -> {
+                persistUISession(effect.text)
+                NativeEffectResolution.Discard()
+            }
             "sign-out" -> {
+                revokeDiscussionPush()
                 authentication.signOut()
                 NativeEffectResolution.Discard()
             }

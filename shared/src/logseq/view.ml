@@ -18,17 +18,36 @@ let logseq_theme_tokens ui_context dark_theme : (string * Lui_ui.theme_token_val
         ("card", View_base.grouped_row_background);
       ]
   in
-  surfaces @ [
+  let text_colors =
+    match Lui_ui.platform ui_context, Lui_ui.host ui_context with
+    | Lui_protocol.IOS, Lui_protocol.SwiftUIHost ->
+      [ ("muted-foreground", Adaptive {
+          light = "#6F6F6F";
+          dark = if dark_theme = "black" then "#A1A1AA" else "#9BD3D4";
+        });
+        ("error-foreground", Adaptive { light = "#C52222"; dark = "#FF5550" }) ]
+    | Lui_protocol.AndroidOS, Lui_protocol.KotlinHost ->
+      [ (* UIColor.secondaryLabel with 40% alpha, including the empty-row marker. *)
+        ("outliner-bullet", Adaptive { light = "#3C3C4366"; dark = "#EBEBF566" });
+        ("settings-group", Adaptive {
+          light = "#FFFFFF";
+          dark = if dark_theme = "black" then "#2E2E30" else "#143D48";
+        }) ]
+    | _ -> []
+  in
+  let task_colors = Task_status_style.palette |> List.map (fun (name, (light, dark)) ->
+    let color = if light = dark then Fixed light else Adaptive { light; dark } in
+    "task-" ^ name, color) in
+  surfaces @ text_colors @ task_colors @ [
     ("link", Adaptive { light = "#1B6898"; dark = View_base.dark_accent });
+    ("bottom-tab-selected", Adaptive { light = "#14243314"; dark = "#00000055" });
+    ("task-tab-background", Adaptive { light = "#EFEFF0";
+      dark = if dark_theme = "black" then "#202022" else "#19394D" });
+    ("task-tab-selected-background", Adaptive { light = "#DFEDF2";
+      dark = if dark_theme = "black" then "#163136" else "#254855" });
+    ("deadline-overdue", Adaptive { light = "#B42318"; dark = "#FF6961" });
     ( "autocomplete-row-background",
       Adaptive { light = "#6F6F6F1A"; dark = "#9BD3D41A" } );
-    (* Retain the status hues while lifting dark-mode icons off the background. *)
-    ("task-backlog", Adaptive { light = "#E8E8E8"; dark = "#92979E" });
-    ("task-todo", Adaptive { light = "#858585"; dark = "#7E7E7E" });
-    ("task-doing", Adaptive { light = "#EBBC00"; dark = "#D9B94C" });
-    ("task-in-review", Fixed "#0090FF");
-    ("task-done", Adaptive { light = "#5BB98C"; dark = "#6BC394" });
-    ("task-canceled", Adaptive { light = "#EB9091"; dark = "#EF9298" });
     ("flashcard-again-background", Fixed "#FF3B301F");
     ("flashcard-again-foreground", Adaptive { light = "#B42318"; dark = "#FFB4AB" });
     ("flashcard-hard-background", Fixed "#FF95001F");
@@ -45,16 +64,67 @@ let logseq_theme_mode (model : Model.logseq_model) : Lui_ui.theme_mode =
   | "dark" -> `dark
   | _ -> `system
 
+let with_ui_state model_source elem =
+  Lui_elements.custom (fun context parent ->
+    match Lui_ui.profile context with
+    | { Lui_protocol.profile_os = IOS; profile_host = SwiftUIHost } ->
+      let node = Lui_ui.platform_tweak context "ui-state" in
+      let previous = ref None in
+      ignore (Signal.own context.ui_scope (Signal.observe model_source (fun (model : Model.logseq_model) ->
+        let screen =
+          if model.authentication_form.opened || View_base.authentication_screen_visible_ model then "authentication"
+          else if model.settings_open || model.runtime_log_open then "settings"
+          else if View_base.graph_picker_screen_visible_ model then "graphs"
+          else if model.pdf_workspace <> None then "pdf"
+          else if model.search_open then
+            (if model.search_navigation_path = [] then "search" else "page")
+          else match model.destination with
+            | GraphsDestination -> "graphs"
+            | NotificationsDestination -> "notifications"
+            | FlashcardsDestination -> "flashcards"
+            | TasksDestination -> if model.app_navigation_path = [] then "tasks" else "page"
+            | JournalsDestination ->
+              if model.app_navigation_path <> [] || model.selected_page <> None then "page" else "journals"
+        in
+        let editor = model.outliner_editing <> None in
+        let presentation = model.authentication_form.opened || model.settings_open || model.runtime_log_open
+          || model.sync_details_open || model.create_graph_open || model.graph_password_open
+          || model.pending_sign_out || model.pending_node_deletion <> None || model.pending_graph_deletion <> None in
+        let state = screen, editor, presentation in
+        if !previous <> Some state then (
+          previous := Some state;
+          Lui_ui.extension_property context node "screen" (StringValue screen);
+          Lui_ui.extension_property context node "editor-active" (BoolValue editor);
+          Lui_ui.extension_property context node "presentation-open" (BoolValue presentation)))));
+      let child = Lui_elements.mount context elem in
+      Lui_ui.append context node child;
+      Lui_elements.attach context parent node;
+      node
+    | _ -> Lui_elements.mount context ?parent elem)
+
 let logseq_view (context : Lui_ui.ui_context) model_source send =
   let language (model : Model.logseq_model) =
     Localization.resolve model.language model.system_language
   in
+  let screen =
+    if Lui_ui.host context = KotlinHost then
+      (* Sidebar and navigation extensions reference children by node ID.
+         Replace the locale branch as a unit so those IDs stay consistent. *)
+      Lui_elements.keyed
+        ~source:(Signal.cutoff (List.equal String.equal) (Signal.map (fun model -> [language model]) model_source))
+        ~key:Fun.id ~cmp:String.compare
+        ~mount:(fun _ -> View_screens.logseq_view context model_source send)
+    else
+      reactive ~equal:(fun left right -> language left = language right)
+        (fun _ -> View_screens.logseq_view context model_source send) model_source
+  in
   let dark_theme (model : Model.logseq_model) = model.dark_theme in
-  Lui_elements.themed
-    ~tokens_signal:(Signal.map (logseq_theme_tokens context) (Signal.map dark_theme model_source))
-    ~mode:(reactive logseq_theme_mode model_source)
-    (reactive ~equal:(fun left right -> language left = language right)
-      (fun _ -> View_screens.logseq_view context model_source send) model_source)
+  with_ui_state model_source (Lui_elements.themed
+    ~tokens_signal:(Signal.map (logseq_theme_tokens context)
+      (Signal.cutoff String.equal (Signal.map dark_theme model_source)))
+    ~mode:(reactive logseq_theme_mode
+      (Signal.cutoff (fun (a : Model.logseq_model) (b : Model.logseq_model) -> a.appearance = b.appearance) model_source))
+    screen)
 
 let outliner_editor_schema () =
   let open Lui_protocol in
@@ -76,6 +146,11 @@ let outliner_editor_schema () =
           Lui_extension.event_field "title" StringScalar true;
           Lui_extension.event_field "caret-utf16-offset" IntScalar true;
         ];
+      Lui_extension.event "composing-text-change"
+        [
+          Lui_extension.event_field "title" StringScalar true;
+          Lui_extension.event_field "caret-utf16-offset" IntScalar true;
+        ];
       Lui_extension.event "paste"
         [Lui_extension.event_field "title" StringScalar true;
          Lui_extension.event_field "caret-utf16-offset" IntScalar true];
@@ -92,6 +167,7 @@ let outliner_editor_schema () =
         ];
       Lui_extension.event "caret-change"
         [ Lui_extension.event_field "caret-utf16-offset" IntScalar true ];
+      Lui_extension.event "ime-dismissed" [];
     ]
 
 let outliner_block_content_schema () =
@@ -110,10 +186,19 @@ let outliner_block_content_schema () =
       Lui_extension.property "show-code-language" BoolScalar false None;
       Lui_extension.property "asset-type" StringScalar true None;
       Lui_extension.property "local-path" StringScalar true None;
+      Lui_extension.property "row-actions" StringScalar false None;
+      Lui_extension.property "interaction" StringScalar false None;
     ]
     [
       Lui_extension.event "drag-start"
         [ Lui_extension.event_field "uuid" StringScalar true ];
+      Lui_extension.event "toggle-selection"
+        [ Lui_extension.event_field "uuid" StringScalar true ];
+      Lui_extension.event "menu-action"
+        [ Lui_extension.event_field "payload" StringScalar true ];
+      Lui_extension.event "set-status"
+        [ Lui_extension.event_field "uuid" StringScalar true;
+          Lui_extension.event_field "count" IntScalar true ];
       Lui_extension.event "drop"
         [
           Lui_extension.event_field "uuid" StringScalar true;
@@ -135,13 +220,15 @@ let outliner_block_row_schema () =
   let open Lui_protocol in
   let open Lui_extension in
   let uuid = Lui_extension.event_field "uuid" StringScalar true in
-  Lui_extension.component "outliner-block-row" [profile IOS SwiftUIHost] true []
+  Lui_extension.component "outliner-block-row" [profile IOS SwiftUIHost; profile AndroidOS KotlinHost] true []
     [Lui_extension.property "payload" StringScalar true None]
     [Lui_extension.event "edit" [uuid; Lui_extension.event_field "caret-utf16-offset" IntScalar false];
      Lui_extension.event "open-node" [uuid];
      Lui_extension.event "remove-tag" [uuid];
      Lui_extension.event "collapse" [uuid]; Lui_extension.event "long-press" [uuid];
      Lui_extension.event "drag-start" [uuid];
+     Lui_extension.event "toggle-selection" [uuid];
+     Lui_extension.event "menu-action" [Lui_extension.event_field "payload" StringScalar true];
      Lui_extension.event "drop" [uuid; Lui_extension.event_field "placement" StringScalar true];
      Lui_extension.event "set-priority" [Lui_extension.event_field "priority" StringScalar true];
      Lui_extension.event "set-status" [uuid; Lui_extension.event_field "count" IntScalar true]]
@@ -155,6 +242,7 @@ let native_navigation_stack_schema () =
     [
       Lui_extension.property "depth" IntScalar true None;
       Lui_extension.property "back-depth" IntScalar true None;
+      Lui_extension.property "selection-active" BoolScalar false None;
       Lui_extension.property "bottom-occupies-layout-space" BoolScalar true
         None;
       Lui_extension.property "composer-dismissal-enabled" BoolScalar true
@@ -179,7 +267,22 @@ let native_navigation_title_schema () =
 let native_sidebar_schema () =
   let open Lui_protocol in
   Lui_extension.component "native-sidebar" [profile IOS SwiftUIHost]
-    true [] [] [Lui_extension.event "viewport-changed" [Lui_extension.event_field "width" Lui_extension.IntScalar true]]
+    true [] [] []
+
+let sidebar_scroll_schema () =
+  let open Lui_protocol in
+  let open Lui_extension in
+  component "sidebar-scroll" [profile AndroidOS KotlinHost] true [] [] []
+
+let sidebar_overlay_schema () =
+  let open Lui_protocol in
+  let open Lui_extension in
+  component "sidebar-overlay" [profile AndroidOS KotlinHost; profile IOS SwiftUIHost] true []
+    [property "open" BoolScalar true None; property "enabled" BoolScalar true None;
+     property "width" IntScalar true None; property "main-id" IntScalar true None;
+     property "panel-id" IntScalar true None; property "settings-id" IntScalar true None;
+     property "dismiss-label" StringScalar true None]
+    [event "open" []; event "close" []]
 
 let native_top_notification_schema () =
   let open Lui_protocol in
@@ -252,13 +355,51 @@ let outliner_continuation_schema () =
     true [] [property "guide-count" IntScalar true None; property "identifier" StringScalar true None;
       property "bullet-depth" IntScalar true None] []
 
+let journal_task_transition_schema () =
+  let open Lui_protocol in
+  let open Lui_extension in
+  component "journal-task-transition" [profile IOS SwiftUIHost]
+    true [] [property "collapsed" StringScalar true None] []
+
+let task_filter_strip_schema () =
+  let open Lui_protocol in
+  let open Lui_extension in
+  component "task-filter-strip" [profile IOS SwiftUIHost; profile AndroidOS KotlinHost]
+    true [] [property "selected" StringScalar true None] []
+
+let task_filter_label_schema () =
+  let open Lui_protocol in
+  let open Lui_extension in
+  component "task-filter-label" [profile IOS SwiftUIHost; profile AndroidOS KotlinHost]
+    true [] [property "selected" BoolScalar true None] []
+
+let outliner_bottom_spacer_schema () =
+  let open Lui_protocol in
+  let open Lui_extension in
+  component "outliner-bottom-spacer" [profile IOS SwiftUIHost]
+    false [] [property "height" IntScalar true None] []
+
+let journal_task_chevron_schema () =
+  let open Lui_protocol in
+  let open Lui_extension in
+  component "journal-task-chevron" [profile IOS SwiftUIHost]
+    true [] [property "collapsed" BoolScalar true None] []
+
 let property_date_schema () =
   let open Lui_protocol in
   let open Lui_extension in
   component "native-property-date" [profile IOS SwiftUIHost; profile AndroidOS KotlinHost]
     false [] [property "kind" StringScalar true None; property "value" StringScalar true None;
-      property "identifier" StringScalar true None]
+      property "identifier" StringScalar true None; property "time-label" StringScalar true None]
     [event "change" [event_field "value" StringScalar true]]
+
+let task_date_sheet_schema () =
+  let open Lui_protocol in
+  let open Lui_extension in
+  component "native-task-date-sheet" [profile IOS SwiftUIHost; profile AndroidOS KotlinHost]
+    false [] [property "payload" StringScalar true None]
+    [event "clear" []; event "choose" [event_field "value" StringScalar true];
+      event "submit" [event_field "value" StringScalar true]; event "dismiss" []]
 
 let pdf_workspace_schema () =
   let open Lui_protocol in
@@ -269,6 +410,17 @@ let pdf_workspace_schema () =
 
 let extension_registry () =
   let registry = Lui_extension.registry () in
+  Lui_extension.register_tweak registry
+    (Lui_extension.tweak "ui-state" [Lui_protocol.profile Lui_protocol.IOS Lui_protocol.SwiftUIHost]
+       [Lui_extension.property "screen" StringScalar true None;
+        Lui_extension.property "editor-active" BoolScalar true None;
+        Lui_extension.property "presentation-open" BoolScalar true None]);
+  Lui_extension.register_tweak registry
+    (Lui_extension.tweak "tasks-menu-material"
+       [Lui_protocol.profile Lui_protocol.AndroidOS Lui_protocol.KotlinHost] []);
+  Lui_extension.register_tweak registry
+    (Lui_extension.tweak "settings-material-surface"
+       [Lui_protocol.profile Lui_protocol.AndroidOS Lui_protocol.KotlinHost] []);
   Lui_extension.register_component registry
     (Lui_extension.component "native-auth-input"
        [Lui_protocol.profile Lui_protocol.IOS Lui_protocol.SwiftUIHost;
@@ -279,14 +431,81 @@ let extension_registry () =
   Lui_extension.register_component registry (property_row_schema ());
   Lui_extension.register_component registry (table_viewport_schema ());
   Lui_extension.register_component registry (property_date_schema ());
+  Lui_extension.register_component registry (task_date_sheet_schema ());
+  Lui_extension.register_component registry
+    (Lui_extension.component "native-reaction-picker" [Lui_protocol.profile Lui_protocol.IOS Lui_protocol.SwiftUIHost]
+      true [] [] [Lui_extension.event "dismiss" []]);
+  Lui_extension.register_component registry
+    (Lui_extension.component "centered-popover" [Lui_protocol.profile Lui_protocol.AndroidOS Lui_protocol.KotlinHost]
+      true [] [] [Lui_extension.event "dismiss" []]);
+  Lui_extension.register_component registry (let open Lui_protocol in
+    let open Lui_extension in
+    component "filter-search-field" [profile AndroidOS KotlinHost] false []
+      [property "autofocus" BoolScalar true None;
+       property "clear-title" StringScalar true None;
+       property "disabled" BoolScalar true None;
+       property "identifier" StringScalar true None;
+       property "label" StringScalar true None;
+       property "placeholder" StringScalar true None;
+       property "query" StringScalar true None]
+      [event "query-changed" [event_field "query" StringScalar true]]);
+  Lui_extension.register_component registry
+    (Lui_extension.component "reaction-search-input"
+      [Lui_protocol.profile Lui_protocol.AndroidOS Lui_protocol.KotlinHost; Lui_protocol.profile Lui_protocol.IOS Lui_protocol.SwiftUIHost]
+      false [] [Lui_extension.property "clear-title" Lui_extension.StringScalar true None;
+        Lui_extension.property "placeholder" Lui_extension.StringScalar true None]
+      [Lui_extension.event "query-changed" [Lui_extension.event_field "query" Lui_extension.StringScalar true]]);
+  Lui_extension.register_component registry (journal_task_transition_schema ());
+  Lui_extension.register_component registry (task_filter_strip_schema ());
+  Lui_extension.register_component registry (task_filter_label_schema ());
+  Lui_extension.register_component registry (outliner_bottom_spacer_schema ());
+  Lui_extension.register_component registry (journal_task_chevron_schema ());
   Lui_extension.register_component registry (outliner_continuation_schema ());
   Lui_extension.register_component registry (outliner_editor_schema ());
   Lui_extension.register_component registry (outliner_block_row_schema ());
+  Lui_extension.register_component registry (let open Lui_protocol in
+    let open Lui_extension in
+    component "native-outliner-selection-toolbar" [profile IOS SwiftUIHost] true []
+      [property "more-actions" StringScalar true None; property "more-label" StringScalar true None;
+       property "status-label" StringScalar true None; property "statuses" StringScalar true None]
+      [event "perform-action" [event_field "value" StringScalar true];
+       event "select-status" [event_field "value" StringScalar true]]);
   Lui_extension.register_component registry
     (outliner_block_content_schema ());
+  Lui_extension.register_component registry (let open Lui_protocol in
+    let open Lui_extension in
+    component "outliner-row-swipe" [profile AndroidOS KotlinHost] true []
+      [property "block-id" StringScalar true None; property "enabled" BoolScalar true None;
+       property "marker-inset" IntScalar true None]
+      [event "toggle-selection" [event_field "uuid" StringScalar true]]);
   Lui_extension.register_component registry
     (native_navigation_stack_schema ());
+  Lui_extension.register_component registry (let open Lui_protocol in
+    let open Lui_extension in
+    component "bottom-chrome-switch" [profile IOS SwiftUIHost] true []
+      [property "selection-active" BoolScalar true None] []);
+  Lui_extension.register_component registry (let open Lui_protocol in
+    let open Lui_extension in
+    component "composer-attachment-remove" [profile IOS SwiftUIHost] true []
+      [property "label" StringScalar true None] [event "remove" []]);
+  Lui_extension.register_component registry (let open Lui_protocol in
+    let open Lui_extension in
+    component "bottom-tab-strip" [profile IOS SwiftUIHost; profile AndroidOS KotlinHost] true []
+      [property "inset" IntScalar true None; property "selected-index" IntScalar true None;
+       property "items" StringScalar true None; property "cell-width" IntScalar true None]
+      [event "select" [event_field "index" IntScalar true]]);
+  Lui_extension.register_component registry
+    (Lui_extension.component "native-flashcards-toolbar"
+       [Lui_protocol.profile Lui_protocol.IOS Lui_protocol.SwiftUIHost]
+       true [] [] []);
   Lui_extension.register_component registry (native_sidebar_schema ());
+  Lui_extension.register_component registry (sidebar_scroll_schema ());
+  Lui_extension.register_component registry (let open Lui_protocol in
+    let open Lui_extension in
+    component "composer-task-toggle" [profile AndroidOS KotlinHost] false []
+      [property "label" StringScalar true None; property "selected" BoolScalar true None]
+      [event "press" []]);
+  Lui_extension.register_component registry (sidebar_overlay_schema ());
   Lui_extension.register_component registry (native_top_notification_schema ());
   Lui_extension.register_tweak registry
     (native_navigation_title_schema ());
@@ -295,4 +514,8 @@ let extension_registry () =
   Lui_extension.register_tweak registry (liquid_glass_schema ());
   Lui_extension.register_tweak registry (native_control_tint_schema ());
   Lui_extension.register_tweak registry (adaptive_content_insets_schema ());
+  Lui_extension.register_tweak registry
+    (Lui_extension.tweak "sidebar-current-item"
+      [Lui_protocol.profile Lui_protocol.IOS Lui_protocol.SwiftUIHost]
+      [Lui_extension.property "current" Lui_extension.BoolScalar true None]);
   registry

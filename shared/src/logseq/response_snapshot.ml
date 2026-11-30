@@ -47,7 +47,8 @@ let filter_map_option f values = List.filter_map f values
 let sidebar_page input =
   let fields = object_fields input in
   match string_member "uuid" fields, string_member "title" fields with
-  | Some uuid, Some title -> Some { Model.uuid; title }
+  | Some uuid, Some title ->
+    Some { Model.uuid; title; page_journal_day = int_member "journalDay" fields }
   | _ -> None
 
 let sidebar_pages_member name fields =
@@ -69,10 +70,13 @@ let search_hit input =
   let fields = object_fields input in
   match string_member "uuid" fields, string_member "title" fields with
   | Some hit_uuid, Some hit_title ->
+    let breadcrumbs = match breadcrumbs fields with
+      | [] -> Option.to_list (sidebar_page (`Assoc (object_member "page" fields)))
+      | pages -> pages in
     Some
-      { Model.hit_uuid; hit_title;
+      { Model.hit_uuid; hit_title; hit_journal_day = int_member "journalDay" fields;
         breadcrumb = breadcrumb fields;
-        breadcrumbs = breadcrumbs fields;
+        breadcrumbs;
         is_page = bool_member "isPage" fields }
   | _ -> None
 
@@ -249,7 +253,7 @@ let rec outline_row_from_block youtube_target_url opens_as_page depth
     Some
       { Model.row_uuid; row_title;
         row_metadata_json = Yojson.Basic.to_string (`Assoc (List.filter (fun (key, _) ->
-          List.mem key ["discussionKind"; "reactions"; "commentAuthor"; "pdfAnnotation"]) fields));
+          List.mem key ["discussionKind"; "reactions"; "commentThreads"; "pdfAnnotation"; "imageDimensions"; "isTask"]) fields));
         row_task_dates_json = (match List.assoc_opt "taskDates" fields with Some (`Assoc _ as value) -> Yojson.Basic.to_string value | _ -> "");
         row_list_number = int_member "listNumber" fields;
         row_is_embed = bool_member "isEmbed" fields;
@@ -323,7 +327,9 @@ let outliner_editing input =
       int_member "caretUTF16Offset" fields )
   with
   | Some editing_uuid, Some editing_title, Some caret_utf16_offset ->
-    Some { Model.editing_uuid; editing_title; caret_utf16_offset }
+    let editing_is_task = match List.assoc_opt "isTask" fields with
+      | Some (`Bool value) -> Some value | _ -> None in
+    Some { Model.editing_uuid; editing_title; editing_is_task; caret_utf16_offset }
   | _ -> None
 
 let outliner_autocomplete input =
@@ -373,6 +379,12 @@ let selection_member fields =
   string_list_member "selectedBlockIds"
     (object_member "outlinerState" fields)
 
+let selected_task_block_ids fields =
+  let state = object_member "outlinerState" fields in
+  if List.mem_assoc "selectedTaskBlockIds" state then string_list_member "selectedTaskBlockIds" state
+  else if bool_member "selectedTasksOnly" state then selection_member fields
+  else []
+
 let outliner_row_splice input =
   let fields = object_fields input in
   match int_member "deleteCount" fields with
@@ -415,6 +427,7 @@ let node_route input =
           Option.value ~default:node_uuid
             (string_member "uuid" (object_member "page" fields));
         node_title = node_title node_uuid node_is_tag fields;
+        node_journal_day = int_member "journalDay" fields;
         node_is_tag;
         node_is_property = bool_member "isProperty" fields;
         node_breadcrumbs = breadcrumbs fields;
@@ -429,7 +442,8 @@ let node_route input =
         node_outliner_autocomplete = autocomplete_member fields;
         node_outliner_autocomplete_candidates =
           autocomplete_candidates_member fields;
-        node_outliner_selected_block_ids = selection_member fields }
+        node_outliner_selected_block_ids = selection_member fields;
+        node_outliner_selected_task_block_ids = selected_task_block_ids fields }
   | None -> None
 
 let sidebar_projection fields =
@@ -439,6 +453,7 @@ let sidebar_projection fields =
       (match List.assoc_opt "selectedPage" fields with
        | Some page -> sidebar_page page
        | None -> None);
+    selected_page_journal_day = int_member "selectedPageJournalDay" fields;
     selected_page_is_tag = bool_member "selectedPageIsTag" fields;
     selected_page_is_property =
       bool_member "selectedPageIsProperty" fields;
@@ -466,6 +481,15 @@ let core_projection fields =
   in
   { Model.tag_choices_update = (match List.assoc_opt "composerTagChoices" fields with
       | Some (`List choices) -> Some (List.filter_map sidebar_page choices) | _ -> None);
+    reference_candidates_update = (match List.assoc_opt "composerReferences" fields with
+      | Some (`Assoc _ as value) ->
+        let fields = object_fields value in
+        Option.map (fun query -> query, List.mapi
+          (fun candidate_index (candidate : Model.outliner_autocomplete_candidate) ->
+            { candidate with Model.candidate_index })
+          (filter_map_option autocomplete_candidate (list_member "candidates" fields)))
+          (string_member "query" fields)
+      | _ -> None);
     graph_name = string_member "graphName" fields;
     selected_graph_id = string_member "selectedGraphId" fields;
     journal_title_format = string_member "journalTitleFormat" fields;
@@ -488,9 +512,10 @@ let core_projection fields =
     empty_journals = List.filter_map (fun item -> match item with
       | `Assoc fields -> (match string_member "uuid" fields, string_member "title" fields,
           int_member "journalDay" fields with
-        | Some uuid, Some title, Some day -> Some ({Model.uuid; title}, day)
+        | Some uuid, Some title, Some day -> Some ({Model.uuid; title; page_journal_day = Some day}, day)
         | _ -> None)
       | _ -> None) (list_member "emptyJournals" fields);
+    journal_tasks = Option.value ~default:`Null (List.assoc_opt "journalTasks" fields);
     journal_outliner_rows = base_rows;
     outliner_rows =
       or_route
@@ -518,11 +543,17 @@ let core_projection fields =
         (fun (route : Model.node_projection) ->
           route.node_outliner_selected_block_ids)
         (selection_member fields);
+    projection_outliner_selected_task_block_ids =
+      or_route (fun (route : Model.node_projection) -> route.node_outliner_selected_task_block_ids)
+        (selected_task_block_ids fields);
     has_older_journals = bool_member "hasOlderJournals" fields;
     is_outliner_patch = is_patch;
+    collaboration_update = List.assoc_opt "collaboration" fields;
+    is_collaboration_patch = bool_member "isCollaborationPatch" fields;
     pdf_update = (match List.assoc_opt "pdfWorkspace" fields with
       | Some (`Assoc _ as value) -> Some (Yojson.Basic.to_string value) | _ -> None);
     is_pdf_patch = bool_member "isPdfPatch" fields;
+    widget_block_uuid = string_member "widgetBlockUuid" fields;
     query_update = (if bool_member "isQueryPatch" fields then
       Option.bind (string_member "queryOwnerUuid" fields) (fun uuid ->
         match List.assoc_opt "query" fields with
@@ -550,7 +581,8 @@ let core_projection fields =
     pending_sync_error = string_member "pendingSyncError" fields;
     is_pending_sync_patch = bool_member "isPendingSyncPatch" fields;
     is_pending_sync_projection = bool_member "isPendingSyncProjection" fields;
-    is_graph_catalog_patch = bool_member "isGraphCatalogPatch" fields }
+    is_graph_catalog_patch = bool_member "isGraphCatalogPatch" fields;
+    is_graph_snapshot_recovery = bool_member "isGraphSnapshotRecovery" fields }
 
 let error_message fields =
   let error = object_member "error" fields in

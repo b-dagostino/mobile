@@ -37,7 +37,12 @@ val row_for_uuid : Datascript.db -> string -> (string * string * string) option
 val rows_of_db : Datascript.db -> (string * string * string) list
 val referring_uuids : Datascript.db -> string -> string list
 val refresh_uuids :
+  ?skip_unchanged:bool ->
   search_index -> Datascript.db -> Datascript.db -> string list -> unit
+val refresh_uuids_with_version :
+  ?skip_unchanged:bool ->
+  search_index -> Datascript.db -> Datascript.db -> string list ->
+  version:string option -> unit
 val refresh : search_index -> Datascript.db -> unit
 val search :
   int -> search_index -> string -> search_result list
@@ -46,6 +51,8 @@ val search_hits :
 val query_rows :
   search_index -> string -> string list -> (string * string * string) list
 
+val journal_search_hit : Datascript.db -> int -> indexed_search_hit option
+val max_page_size : int
 val search_hits_page :
-  offset:int -> limit:int -> search_index -> Datascript.db -> string ->
+  ?journal_day:int -> offset:int -> limit:int -> search_index -> Datascript.db -> string ->
   indexed_search_hit list * bool

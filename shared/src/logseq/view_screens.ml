@@ -1,7 +1,56 @@
 open Lui_protocol
 open Lui_elements
 
-let search_result_row hit_source send : t =
+let is_outliner_hot_effect = function
+  | Model.ReturnOutlinerEditorEffect _
+  | Model.ChangeOutlinerTextEffect _
+  | Model.ComposeOutlinerTextEffect _
+  | Model.SaveOutlinerEditingEffect _
+  | Model.MoveOutlinerCaretEffect _
+  | Model.BackspaceOutlinerEditorEffect _
+  | Model.SyncPendingEffect _ -> true
+  | _ -> false
+
+let non_outliner_effects effects =
+  List.filter (fun eff -> not (is_outliner_hot_effect eff)) effects
+
+let non_outliner_model_equal =
+  let last_pair : (Model.logseq_model * Model.logseq_model * bool) option ref = ref None in
+  fun (a : Model.logseq_model) (b : Model.logseq_model) ->
+    if a == b then true
+    else
+      match !last_pair with
+      | Some (pa, pb, res) when pa == a && pb == b -> res
+      | _ ->
+        let eq =
+          (a.outliner_editing = None) = (b.outliner_editing = None)
+          && (a.has_pending_semantic_operations || a.has_pending_sync_request)
+             = (b.has_pending_semantic_operations || b.has_pending_sync_request)
+          && (a.pending_effects == b.pending_effects
+              || non_outliner_effects a.pending_effects = non_outliner_effects b.pending_effects)
+          && (a.in_flight_effects == b.in_flight_effects
+              || non_outliner_effects a.in_flight_effects = non_outliner_effects b.in_flight_effects)
+          && try
+               { a with
+                 Model.outliner_rows = b.outliner_rows;
+                 navigation_root_rows = b.navigation_root_rows;
+                 journal_outliner_rows = b.journal_outliner_rows;
+                 outliner_section_markers = b.outliner_section_markers;
+                 outliner_editing = b.outliner_editing;
+                 outliner_selection_revision = b.outliner_selection_revision;
+                 has_pending_semantic_operations = b.has_pending_semantic_operations;
+                 has_pending_sync_request = b.has_pending_sync_request;
+                 pending_effects = b.pending_effects;
+                 in_flight_effects = b.in_flight_effects;
+                 next_effect_id = b.next_effect_id;
+                 last_core_response = b.last_core_response;
+               } = b
+             with Invalid_argument _ -> false
+        in
+        last_pair := Some (a, b, eq);
+        eq
+
+let search_result_row model_source hit_source send : t =
  custom @@ fun context parent ->
    let hit : Model.search_hit = Signal.sample hit_source in
    let native_list = Lui_ui.host context = SwiftUIHost in
@@ -25,14 +74,14 @@ let search_result_row hit_source send : t =
                     hit_source)
                (text
                   ~value:
-                    (reactive View_base.search_result_breadcrumb hit_source)
+                    (reactive (Signal.map2 View_base.search_result_breadcrumb model_source hit_source))
                   ~style_class:"caption single-line"
                   ~foreground:"muted-foreground"
                   ~accessibility_identifier:
                     ("search.result.context." ^ hit.hit_uuid)
                   []);
              text
-               ~value:(reactive View_base.search_result_title hit_source)
+               ~value:(reactive (Signal.map2 View_base.search_result_title model_source hit_source))
                ~style_class:"search-match line-clamp-3"
                ~accessibility_identifier:("search.result.title." ^ hit.hit_uuid)
                [];
@@ -64,17 +113,17 @@ let search_entry_key = function
   | Search_heading (_, identifier) -> identifier
   | Search_hit hit -> View_base.search_result_identifier hit
 
-let mount_search_entry send entry_source =
+let mount_search_entry model_source send entry_source =
   match Signal.sample entry_source with
       | Search_heading (title, identifier) -> search_section_heading title identifier
       | Search_hit _ -> custom @@ fun context parent ->
         let hit = Signal.own_signal context.Lui_ui.ui_scope
           (Signal.map (function Search_hit hit -> hit | _ -> assert false) entry_source) in
-        mount context ?parent (search_result_row hit send)
+        mount context ?parent (search_result_row model_source hit send)
 
 let search_result_entries model_source send : t =
   keyed ~source:(reactive search_entries model_source)
-    ~key:search_entry_key ~cmp:compare ~mount:(mount_search_entry send)
+    ~key:search_entry_key ~cmp:compare ~mount:(mount_search_entry model_source send)
 
 let search_result_list model_source send : t =
  custom @@ fun context parent ->
@@ -92,7 +141,7 @@ let search_result_list model_source send : t =
          ~count ~offset
          ~on_visible_range:(fun _ last -> load_more last)
          ~source:(reactive search_entries model_source)
-         ~key:search_entry_key ~cmp:compare ~mount:(mount_search_entry send)]
+         ~key:search_entry_key ~cmp:compare ~mount:(mount_search_entry model_source send)]
    else
      list ~grow:1.0 ~style:`plain ~track_visible_range:true
        ~accessibility_identifier:"screen.search.results"
@@ -133,26 +182,119 @@ let search_screen model_source send : t =
         (search_result_list model_source send);
     ]
 
-let capture_and_search_row (context : Lui_ui.ui_context) model_source send
-    : t =
-  if Lui_ui.host context = KotlinHost then
-    row ~grow:1.0 ~gap:10 ~cross:`center
-      ~accessibility_identifier:"row.bottom.capture"
-      [
-        View_composer.composer_view context model_source send;
-        icon_button ~icon:(`app "search") ~variant:`ghost ~size:`icon ~width:56
-          ~height:56 ~background:"surface-container-low" ~corner_radius:28
-          ~foreground:"foreground" ~label:(View_base.tr (Signal.sample model_source) "Search")
-          ~accessibility_identifier:"button.search"
-          ~on_press:(press send Model.OpenSearch)
-          [];
-      ]
+let uses_ios_native_header context =
+  Lui_ui.platform context = IOS && Lui_ui.host context = SwiftUIHost
+
+let bottom_tab_row ~android ~tab_width ~action_width model_source send : t =
+  let current = Signal.sample model_source in
+  let cell = 50 and inset = 4 in
+  let destinations = [
+    Model.JournalsDestination, "Home", "home", "tab-home", "tab-home-selected", Model.ShowJournals;
+    Model.TasksDestination, "Tasks", "tasks", "tab-tasks", "tab-tasks-selected", Model.ShowTasks;
+    Model.NotificationsDestination, "Notifications", "notifications", "tab-notifications", "tab-notifications", Model.ShowNotifications;
+  ] in
+  let tab_label current name title =
+    if name = "notifications" then View_collaboration.notification_label current else View_base.tr current title in
+  let navigate destination action =
+    let current : Model.logseq_model = Signal.sample model_source in
+    let home = destination = Model.JournalsDestination in
+    let at_root = current.destination = destination && current.app_navigation_path = [] in
+    if home && (android || (at_root && current.selected_page = None)) then
+      ignore (send Model.ScrollHomeToTop)
+    else if not at_root || (home && current.selected_page <> None)
+    then ignore (send action) in
+  let tab (destination, title, name, image, selected_image, action) =
+    let selected = Signal.map (fun (current : Model.logseq_model) -> current.destination = destination) model_source in
+    let label current = tab_label current name title in
+    let foreground = Signal.map (fun selected -> if selected then "link" else "foreground") selected in
+    let on_press _ = navigate destination action in
+    View_base.with_label_signal (Signal.map label model_source)
+    (if name = "notifications" then
+      button ~text:"" ~label:(label current) ~selected_signal:selected ~variant:`ghost ~size:`sm
+        ~width:tab_width ~height:cell ~padding:0 ~accessibility_identifier:"tab.bottom.notifications" ~on_press [
+          overlay ~width:26 ~height:26 [
+            icon ~name:(`app image) ~width:26 ~height:26 ~point_size:26 ~foreground_signal:foreground [];
+            if_ ~test:(Signal.map (fun current -> Model.notification_count current > 0) model_source)
+              (align `top (box ~width:4 ~height:4 ~margin_top:9 ~corner_radius:2 ~background:"link" []));
+          ]]
+    else icon_button ~icon:(`app image)
+      ~icon_signal:(Signal.map (fun selected -> `app (if selected then selected_image else image)) selected)
+      ~selected_signal:selected ~variant:`ghost ~size:`icon ~width:tab_width ~height:cell
+      ~style_class:"system-toolbar-icon"
+      ~foreground_signal:foreground
+      ~label:(label current) ~accessibility_identifier:("tab.bottom." ^ name)
+      ~on_press
+      []) in
+  let action ?on_long_press image title identifier event =
+    icon_button ~icon:(`app image) ~variant:`ghost ~size:`icon ~width:action_width ~height:cell
+      ~foreground:"foreground"
+      ~label:(View_base.tr current title) ~accessibility_identifier:identifier
+      ~on_press:(press send event) ?on_long_press [] in
+  let group name width children =
+    row ~width:(List.length children * width + 2 * inset)
+         ~padding:inset ~gap:0 ~cross:`center
+         ~accessibility_identifier:("group.bottom." ^ name) children in
+  let tabs = custom (fun context parent ->
+    let node = Lui_ui.extension context "bottom-tab-strip" in
+    let selected = Signal.cutoff Int.equal (Signal.map (fun (current : Model.logseq_model) ->
+      List.find_index (fun (destination, _, _, _, _, _) -> current.destination = destination)
+        destinations |> Option.value ~default:(-1)) model_source) in
+    let items_source = Signal.cutoff (fun (a : Model.logseq_model) (b : Model.logseq_model) ->
+      a == b
+      || (a.collaboration == b.collaboration
+          && (a.language == b.language || a.language = b.language)
+          && (a.system_language == b.system_language || a.system_language = b.system_language)
+          && a.notifications_recent_only = b.notifications_recent_only
+          && a.selected_graph_id = b.selected_graph_id)) model_source in
+    let items = Signal.cutoff String.equal (Signal.map (fun current ->
+      `List (List.map (fun (_, title, name, image, selected_image, _) ->
+        `Assoc ["title", `String (tab_label current name title); "name", `String name;
+                "image", `String image; "selectedImage", `String selected_image;
+                "unread", `Bool (name = "notifications" && Model.notification_count current > 0)])
+        destinations) |> Yojson.Safe.to_string) items_source) in
+    Lui_ui.extension_property context node "inset" (IntValue inset);
+    Lui_ui.extension_property context node "cell-width" (IntValue tab_width);
+    Lui_ui.extension_property_signal context node "items" (Signal.map View_base.string_wire_value items);
+    Lui_ui.extension_property_signal context node "selected-index" (Signal.map View_base.int_wire_value selected);
+    Lui_ui.on_event context node (function
+      | ExtensionEvent (_, _, "select", values) ->
+        (match String_map.find_opt "index" values with
+         | Some (IntValue index) when index >= 0 ->
+           Option.iter (fun (destination, _, _, _, _, action) -> navigate destination action)
+             (List.nth_opt destinations index)
+         | _ -> ())
+      | _ -> ());
+    ignore (mount context ~parent:node (group "tabs" tab_width (List.map tab destinations)));
+    attach context parent node;
+    node) in
+  let actions = group "actions" action_width [
+    action "bottom-search" "Search" "button.search" Model.OpenSearch;
+    action "capture-circle" "Capture" "button.composer.expand" Model.ExpandComposer
+      ?on_long_press:(if android then None else Some (press send (Model.ChooseAttachment "quick-photos")));
+  ] in
+  let actions =
+    if android then box ~background:"glass" ~border_width:1 ~border_color:"border" ~corner_radius:29 [actions]
+    else View_base.with_liquid_glass "bottom-actions" actions in
+  row ~grow:1.0 ~gap:8 ~main:`space_between ~cross:`center
+    ~accessibility_identifier:"row.bottom.capture" [tabs; actions]
+
+let capture_and_search_row (context : Lui_ui.ui_context) model_source send : t =
+  let android = Lui_ui.host context = KotlinHost in
+  if android || uses_ios_native_header context then
+    let layout = Signal.map (fun (current : Model.logseq_model) ->
+      let viewport = if current.viewport_width > 0 then current.viewport_width else 390 in
+      let count = 3 in
+      let action_width = max 44 (min 50 ((viewport - 32 - 8 - 16 - count * 44) / 2)) in
+      let tab_width = max 40 (min 58 ((viewport - 32 - 8 - 16 - 2 * action_width) / count)) in
+      tab_width, action_width) model_source in
+    reactive (fun (tab_width, action_width) ->
+      bottom_tab_row ~android ~tab_width ~action_width model_source send) layout
   else
     row ~grow:1.0 ~gap:10 ~cross:`center
       ~accessibility_identifier:"row.bottom.capture"
       [
         View_composer.composer_view context model_source send;
-        View_base.with_liquid_glass "circle"
+        View_base.with_liquid_glass "bottom-search"
           (icon_button ~icon:(`app "search") ~variant:`ghost ~size:`icon
              ~width:58 ~height:58 ~foreground:"foreground" ~label:(View_base.tr (Signal.sample model_source) "Search")
              ~accessibility_identifier:"button.search"
@@ -160,24 +302,36 @@ let capture_and_search_row (context : Lui_ui.ui_context) model_source send
              []);
       ]
 
-let main_bottom_chrome (context : Lui_ui.ui_context) model_source send : t
+let main_bottom_chrome ?(search_page = false) (context : Lui_ui.ui_context) model_source send : t
     =
+  let shell_model = Signal.cutoff non_outliner_model_equal model_source in
+  let primary_tabs = uses_ios_native_header context || Lui_ui.host context = KotlinHost in
+  let comment_chrome =
+    if_ ~test:(Signal.map (fun (current : Model.logseq_model) ->
+      current.discussion_composition <> None
+      && (Lui_ui.host context = KotlinHost || current.search_open = search_page)) shell_model)
+      (column ~container_relative_frame:`horizontal ~cross:`stretch ~gap:0 ~padding_horizontal:16 [
+        box ~height:6 [];
+        View_collaboration.compose_input shell_model send;
+        box ~height:21 [];
+      ]) in
   let selection_chrome : t =
     column ~gap:0 ~padding_horizontal:16
       [
-        View_outliner.outliner_selection_toolbar context model_source send;
+        View_outliner.outliner_selection_toolbar shell_model send;
         box ~height:21 [];
       ]
   in
   if Lui_ui.host context = KotlinHost then
     stack
       [
+        comment_chrome;
         if_
           ~test:(Signal.map View_base.bottom_chrome_selection_
-                   model_source)
+                   shell_model)
           selection_chrome;
         if_
-          ~test:(Signal.map View_base.bottom_chrome_editor_ model_source)
+          ~test:(Signal.map View_base.bottom_chrome_editor_ shell_model)
           (column ~gap:0 ~cross:`stretch
              ~accessibility_identifier:"container.outliner.editor-chrome"
              [
@@ -191,34 +345,74 @@ let main_bottom_chrome (context : Lui_ui.ui_context) model_source send : t
              ]);
         if_
           ~test:
-            (Signal.map View_base.bottom_chrome_expanded_composer_
-               model_source)
+            (Signal.map (View_base.bottom_chrome_expanded_composer_ ~primary_tabs)
+               shell_model)
           (column ~gap:0 ~padding_horizontal:16
              [
+               if_ ~test:(reactive View_base.composer_reference_active_ shell_model)
+                 (View_outliner.composer_reference_bar context shell_model send);
                box ~height:6 [];
                row ~cross:`center
                  ~accessibility_identifier:"row.composer.placement"
-                 [ View_composer.composer_view context model_source send ];
+                 [ View_composer.composer_view context shell_model send ];
                box ~height:21 [];
              ]);
         if_
           ~test:
-            (Signal.map View_base.bottom_chrome_capture_and_search_
-               model_source)
-          (column ~gap:0 ~padding_horizontal:16
+            (Signal.map (View_base.bottom_chrome_capture_and_search_ ~primary_tabs)
+               shell_model)
+          (column ~container_relative_frame:`horizontal ~cross:`stretch ~gap:0 ~padding_horizontal:16
              [
                box ~height:8 [];
-               capture_and_search_row context model_source send;
+               capture_and_search_row context shell_model send;
                box ~height:21 [];
              ]);
       ]
   else
+    let selection_source = Signal.map (fun current ->
+      match View_base.active_node_projection current with
+      | Some route -> View_base.node_route_model ~active:true current route
+      | None -> current) model_source in
+    let selects = Signal.map (fun current ->
+      current.Model.search_open = search_page && View_base.bottom_chrome_selection_ current)
+      selection_source in
+    let captures =
+      Signal.map (View_base.bottom_chrome_capture_and_search_ ~primary_tabs) model_source in
+    let selection_chrome ?(retain_task_actions = false) () =
+      column ~gap:0 [
+        box ~height:8 [];
+        View_outliner.outliner_selection_toolbar ~retain_task_actions selection_source send;
+        box ~height:21 [];
+      ] in
+    let capture_chrome =
+      column ~container_relative_frame:`horizontal ~cross:`stretch
+        ~gap:0 ~padding_horizontal:16 [
+          box ~height:8 [];
+          capture_and_search_row context model_source send;
+          box ~height:21 [];
+        ] in
+    let navigation_chrome =
+      if primary_tabs && not search_page then
+        if_ ~test:(Signal.map2 ( || ) selects captures)
+          (custom (fun context parent ->
+            let node = Lui_ui.extension context "bottom-chrome-switch" in
+            attach context parent node;
+            Lui_ui.extension_property_signal context node "selection-active"
+              (Signal.map (fun selected -> BoolValue selected) selects);
+            ignore (mount context ~parent:node
+              (box ~inert_signal:selects [capture_chrome]));
+            ignore (mount context ~parent:node
+              (box ~inert_signal:(Signal.map not selects) [selection_chrome ~retain_task_actions:true ()]));
+            node))
+      else
+        stack [
+          if_ ~test:selects (selection_chrome ());
+          if_ ~test:captures capture_chrome;
+        ] in
     stack
       [
-        if_
-          ~test:(Signal.map View_base.bottom_chrome_selection_
-                   model_source)
-          (column ~gap:0 ~padding_horizontal:16 [ box ~height:21 [] ]);
+        navigation_chrome;
+        comment_chrome;
         if_
           ~test:(reactive View_base.bottom_chrome_editor_ model_source)
           (View_base.with_liquid_glass "container"
@@ -234,30 +428,32 @@ let main_bottom_chrome (context : Lui_ui.ui_context) model_source send : t
                 ]));
         if_
           ~test:
-            (Signal.map View_base.bottom_chrome_expanded_composer_
+            (Signal.map (View_base.bottom_chrome_expanded_composer_ ~primary_tabs)
                model_source)
           (column ~container_relative_frame:`horizontal ~cross:`stretch
              ~gap:0 ~padding_horizontal:16
              [
+               if_ ~test:(reactive View_base.composer_reference_active_ model_source)
+                 (View_base.with_liquid_glass "container"
+                    (View_outliner.composer_reference_bar context model_source send));
                box ~height:6 [];
                row ~cross:`center
                  ~accessibility_identifier:"row.composer.placement"
                  [ View_composer.composer_view context model_source send ];
                box ~height:21 [];
              ]);
-        if_
-          ~test:(reactive View_base.bottom_chrome_capture_and_search_ model_source)
-          (column ~container_relative_frame:`horizontal ~cross:`stretch
-             ~gap:0 ~padding_horizontal:16
-             [
-               box ~height:8 [];
-               capture_and_search_row context model_source send;
-               box ~height:21 [];
-             ]);
       ]
 
-let root_outliner_view (context : Lui_ui.ui_context) model_source visible_source
+let root_outliner_view ?scroll_to_top (context : Lui_ui.ui_context) model_source visible_source
     send : t =
+  let prefetch_history () =
+    Signal.sample visible_source
+    && View_base.older_journals_visible_ (Signal.sample model_source)
+    && send Model.LoadOlderJournals in
+  let list_style = Signal.map (fun (current : Model.logseq_model) ->
+    if current.selected_page <> None && View_base.selected_page_journal_day current = None then
+      "retained-pane scroll-section-titles"
+    else "retained-pane") model_source in
   View_base.with_reading_insets
     (box ~grow:1.0 ~accessibility_identifier:"layout.outliner.horizontal-inset"
     [
@@ -268,38 +464,40 @@ let root_outliner_view (context : Lui_ui.ui_context) model_source visible_source
         ~key:Fun.id ~cmp:String.compare
         ~mount:(fun _ -> View_outliner.with_result_page ~root:true context model_source send
         (View_base.with_selected_signal visible_source
+        (View_base.with_string_prop_signal StyleClass list_style
         (virtual_list ~grow:1.0
            ~data_attrs_signal:(Signal.map (fun current ->
              ["data-scroll-identity", View_base.outliner_scroll_identity current]) model_source)
-           ~style_class:"retained-pane scroll-section-titles"
            ~accessibility_identifier:"list.outliner"
         [
-          box ~height:16 ~accessibility_identifier:"spacer.outliner.top" [];
+          box ~height:16 ~accessibility_identifier:"spacer.outliner.top"
+            ?data_attrs_signal:(Option.map (Signal.map (function
+              | "" -> []
+              | key -> ["data-scroll-key", key; "data-scroll-index", "0"])) scroll_to_top)
+            [];
           if_
             ~test:
               (Signal.map View_base.selected_page_content_title_visible_
                  model_source)
             (column ~gap:0
                [
-                 box ~padding_horizontal:16
+                 box ~padding_horizontal:(View_outliner.page_title_inset context)
                    ~accessibility_identifier:"layout.selected-page.title"
                    [
                      row ~gap:8 ~cross:`center [
                      View_base.node_icon_view ~size:28 (Signal.map (fun (current : Model.logseq_model) ->
                        match current.selected_page with Some page -> View_base.node_icon current page.uuid | None -> "") model_source);
-                     heading ~level:`h3 ~style_class:"scroll-section-title"
-                       ~value:
-                         (reactive View_base.selected_page_title model_source)
-                       ~accessibility_identifier:"title.selected-page" []];
+                     View_outliner.page_heading_text ~accessibility_identifier:"title.selected-page"
+                       (Signal.map View_base.selected_page_title model_source) ];
                    ];
-                 reactive (fun has_properties -> box ~height:(if has_properties then 16 else 12) [])
+                 reactive (fun has_properties -> View_outliner.page_title_spacer ~has_properties ())
                    (Signal.map (fun (model : Model.logseq_model) -> View_property.has_properties model.properties_json) model_source);
                ]);
           View_outliner.node_properties ~root:true context model_source send;
-          View_outliner.outliner_entries context model_source
+          View_outliner.outliner_entries ~prefetch_history ?reset_key:scroll_to_top context model_source
             ~source:
               (Signal.map View_rows.retained_outliner_rows
-                 model_source)
+                 (Signal.cutoff View_rows.retained_rows_inputs_equal model_source))
             send;
           (* The virtual list retains positional slots. A keyed child inside
              a stable container renews appearance even for short journals. *)
@@ -318,28 +516,34 @@ let root_outliner_view (context : Lui_ui.ui_context) model_source visible_source
                     []);
             ];
           View_outliner.page_loading_view model_source;
-          box ~height:120 [];
-          ])));
+          View_outliner.outliner_bottom_spacer ();
+          ]))));
     ])
 
 let retained_journal_pane (context : Lui_ui.ui_context) model_source send
     : t =
-    box ~grow:1.0 ~accessibility_identifier:"pane.journals"
-      [
-        root_outliner_view context
-          (Signal.map View_base.journal_navigation_model model_source)
-          (Signal.map
-             (fun (current : Model.logseq_model) ->
-               View_base.journal_home_visible_
-                 { current with
-                   Model.node_routes = [];
-                   app_navigation_path = [];
-                   search_open = false;
-                   search_navigation_path = [];
-                 })
-             model_source)
-          send;
-      ]
+  let scroll_to_top =
+    if uses_ios_native_header context || Lui_ui.host context = KotlinHost then
+      Some (Signal.map (fun (current : Model.logseq_model) ->
+        if current.home_scroll_request = 0 then ""
+        else "home-top-" ^ string_of_int current.home_scroll_request) model_source)
+    else None in
+  let content =
+    root_outliner_view ?scroll_to_top context
+      (Signal.map View_base.journal_navigation_model model_source)
+      (Signal.map
+         (fun (current : Model.logseq_model) ->
+           View_base.journal_home_visible_
+             { current with
+               Model.node_routes = [];
+               app_navigation_path = [];
+               search_open = false;
+               search_navigation_path = [];
+             })
+         model_source)
+      send
+  in
+  box ~grow:1.0 ~accessibility_identifier:"pane.journals" [content]
 
 let journal_tree_panes (context : Lui_ui.ui_context) model_source send : t
     =
@@ -379,16 +583,17 @@ let journal_tree_panes (context : Lui_ui.ui_context) model_source send : t
 let graph_loading_feedback (context : Lui_ui.ui_context) model_source : t
     =
   if Lui_ui.host context = KotlinHost then
-    column ~grow:1.0 ~main:`center ~cross:`center ~gap:12
-      ~background:"background"
-      ~accessibility_identifier:"journals.loading"
-      [
-        spinner ~accessibility_identifier:"spinner.graph-loading" [];
-        text
-          ~value:
-            (reactive View_base.graph_loading_message model_source)
-          ~foreground:"muted-foreground" [];
-      ]
+    View_base.with_string_prop AlignmentValue "center"
+      (column ~grow:1.0 ~main:`center ~cross:`center ~gap:12
+         ~background:"background"
+         ~accessibility_identifier:"journals.loading"
+         [
+           spinner ~accessibility_identifier:"spinner.graph-loading" [];
+           text
+             ~value:
+               (reactive View_base.graph_loading_message model_source)
+             ~foreground:"muted-foreground" ~text_alignment:`center [];
+         ])
   else
     column ~grow:1.0 ~main:`center ~cross:`center
       ~accessibility_identifier:"journals.loading"
@@ -396,21 +601,30 @@ let graph_loading_feedback (context : Lui_ui.ui_context) model_source : t
 
 let logseq_main_view (context : Lui_ui.ui_context) model_source send : t
     =
+  let shell_model = Signal.cutoff non_outliner_model_equal model_source in
   stack ~grow:1.0
     [
       if_
-        ~test:(reactive View_base.journal_tree_retained_ model_source)
+        ~test:(reactive View_base.journal_tree_retained_ shell_model)
         (journal_tree_panes context model_source send);
       if_
-        ~test:(Signal.map View_base.flashcards_destination_ model_source)
-        (View_flashcards.flashcard_screen model_source send);
+        ~test:(reactive View_base.tasks_destination_ shell_model)
+        (View_outliner.tasks_screen context model_source send);
       if_
-        ~test:(Signal.map View_base.graphs_destination_ model_source)
-        (View_graphs.graphs_screen context model_source send);
+        ~test:(Signal.map View_base.flashcards_destination_ shell_model)
+        (View_flashcards.flashcard_screen
+           ~uses_header:(uses_ios_native_header context || Lui_ui.host context = KotlinHost)
+           ~bottom_spacing:(if uses_ios_native_header context then 64 else 88)
+           shell_model send);
+      View_collaboration.notification_screen
+        ~bottom_spacing:(if uses_ios_native_header context then 72 else 80) shell_model send;
+      if_
+        ~test:(Signal.map View_base.graphs_destination_ shell_model)
+        (View_graphs.graphs_screen context shell_model send);
 
       if_
-        ~test:(Signal.map View_base.graph_loading_visible_ model_source)
-        (graph_loading_feedback context model_source);
+        ~test:(Signal.map View_base.graph_loading_visible_ shell_model)
+        (graph_loading_feedback context shell_model);
     ]
 
 let main_header_model context current =
@@ -419,6 +633,8 @@ let main_header_model context current =
 
 let main_header_leading_content (context : Lui_ui.ui_context)
     ~source:model_source send : t =
+  let allow_during_editing =
+    Lui_ui.platform context = IOS && Lui_ui.host context = SwiftUIHost in
   stack
     [
       if_
@@ -429,7 +645,7 @@ let main_header_leading_content (context : Lui_ui.ui_context)
                && View_base.node_screen_visible_ current)
              model_source)
         (icon_button ~icon:(`app "navigation-back") ~variant:`ghost ~size:`icon
-           ~label:(View_base.tr (Signal.sample model_source) "Back")
+           ~foreground:"foreground" ~label:(View_base.tr (Signal.sample model_source) "Back")
            ~accessibility_identifier:"button.navigation.back"
            ~on_press:(fun _ ->
              ignore (send (Model.BackAppNavigation 1)))
@@ -439,12 +655,14 @@ let main_header_leading_content (context : Lui_ui.ui_context)
           (Signal.map View_base.primary_sidebar_button_visible_
              model_source)
         (icon_button ~icon:(`app "sidebar-toggle") ~variant:`ghost ~size:`icon
+           ?foreground:(if Lui_ui.host context = KotlinHost then Some "foreground" else None)
            ~width:44 ~height:44
            ~label:(View_base.tr (Signal.sample model_source) "Toggle sidebar")
            ~style_class:"drawer-toggle"
            ~accessibility_identifier:"button.sidebar"
            ~disabled_signal:
-             (Signal.map View_base.sidebar_drag_disabled_ model_source)
+             (Signal.map (View_base.sidebar_button_disabled_ ~allow_during_editing)
+                model_source)
            ~on_press:(fun _ ->
              ignore
                (send
@@ -462,40 +680,65 @@ let main_header_title (context : Lui_ui.ui_context) model_source : t =
   let android = Lui_ui.host context = KotlinHost in
   text
     ?grow:(if android then Some 1.0 else None)
+    ?foreground:(if android then Some "foreground" else None)
     ?white_space:(if android then Some `nowrap else None)
     ?text_overflow:(if android then Some `ellipsis else None)
     ~value:
       (reactive
          (fun current ->
-           View_base.main_title (main_header_model context current))
+           let title = View_base.main_title (main_header_model context current) in
+           if View_collaboration.notification_root current then ""
+           else if android then View_base.ellipsize_middle title 16 else title)
          model_source)
     ~style_class:"headline navigation-title" ~accessibility_identifier:"title.main" []
 
-let main_header_sync (context : Lui_ui.ui_context) model_source send : t =
-  stack
-    [
-      if_
-        ~test:
-          (Signal.map View_base.connection_control_visible_ model_source)
-        (View_base.with_label_signal
-           (Signal.map View_base.sync_indicator_label model_source)
-           (icon_button ~label:"Sync status"
-              ~icon:(`app "status-dot")
-              ~variant:`ghost ~size:`icon
-              ~foreground_signal:
-                (Signal.map View_base.sync_indicator_foreground
-                   model_source)
-              ~accessibility_identifier_signal:
-                (Signal.map View_base.sync_accessibility_identifier
-                   model_source)
-              ~on_press:(fun _ ->
-                let current = Signal.sample model_source in
-                ignore (send
-                  (if current.Model.authentication_state = "signedIn"
-                   then Model.OpenSyncDetails
-                   else Model.SignIn)))
-              []));
-    ]
+let open_sync_status model_source send () =
+  let current = Signal.sample model_source in
+  ignore (send (if current.Model.authentication_state = "signedIn" then Model.OpenSyncDetails else Model.SignIn))
+
+let journal_overflow_menu ~android model_source send =
+  box ~width:44 ~height:44 [
+    menu ~icon:(`app "more-horiz")
+      ?foreground:(if android then Some "foreground" else None)
+      ?style_class:(if android then None else Some "capsule")
+      ~label:(View_base.tr (Signal.sample model_source) "More")
+      ~accessibility_identifier:"button.journals.more" [
+        dropdown_menu_item ~icon:(`app "calendar")
+          ~text:(View_base.tr (Signal.sample model_source) "Go to journal")
+          ~accessibility_identifier:"button.journal-calendar"
+          ~on_press:(press send Model.OpenJournalCalendar) [];
+        dropdown_menu_item ~icon:(`app "status-dot")
+          ~foreground_signal:(Signal.map View_base.sync_indicator_foreground model_source)
+          ~text_signal:(Signal.map View_base.sync_indicator_label model_source)
+          ~accessibility_identifier_signal:(Signal.map View_base.sync_accessibility_identifier model_source)
+          ~on_press:(open_sync_status model_source send) []
+      ]
+  ]
+
+let android_header_action action =
+  column ~width:44 ~height:44 ~corner_radius:22
+    ~background:"glass" ~main:`center ~cross:`center [action]
+
+let tasks_options_visible current =
+  View_base.tasks_destination_ current && View_base.node_navigation_inactive_ current
+
+let header_sync_visible current =
+  View_base.connection_control_visible_ current
+  && not (View_base.journal_home_visible_ current || View_collaboration.notification_root current
+          || tasks_options_visible current)
+
+let header_sync_action model_source send =
+  View_base.with_label_signal
+    (Signal.map View_base.sync_indicator_label model_source)
+    (icon_button ~label:(View_base.tr (Signal.sample model_source) "Sync status")
+       ~icon:(`app "status-dot") ~variant:`ghost ~size:`icon
+       ~foreground_signal:(Signal.map View_base.sync_indicator_foreground model_source)
+       ~accessibility_identifier_signal:(Signal.map View_base.sync_accessibility_identifier model_source)
+       ~on_press:(fun _ -> open_sync_status model_source send ()) [])
+
+let main_header_primary_action context model_source send : t =
+  if uses_ios_native_header context then box []
+  else if_ ~test:(Signal.map header_sync_visible model_source) (header_sync_action model_source send)
 
 let active_overflow_menu model_source send : t =
  custom @@ fun context parent ->
@@ -538,7 +781,9 @@ let active_overflow_menu model_source send : t =
          (if kotlin_host then
             dropdown_menu_item
               ~text_signal:
-                (Signal.map View_base.active_page_favorite_label model_source)
+                (Signal.map (fun current ->
+                   View_base.tr current (View_base.active_page_favorite_label current))
+                   model_source)
               ~icon_signal:
                 (Signal.map
                    (fun current ->
@@ -553,7 +798,9 @@ let active_overflow_menu model_source send : t =
           else
             dropdown_menu_item
               ~text_signal:
-                (Signal.map View_base.active_page_favorite_label model_source)
+                (Signal.map (fun current ->
+                   View_base.tr current (View_base.active_page_favorite_label current))
+                   model_source)
               ~on_press:(press send Model.ToggleActivePageFavorite)
               []);
        if_dropdown_menu_item ~test:(own (Signal.map (fun source -> Option.is_some source) rename_source))
@@ -604,8 +851,9 @@ let active_overflow_menu model_source send : t =
      ]
    in
    let menu = if kotlin_host then
-     menu ~icon:(`app "more-vert") ~label:(View_base.tr (Signal.sample model_source) "More")
-       ~accessibility_identifier:"button.overflow-menu" entries
+     android_header_action
+       (menu ~icon:(`app "more-horiz") ~foreground:"foreground" ~label:(View_base.tr (Signal.sample model_source) "More")
+          ~accessibility_identifier:"button.overflow-menu" entries)
    else
      box ~width:44 ~height:44
        [ menu ~icon:(`app "more-horiz") ~style_class:"capsule" ~label:(View_base.tr (Signal.sample model_source) "More")
@@ -625,22 +873,48 @@ let active_overflow_menu model_source send : t =
            model_source property (fun () -> Signal.set editing None)) (Signal.value editing));
    ]))
 
-let main_header_connection model_source send : t =
-  stack
-    [
-      if_
-        ~test:
-          (Signal.map View_base.connection_control_visible_ model_source)
-        (custom @@ fun context parent ->
-          mount context ?parent (stack [
-               if_ ~test:(Signal.map View_base.connection_settings_visible_ model_source)
-                 (icon_button ~icon:(`app "calendar") ~label:(View_base.tr (Signal.sample model_source) "Go to journal")
-                    ~variant:`ghost ~size:`icon ~width:44 ~height:44
-                    ~accessibility_identifier:"button.journal-calendar"
-                    ~on_press:(press send Model.OpenJournalCalendar) []);
-               if_ ~test:(Signal.map View_base.active_page_actions_visible_ model_source)
-                 (active_overflow_menu model_source send)]));
-    ]
+let header_selection_active current =
+  match View_base.active_node_projection current with
+     | Some route -> route.Model.node_outliner_selected_block_ids <> []
+     | None -> View_base.bottom_chrome_selection_ current
+
+let selection_done model_source send =
+  icon_button ~icon:(`app "selection-done") ~variant:`ghost ~size:`icon ~width:44 ~height:44
+    ~style_class:"system-toolbar-icon" ~label:(View_base.tr (Signal.sample model_source) "Done")
+    ~accessibility_identifier:"button.outliner.selection.done"
+    ~on_press:(press send (Model.PerformOutlinerToolbarAction "unselect")) []
+
+let header_trailing_actions context model_source send =
+  let android = Lui_ui.host context = KotlinHost in
+  let wrap action = if android then android_header_action action else action in
+  let visible current test = View_base.connection_control_visible_ current && test current in
+  [
+    if_ ~test:(Signal.map (fun current -> View_collaboration.notification_root current
+      && View_collaboration.ready current) model_source)
+      (wrap (View_collaboration.notification_menu ~android model_source send));
+    if_ ~test:(Signal.map (fun current ->
+      uses_ios_native_header context && visible current View_base.graphs_destination_) model_source)
+      (icon_button ~icon:(`app "add") ~variant:`ghost ~width:44 ~height:44
+         ~style_class:"system-toolbar-icon"
+         ~label:(View_base.tr (Signal.sample model_source) "Add sync graph")
+         ~accessibility_identifier:"button.graph-add" ~on_press:(press send Model.OpenCreateGraph) []);
+    if_ ~test:(Signal.map (fun current -> visible current View_base.journal_home_visible_) model_source)
+      (wrap (journal_overflow_menu ~android model_source send));
+    if_ ~test:(Signal.map (fun current ->
+      (android || uses_ios_native_header context) && visible current tasks_options_visible) model_source)
+      (wrap (View_outliner.tasks_menu ~android model_source send));
+    if_ ~test:(Signal.map (fun current -> visible current View_base.active_page_actions_visible_) model_source)
+      (active_overflow_menu model_source send);
+  ]
+
+let main_header_connection model_source send : t = custom @@ fun context parent ->
+  let selecting = Signal.map header_selection_active model_source in
+  let controls = stack (header_trailing_actions context model_source send) in
+  if Lui_ui.host context = SwiftUIHost then
+    mount context ?parent (stack [box [controls]; box [selection_done model_source send]])
+  else
+    mount context ?parent (reactive (fun selecting ->
+      if selecting then selection_done model_source send else controls) selecting)
 
 let native_node_destination ~source:title_source content : t =
  custom @@ fun context parent ->
@@ -671,14 +945,7 @@ let native_node_screen (context : Lui_ui.ui_context) model_source
              (if View_base.node_title_visible_ current then ""
               else View_base.active_node_title current))
            route_model_source)
-      (column ~gap:0 [
-        View_outliner.node_screen context route_model_source send;
-        if_ ~test:(Signal.map2 (fun (current : Model.logseq_model) ((route : Model.node_projection), active) ->
-          active && route.node_outliner_selected_block_ids <> []
-          && Option.fold ~none:false ~some:(fun (active : Model.node_projection) -> active.node_uuid = route.node_uuid)
-            (Model.last_opt current.node_routes)) model_source route_source)
-          (View_outliner.outliner_selection_toolbar context route_model_source send);
-      ])
+      (View_outliner.node_screen context route_model_source send)
 
 let native_node_stack context model_source ~source:routes_source send =
   keyed
@@ -699,19 +966,23 @@ let native_search_view ?base (_context : Lui_ui.ui_context) model_source send :
  custom @@ fun context parent ->
    let node = Lui_ui.extension context "native-search-presentation" in
    attach context parent node;
+   let shell_model =
+     Signal.own_signal context.Lui_ui.ui_scope
+       (Signal.cutoff non_outliner_model_equal model_source)
+   in
    let presented_source =
-     Signal.map View_base.model_search_open_ model_source
+     Signal.map View_base.model_search_open_ shell_model
    in
    let depth_source =
-     Signal.map View_base.search_navigation_depth model_source
+     Signal.map View_base.search_navigation_depth shell_model
    in
-   let query_source = Signal.map View_base.model_search_query model_source in
+   let query_source = Signal.map View_base.model_search_query shell_model in
    Lui_ui.extension_property_signal context node "back-title"
-     (Signal.map (fun current -> StringValue (View_base.tr current "Back")) model_source);
+     (Signal.map (fun current -> StringValue (View_base.tr current "Back")) shell_model);
    Lui_ui.extension_property_signal context node "clear-title"
-     (Signal.map (fun current -> StringValue (View_base.tr current "Clear")) model_source);
+     (Signal.map (fun current -> StringValue (View_base.tr current "Clear")) shell_model);
    Lui_ui.extension_property_signal context node "close-title"
-     (Signal.map (fun current -> StringValue (View_base.tr current "Close")) model_source);
+     (Signal.map (fun current -> StringValue (View_base.tr current "Close")) shell_model);
    Lui_ui.extension_property_signal context node "presented"
      (Signal.map View_base.bool_wire_value presented_source);
    Lui_ui.extension_property_signal context node "depth"
@@ -721,13 +992,13 @@ let native_search_view ?base (_context : Lui_ui.ui_context) model_source send :
    Lui_ui.extension_property_signal context node "status-title"
      (Signal.map (fun current ->
        let status = View_base.search_result_status current in
-       StringValue (if status = "" then View_base.tr current "Search" else status)) model_source);
+       StringValue (if status = "" then View_base.tr current "Search" else status)) shell_model);
    Lui_ui.extension_property_signal context node "title"
      (Signal.map (fun (current : Model.logseq_model) -> StringValue
        (if Lui_ui.host context = SwiftUIHost || current.search_navigation_path = [] then View_base.tr current "Search"
-        else View_base.active_node_title current)) model_source);
+        else View_base.active_node_title current)) shell_model);
    Lui_ui.extension_property_signal context node "bottom-occupies-layout-space"
-     (Signal.map (fun current -> BoolValue (View_base.search_editor_active_ current)) model_source);
+     (Signal.map (fun current -> BoolValue (View_base.search_editor_active_ current)) shell_model);
    Lui_ui.on_event context node (fun input_event ->
        ignore (View_base.handle_native_search_event input_event send));
    if Lui_ui.host context = KotlinHost then
@@ -736,26 +1007,27 @@ let native_search_view ?base (_context : Lui_ui.ui_context) model_source send :
          [
            column ~grow:1.0
              ~display_signal:(Signal.map (fun current ->
-               if View_base.kotlin_app_root_visible_ current then `contents else `none) model_source)
+               if View_base.kotlin_app_root_visible_ current then `contents else `none) shell_model)
              [logseq_main_view context (Signal.map View_base.navigation_root_model model_source) send];
            column ~grow:1.0
              ~display_signal:(Signal.map (fun (current : Model.logseq_model) ->
-               if current.search_open then `none else `contents) model_source)
+               if current.search_open then `none else `contents) shell_model)
              [native_node_stack context model_source
-               ~source:(Signal.map Model.app_node_routes model_source) send];
+               ~source:(Signal.map Model.app_node_routes shell_model) send];
            if_
              ~test:
                (Signal.map View_base.kotlin_search_root_visible_
-                  model_source)
+                  shell_model)
              (column ~grow:1.0 ~background:"background"
-                [ search_screen model_source send ]);
+                [ search_screen shell_model send ]);
            native_node_stack context model_source
-             ~source:(Signal.map View_base.search_node_routes model_source) send;
+             ~source:(Signal.map View_base.search_node_routes shell_model) send;
          ])
      in
      ignore (mount context ~parent:node (if_ ~test:(Signal.map (fun (current : Model.logseq_model) ->
-       current.search_open && current.search_navigation_path <> []) model_source)
-       (active_overflow_menu model_source send)));
+       current.search_open && current.search_navigation_path <> []) shell_model)
+       (reactive (fun selecting -> if selecting then selection_done shell_model send
+          else active_overflow_menu shell_model send) (Signal.map header_selection_active shell_model))));
      node
    else (
      ignore
@@ -767,39 +1039,80 @@ let native_search_view ?base (_context : Lui_ui.ui_context) model_source send :
      (* Keep the chrome anchor present while idle so native route indices stay stable. *)
      ignore
        (mount context ~parent:node (column ~gap:0
-           [if_ ~test:(reactive View_base.search_editor_active_ model_source)
-              (main_bottom_chrome context model_source send)]));
+           [if_ ~test:(reactive (fun current ->
+              View_base.search_editor_active_ current || header_selection_active current
+              || current.Model.discussion_composition <> None) model_source)
+              (main_bottom_chrome ~search_page:true context model_source send)]));
      ignore (mount context ~parent:node (main_header_connection model_source send));
      ignore
        (mount context ~parent:node (native_node_stack context model_source
            ~source:(reactive View_base.search_node_routes model_source) send));
      node)
 
+let android_main_header context model_source send =
+  let header controls =
+    row ~cross:`center ~gap:8 ~height:64 ~padding_horizontal:16
+      ~accessibility_identifier:"header.main"
+      (android_header_action (main_header_leading context model_source send) :: controls) in
+  let title = dyn (function
+      | `Journals -> column ~grow:1.0 ~cross:`center [View_sidebar.android_graph_switch model_source send]
+      | `Tasks -> box ~grow:1.0 []
+      | `Page -> main_header_title context model_source)
+    (Signal.map (fun current ->
+      if View_base.journals_sidebar_selected_ current && View_base.app_navigation_depth current = 0
+      then `Journals
+      else if tasks_options_visible current then `Tasks
+      else `Page) model_source) in
+  let default_header = header [
+    title;
+    reactive (fun selecting ->
+      if selecting then android_header_action (selection_done model_source send)
+      else
+        row ~cross:`center ~gap:8
+          (if_ ~test:(Signal.map header_sync_visible model_source)
+             (android_header_action (header_sync_action model_source send))
+           :: header_trailing_actions context model_source send))
+      (Signal.map header_selection_active model_source);
+  ] in
+  let flashcard_header =
+    View_flashcards.android_flashcard_header model_source send
+      ~render:(fun menu add ->
+        header [column ~grow:1.0 ~cross:`center [menu]; android_header_action add]) in
+  if_ ~test:(Signal.map (fun (current : Model.logseq_model) -> not current.search_open) model_source)
+    (dyn (fun flashcards -> if flashcards then flashcard_header else default_header)
+       (Signal.map View_base.flashcards_destination_ model_source))
+
 let native_navigation_view (_context : Lui_ui.ui_context) model_source send
     : t =
  custom @@ fun context parent ->
    let node = Lui_ui.extension context "native-navigation-stack" in
    attach context parent node;
+   let shell_model = Signal.own_signal context.ui_scope
+     (Signal.cutoff non_outliner_model_equal model_source) in
    let depth_source =
-     Signal.map View_base.app_navigation_depth model_source
+     Signal.map View_base.app_navigation_depth shell_model
    in
    let back_depth_source =
-     Signal.map View_base.app_back_depth model_source
+     Signal.map View_base.app_back_depth shell_model
    in
    let bottom_occupies_source =
      Signal.map View_base.bottom_chrome_occupies_layout_space_
-       model_source
+       shell_model
    in
    let composer_dismissal_source =
-     Signal.map View_base.bottom_chrome_expanded_composer_ model_source
+     Signal.map (fun current -> current.Model.discussion_composition <> None
+       || View_base.bottom_chrome_expanded_composer_
+          ~primary_tabs:(uses_ios_native_header context || Lui_ui.host context = KotlinHost) current) shell_model
    in
    let title_source =
      Signal.map
        (fun current ->
          let current = main_header_model context current in
-         if View_base.selected_page_content_title_visible_ current then ""
+         if (uses_ios_native_header context && View_base.tasks_destination_ current)
+           || View_collaboration.notification_root current
+           || (View_base.journals_destination_ current && View_base.selected_page_content_title_visible_ current) then ""
          else View_base.main_title current)
-       model_source
+       shell_model
    in
    Lui_ui.extension_property_signal context node "depth"
      (Signal.map View_base.int_wire_value depth_source);
@@ -813,6 +1126,8 @@ let native_navigation_view (_context : Lui_ui.ui_context) model_source send
      (Signal.map View_base.bool_wire_value composer_dismissal_source);
    Lui_ui.extension_property_signal context node "title"
      (Signal.map View_base.string_wire_value title_source);
+   Lui_ui.extension_property_signal context node "selection-active"
+     (Signal.map (fun current -> BoolValue (header_selection_active current)) shell_model);
    Lui_ui.on_event context node (fun input_event ->
        ignore
          (View_base.handle_native_navigation_event input_event send));
@@ -826,32 +1141,15 @@ let native_navigation_view (_context : Lui_ui.ui_context) model_source send
            [
              column ~grow:1.0
                [
-                 if_ ~test:(Signal.map (fun (current : Model.logseq_model) -> not current.search_open) model_source)
-                 (row ~cross:`center ~gap:8 ~height:64 ~padding_horizontal:16
-                   ~accessibility_identifier:"header.main"
-                   [
-                     column ~width:44 ~height:44 ~corner_radius:22
-                       ~background:"glass" ~main:`center ~cross:`center
-                       [ main_header_leading context model_source send ];
-                     main_header_title context model_source;
-                     box ~corner_radius:22 ~background:"glass"
-                       ~padding_horizontal:6
-                       [
-                         row ~cross:`center ~gap:4
-                           [
-                             main_header_sync context model_source send;
-                             main_header_connection model_source send;
-                           ];
-                       ];
-                   ]);
+                 android_main_header context shell_model send;
                  stack ~grow:1.0
                    [ native_search_view context model_source send ];
                ];
              if_
-               ~test:(Signal.map View_base.asset_preview_ model_source)
+               ~test:(Signal.map View_base.asset_preview_ shell_model)
                (file_preview
                   ~path_signal:
-                    (Signal.map View_base.asset_preview_path model_source)
+                    (Signal.map View_base.asset_preview_path shell_model)
                   ~on_dismiss:(press send Model.DismissAssetPreview)
                   []);
            ]));
@@ -860,19 +1158,34 @@ let native_navigation_view (_context : Lui_ui.ui_context) model_source send
      node)
    else (
      ignore
-       (mount context ~parent:node (column
-           [
-             logseq_main_view context (Signal.map View_base.navigation_root_model model_source) send;
-             if_
-               ~test:(Signal.map View_base.bottom_chrome_selection_
-                        model_source)
-               (View_outliner.outliner_selection_toolbar context model_source send);
-           ]));
+       (mount context ~parent:node (column [
+          logseq_main_view context (Signal.map View_base.navigation_root_model model_source) send;
+        ]));
      ignore
        (mount context ~parent:node (main_header_leading context model_source send));
-     ignore (mount context ~parent:node (main_header_title context model_source));
+     let title_slot =
+       if uses_ios_native_header context then
+         let viewport = Signal.map (fun (current : Model.logseq_model) -> current.viewport_width) model_source in
+         let width = Signal.map (fun viewport ->
+           (* Reserve room for the sidebar toggle and the overflow menu. *)
+           max 44 (min 320 (viewport - 2 * 44 - 2 * 16 - 2 * 12))) viewport in
+         (* Give the native toolbar its settled title width before showing the menu. *)
+         let display = Signal.map (fun width -> if width > 0 then "block" else "none") viewport in
+         let title = box ~accessibility_identifier:"title.main"
+           [View_base.with_string_prop_signal DisplayValue display
+              (box [View_base.with_int_prop_signal WidthValue width
+                (View_sidebar.native_graph_switch ~min_height:28 ~foreground:"muted-foreground" model_source send)])] in
+         dyn (function
+           | `Flashcards -> box [View_flashcards.flashcard_toolbar model_source send]
+           | `Journals -> title
+           | `Page -> box []) (Signal.map (fun current ->
+             if View_base.flashcards_destination_ current then `Flashcards
+             else if View_base.journals_sidebar_selected_ current then `Journals
+             else `Page) model_source)
+       else main_header_title context model_source in
+     ignore (mount context ~parent:node title_slot);
      ignore
-       (mount context ~parent:node (main_header_sync context model_source send));
+       (mount context ~parent:node (main_header_primary_action context model_source send));
      ignore
        (mount context ~parent:node (main_header_connection model_source send));
      ignore
@@ -911,7 +1224,7 @@ let native_navigation_view (_context : Lui_ui.ui_context) model_source send
                  ~label:(View_base.tr (Signal.sample model_source) "Search")
                  ~accessibility_identifier:"button.navigation.search"
                  ~on_press:(press send Model.OpenSearch) [];
-               icon_button ~icon:(`app "composer-add") ~variant:`ghost ~size:`icon
+               icon_button ~icon:(`app "capture-circle") ~variant:`ghost ~size:`icon
                  ~style_class:"system-toolbar-icon"
                  ~width:44 ~height:44 ~foreground:"foreground"
                  ~label:(View_base.tr (Signal.sample model_source) "Capture")
@@ -957,53 +1270,59 @@ let authentication_content (context : Lui_ui.ui_context) model_source
 let authentication_screen (context : Lui_ui.ui_context) model_source send
     : t =
   if Lui_ui.host context = KotlinHost then
-    column ~accessibility_identifier:"screen.authentication" ~grow:1.0
-      ~main:`center ~cross:`stretch ~padding:32
-      [ authentication_content context model_source send ]
+    overlay ~accessibility_identifier:"screen.authentication" ~grow:1.0
+      ~alignment:`center
+      [ box [];
+        scroll ~max_width:464 ~padding:32
+          [authentication_content context model_source send] ]
   else
     column ~accessibility_identifier:"screen.authentication" ~grow:1.0
       ~container_relative_frame:`vertical ~main:`center ~cross:`center
-      ~padding:32
-      [ authentication_content context model_source send ]
+      [ view_that_fits ~orientation:`vertical
+          [ column ~padding_horizontal:32 ~padding_vertical:64 ~cross:`center
+              [authentication_content context model_source send];
+            scroll ~max_width:464 ~padding_horizontal:32 ~padding_vertical:64
+              [authentication_content context model_source send] ] ]
 
 let application_main_content (context : Lui_ui.ui_context) model_source
     send : t =
+  let shell_model = Signal.cutoff non_outliner_model_equal model_source in
   let content_children : t list =
     if Lui_ui.platform context = AndroidOS then
       [
         if_
-          ~test:(reactive View_base.main_screen_visible_ model_source)
+          ~test:(reactive View_base.main_screen_visible_ shell_model)
           (native_navigation_view context model_source send);
         if_
           ~test:
             (Signal.map View_base.graph_picker_screen_visible_
-               model_source)
-          (View_graphs.graph_picker_screen context model_source send);
+               shell_model)
+          (View_graphs.graph_picker_screen context shell_model send);
         if_
-          ~test:(reactive View_base.model_settings_open_ model_source)
-          (View_settings.settings_sheet context model_source send);
+          ~test:(reactive View_base.model_settings_open_ shell_model)
+          (View_settings.settings_sheet context shell_model send);
         if_
           ~test:(Signal.map View_base.model_create_graph_open_
-                   model_source)
-          (View_graphs.graph_create_sheet context model_source send);
+                   shell_model)
+          (View_graphs.graph_create_sheet context shell_model send);
         if_
           ~test:(Signal.map View_base.graph_deletion_pending_
-                   model_source)
-          (View_graphs.graph_delete_dialog context model_source send);
+                   shell_model)
+          (View_graphs.graph_delete_dialog context shell_model send);
         if_
           ~test:(Signal.map View_base.model_graph_password_open_
-                   model_source)
-          (View_graphs.graph_password_sheet context model_source send);
+                   shell_model)
+          (View_graphs.graph_password_sheet context shell_model send);
         if_
-          ~test:(Signal.map View_base.node_deletion_pending_ model_source)
-          (View_settings.page_delete_dialog model_source context send);
+          ~test:(Signal.map View_base.node_deletion_pending_ shell_model)
+          (View_settings.page_delete_dialog shell_model context send);
         if_
-          ~test:(Signal.map View_base.sign_out_pending_ model_source)
-          (View_settings.sign_out_dialog model_source context send);
+          ~test:(Signal.map View_base.sign_out_pending_ shell_model)
+          (View_settings.sign_out_dialog shell_model context send);
         if_
           ~test:(Signal.map View_base.model_sync_details_open_
-                   model_source)
-          (View_settings.sync_status_sheet context model_source send);
+                   shell_model)
+          (View_settings.sync_status_sheet context shell_model send);
       ]
     else
       [
@@ -1015,15 +1334,15 @@ let application_main_content (context : Lui_ui.ui_context) model_source
                { base with search_open = false; search_navigation_path = [] }) model_source) send)
              context model_source send);
         if_
+          ~test:(Signal.map (fun current ->
+            (Lui_ui.platform context <> IOS || Lui_ui.host context <> SwiftUIHost)
+            && View_base.authentication_screen_visible_ current) model_source)
+          (authentication_screen context model_source send);
+        if_
           ~test:
             (Signal.map View_base.graph_picker_screen_visible_
                model_source)
           (View_graphs.graph_picker_screen context model_source send);
-        if_
-          ~test:
-            (Signal.map View_base.authentication_screen_visible_
-               model_source)
-          (authentication_screen context model_source send);
         if_
           ~test:(reactive View_base.model_settings_open_ model_source)
           (View_settings.settings_sheet context model_source send);
@@ -1079,9 +1398,46 @@ let application_main_content (context : Lui_ui.ui_context) model_source
   overlay ~alignment:`top ~accessibility_identifier:"capture.confirmation.overlay"
     [content; confirmation]
 
+let application_sidebar model_source send ~width main : t =
+  let sidebar_model = Signal.cutoff non_outliner_model_equal model_source in
+  let selected = Signal.cutoff Bool.equal (Signal.map View_base.drawer_selected_ sidebar_model) in
+  let disabled = Signal.cutoff Bool.equal (Signal.map View_base.drawer_disabled_ sidebar_model) in
+  let navigate open_ = ignore (send (if open_ then Model.OpenSidebar else Model.CloseSidebar)) in
+  let shell main panel =
+    drawer ~selected_signal:selected ~disabled_signal:disabled ~width
+      ~label:(View_base.tr (Signal.sample sidebar_model) "Navigation")
+      ~accessibility_identifier:"application.shell" ~on_toggle:navigate main panel in
+  custom (fun context parent ->
+    let ios = Lui_ui.platform context = IOS && Lui_ui.host context = SwiftUIHost in
+    let android = Lui_ui.platform context = AndroidOS && Lui_ui.host context = KotlinHost in
+    let settings = View_sidebar.sidebar_settings context sidebar_model send in
+    let panel settings = View_sidebar.sidebar_view context sidebar_model send ~settings in
+    if not (ios || android) then
+      mount context ?parent (shell main (panel (Some settings)))
+    else
+      let node = Lui_ui.extension context "sidebar-overlay" in
+      attach context parent node;
+      Lui_ui.extension_property_signal context node "open" (Signal.map (fun open_ -> BoolValue open_) selected);
+      Lui_ui.extension_property_signal context node "enabled" (Signal.map (fun disabled -> BoolValue (not disabled)) disabled);
+      Lui_ui.extension_property context node "width" (IntValue width);
+      Lui_ui.extension_property_signal context node "dismiss-label"
+        (Signal.map (fun current -> StringValue (View_base.tr current "Close sidebar")) sidebar_model);
+      let child key body = custom (fun context parent ->
+        let id = mount context ?parent body in
+        Lui_ui.extension_property context node key (IntValue id);
+        id) in
+      Lui_ui.on_event context node (function
+        | ExtensionEvent (_, _, "open", _) -> navigate true
+        | ExtensionEvent (_, _, "close", _) -> navigate false
+        | _ -> ());
+      let settings = child "settings-id" settings in
+      let panel = panel (if android then None else Some settings) in
+      ignore (mount context ~parent:node (shell (child "main-id" main) (child "panel-id" panel)));
+      if android then ignore (mount context ~parent:node settings);
+      node)
+
 let application_drawer_view (context : Lui_ui.ui_context) model_source send : t =
   let drawer_main = application_main_content context model_source send in
-  let drawer_panel = View_sidebar.sidebar_view context model_source send in
   if Lui_ui.platform context = AndroidOS then
     if Lui_ui.host context = KotlinHost then
       stack ~grow:1.0
@@ -1093,20 +1449,7 @@ let application_drawer_view (context : Lui_ui.ui_context) model_source send : t 
             (authentication_screen context model_source send);
           if_
             ~test:(reactive View_base.application_shell_visible_ model_source)
-            (drawer
-               ~selected_signal:
-                 (Signal.map View_base.drawer_selected_ model_source)
-               ~disabled_signal:
-                 (Signal.map View_base.drawer_disabled_ model_source)
-               ~width:320 ~label:(View_base.tr (Signal.sample model_source) "Navigation")
-               ~accessibility_identifier:"application.shell"
-               ~on_toggle:(fun open_ ->
-                   ignore
-                     (send
-                        (if open_ then Model.OpenSidebar
-                         else Model.CloseSidebar))
-                 )
-               drawer_main drawer_panel);
+            (application_sidebar model_source send ~width:320 drawer_main);
         ]
     else
       stack ~grow:1.0 ~container_relative_frame:`both
@@ -1118,20 +1461,7 @@ let application_drawer_view (context : Lui_ui.ui_context) model_source send : t 
             (authentication_screen context model_source send);
           if_
             ~test:(reactive View_base.application_shell_visible_ model_source)
-            (drawer
-               ~selected_signal:
-                 (Signal.map View_base.drawer_selected_ model_source)
-               ~disabled_signal:
-                 (Signal.map View_base.drawer_disabled_ model_source)
-               ~width:360 ~label:(View_base.tr (Signal.sample model_source) "Navigation")
-               ~accessibility_identifier:"application.shell"
-               ~on_toggle:(fun open_ ->
-                   ignore
-                     (send
-                        (if open_ then Model.OpenSidebar
-                         else Model.CloseSidebar))
-                 )
-               drawer_main drawer_panel);
+            (application_sidebar model_source send ~width:360 drawer_main);
         ]
   else
     let ios_drawer = Lui_ui.platform context = IOS && Lui_ui.host context = SwiftUIHost in
@@ -1143,26 +1473,23 @@ let application_drawer_view (context : Lui_ui.ui_context) model_source send : t 
           | _ -> []) dark_theme in
         themed ~tokens_signal:tokens drawer_main
       else drawer_main in
-    let shell =
-      drawer
-        ~selected_signal:
-          (Signal.map View_base.drawer_selected_ model_source)
-        ~disabled_signal:
-          (Signal.map View_base.drawer_disabled_ model_source)
-        ~width:360 ~label:(View_base.tr (Signal.sample model_source) "Navigation")
-        ~accessibility_identifier:"application.shell"
-        ~on_toggle:(fun open_ ->
-            ignore
-              (send
-                 (if open_ then Model.OpenSidebar else Model.CloseSidebar))
-          )
-        drawer_main drawer_panel in
+    let shell = application_sidebar model_source send ~width:360 drawer_main in
     if ios_drawer then
-      (* The drawer fades the moving page toward its own background token. *)
       let tokens = Signal.map (function
         | "black" -> [ "background", Lui_ui.Adaptive { light = "#FCFCFC"; dark = "#2C2C2C" } ]
         | _ -> []) dark_theme in
-      themed ~tokens_signal:tokens shell
+      let welcome =
+        overlay ~grow:1.0
+          [ authentication_screen context model_source send;
+            align `top_trailing (row ~padding:12
+              [View_sidebar.sidebar_settings context model_source send]);
+            if_
+              ~test:(reactive View_base.model_settings_open_ model_source)
+              (View_settings.settings_sheet context model_source send) ] in
+      stack ~grow:1.0
+        [ if_ ~test:(reactive View_base.authentication_screen_visible_ model_source) welcome;
+          if_ ~test:(reactive View_base.application_shell_visible_ model_source)
+            (themed ~tokens_signal:tokens (box ~grow:1.0 [shell])) ]
     else shell
 
 let application_view (context : Lui_ui.ui_context) model_source send : t =
@@ -1172,8 +1499,11 @@ let application_view (context : Lui_ui.ui_context) model_source send : t =
     let node = Lui_ui.extension context "native-pdf-workspace" in
     attach context parent node;
     Lui_ui.extension_property_signal context node "payload"
-      (Signal.map (fun (current : Model.logseq_model) ->
-        View_base.string_wire_value (Option.value ~default:"null" current.pdf_workspace)) model_source);
+      (Signal.own_signal context.ui_scope
+        (Signal.cutoff (=)
+          (Signal.own_signal context.ui_scope
+            (Signal.map (fun (current : Model.logseq_model) ->
+              View_base.string_wire_value (Option.value ~default:"null" current.pdf_workspace)) model_source))));
     Lui_ui.on_event context node (function
       | ExtensionEvent (_, _, "event", values) ->
         (match String_map.find_opt "payload" values with
@@ -1184,6 +1514,10 @@ let application_view (context : Lui_ui.ui_context) model_source send : t =
     node
 
 let logseq_view context model_source send : t =
+  let shell_model = Signal.cutoff non_outliner_model_equal model_source in
   stack ~grow:1.0 [application_view context model_source send;
-    if_ ~test:(Signal.map (fun (current : Model.logseq_model) -> current.authentication_form.opened) model_source)
-      (View_authentication.sheet model_source send)]
+    View_collaboration.overlays shell_model send;
+    View_outliner.task_dates_dialog shell_model send;
+    View_outliner.composer_task_date_dialog shell_model send;
+    if_ ~test:(Signal.cutoff Bool.equal (Signal.map (fun (current : Model.logseq_model) -> current.authentication_form.opened) shell_model))
+      (View_authentication.sheet shell_model send)]

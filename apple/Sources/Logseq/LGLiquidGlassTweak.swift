@@ -24,6 +24,12 @@ enum LGLiquidGlassTweak {
                 }
                 let shape: LGLiquidGlassSurface.Shape
                 switch shapeName {
+                case "bottom-capture":
+                    return AnyView(content.modifier(LGBottomBarGlass(surface: .capture)))
+                case "bottom-actions":
+                    return AnyView(content.modifier(LGBottomBarActions()))
+                case "bottom-search":
+                    return AnyView(content.modifier(LGBottomBarGlass(surface: .trailing)))
                 case "circle":
                     shape = .circle
                 case "container":
@@ -43,6 +49,89 @@ enum LGLiquidGlassTweak {
                 return AnyView(content.modifier(LGLiquidGlassSurface(shape: shape)))
             }
         )
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var lgUsesSideCaptureActions = false
+}
+
+@MainActor
+struct LGBottomChromeSwitch: View {
+    let context: LUIAppleExtensionViewContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    static func register(in registry: LUIAppleExtensionRegistry) throws {
+        try registry.register(LUIAppleExtension(
+            identifier: "bottom-chrome-switch",
+            fingerprint: "lui-extension-v1|20:bottom-chrome-switch|profiles:ios/swiftui|standard-children:1|children:|properties:16:selection-active:bool:required:none|events:",
+            acceptsStandardChildren: true,
+            properties: [.init(name: "selection-active", kind: .bool, isRequired: true)]
+        ) { AnyView(LGBottomChromeSwitch(context: $0)) })
+    }
+
+    var body: some View {
+        let _ = context.revision
+        let selectionActive = context.property("selection-active") == .bool(true)
+        let children = context.childIDs
+        ZStack(alignment: .bottom) {
+            if children.count == 2 {
+                if selectionActive {
+                    chrome(children[1])
+                } else {
+                    chrome(children[0])
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: selectionActive)
+    }
+
+    private func chrome(_ id: Int) -> some View {
+        // Fade each capsule with its own icons, with a brief overlap on exchange.
+        context.content(for: id)
+            .compositingGroup()
+            .transition(reduceMotion ? .identity : .asymmetric(
+                insertion: .opacity.animation(.easeOut(duration: 0.12).delay(0.06)),
+                removal: .opacity.animation(.easeIn(duration: 0.12))
+            ))
+    }
+}
+
+private struct LGBottomBarActions: ViewModifier {
+    @Environment(\.lgUsesSideCaptureActions) private var usesSideCaptureActions
+    #if os(iOS)
+    @Environment(\.lgPlatformPresentation) private var presentation
+    #endif
+
+    func body(content: Content) -> some View {
+        if !usesSideCaptureActions {
+            content.modifier(LGBottomBarGlass(surface: .trailing))
+                #if os(iOS)
+                // A held Capture button can release after the picker has opened.
+                .disabled(presentation?.attachmentService == .quickPhotos)
+                #endif
+        }
+    }
+}
+
+struct LGBottomBarGlass: ViewModifier {
+    enum Surface {
+        case capture
+        case selection
+        case trailing
+    }
+
+    let surface: Surface
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(surface != .capture), in: .capsule)
+        } else if surface == .capture {
+            content.background(.regularMaterial, in: Capsule())
+        } else {
+            content.modifier(LGLiquidGlassSurface(shape: .capsule))
+        }
     }
 }
 

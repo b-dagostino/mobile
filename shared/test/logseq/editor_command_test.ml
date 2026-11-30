@@ -146,6 +146,25 @@ let links_and_dates_use_shared_prompts () = R.with_runtime (fun session runtime 
   check_eq (List.length (Graph_runtime.pending_operations runtime)) before;
   check ~msg:"invalid input leaves the prompt open" (member "autocomplete" (state (snapshot session)) <> `Null))
 
+let date_commands_survive_late_native_caret_events () = R.with_runtime (fun session _ _ ->
+  let open_picker query label kind =
+    ignore (start session ("/" ^ query));
+    let opened = command session label in
+    let moved = event session "caretMoved" ["caretUTF16Offset", `Int 0] in
+    check_eq (member "kind" (member "autocomplete" (state moved))) (`String kind);
+    check_eq (draft moved) (draft opened)
+  in
+  open_picker "date" "Date picker" "date";
+  let inserted = submit session "2026-10-23" in
+  check ~msg:"the Date picker still inserts a journal reference"
+    (String_kit.starts_with ~prefix:"[[" (text (member "title" (draft inserted))));
+  open_picker "schedule" "Scheduled" "scheduled";
+  ignore (submit session "1792719000000");
+  save session;
+  let prop = Node_property_test.property "logseq.property/scheduled"
+    (Node_property_test.result (Node_property_test.read session Q.alpha)) in
+  check_eq (member "editorValue" prop) (`String "1792719000000"))
+
 let embeds_delete_only_the_wrapper () = R.with_runtime (fun session runtime conn ->
   let child = "30000000-0000-4000-8000-000000000002" in
   rebase runtime conn (R.entity 101 child "Source child" @ [
@@ -515,6 +534,20 @@ let typed_quote_marker_converts_only_ordinary_blocks () =
       (Some (Ds.Keyword (if label = "Math block" then "math" else "code")))))
     ["Code block"; "Calculator"; "Math block"]
 
+let composing_quote_marker_converts_only_on_commit () =
+  R.with_runtime (fun session runtime _ ->
+    ignore (start session "");
+    let title = ">Batched quote" in
+    let encoded = Native_bridge.encode_effect (Model.ComposeOutlinerTextEffect (1, Q.alpha, title, 14)) in
+    let provisional = result (Rpc_test.dispatch_json session "executeEffect" encoded) in
+    check_eq ~msg:"composition keeps the provisional quote marker in the draft"
+      (member "title" (draft provisional)) (`String title);
+    check_eq ~msg:"composition does not set the block display type"
+      (value runtime Q.alpha "logseq.property.node/display-type") None;
+    let committed = type_at session title 14 in
+    check_eq (member "title" (draft committed)) (`String "Batched quote");
+    check_eq (value runtime Q.alpha "logseq.property.node/display-type") (Some (Ds.Keyword "quote")))
+
 let code_toolbar_creates_a_block_without_a_hardware_keyboard () =
   List.iter (fun backend -> List.iter (fun label -> R.with_runtime (fun session runtime _ ->
     ignore (run session label); ignore (type_at session "6*7\nlast*3" 10);
@@ -523,6 +556,8 @@ let code_toolbar_creates_a_block_without_a_hardware_keyboard () =
       let host = Lui_app.runtime app in
       let button = App_test.descendant_with_identifier host (Lui_app.root_node app) "button.outliner.editor.newBlock" in
       check ~msg:"the software keyboard exposes New block for Code and Calculator" (button <> -1);
+      check_eq ~msg:"Code and Calculator keep Return for line breaks"
+        (App_test.descendant_with_identifier host (Lui_app.root_node app) "button.outliner.editor.lineBreak") (-1);
       let neighbor = App_test.descendant_with_identifier host (Lui_app.root_node app) "button.outliner.editor.moveDown" in
       List.iter (fun key -> check_eq ~msg:"New block matches neighboring toolbar controls"
         (App_test.property host button key) (App_test.property host neighbor key))
@@ -537,6 +572,30 @@ let code_toolbar_creates_a_block_without_a_hardware_keyboard () =
     check_eq (value runtime Q.alpha "block/title") (Some (Ds.String "6*7\nlast*3"))))
     ["Code block"; "Calculator"]) [App_test.ios_backend; App_test.kotlin_backend]
 
+let toolbar_inserts_line_break_without_a_hardware_keyboard () =
+  List.iter (fun backend -> R.with_runtime (fun session runtime _ ->
+    ignore (start session "AlphaBeta"); ignore (type_at session "AlphaBeta" 5);
+    let before = List.length (Graph_runtime.blocks_for_page runtime Q.page) in
+    Q.with_ui backend (Rpc_session.snapshot_visible session) (fun app ->
+      let host = Lui_app.runtime app in
+      let root = Lui_app.root_node app in
+      let button = App_test.descendant_with_identifier host root "button.outliner.editor.lineBreak" in
+      check ~msg:"the software keyboard exposes Line break for ordinary blocks" (button <> -1);
+      check_eq ~msg:"ordinary blocks keep Return for New block"
+        (App_test.descendant_with_identifier host root "button.outliner.editor.newBlock") (-1);
+      App_test.dispatch app (Lui_protocol.Press button); App_test.flush app;
+      check ~msg:"the native toolbar forwards the shared line break action"
+        (List.exists (function Model.OutlinerToolbarEffect (_, "lineBreak") -> true | _ -> false)
+          (App.model app).pending_effects));
+    let response = event session "toolbar" ["action", `String "lineBreak"] in
+    check_eq ~msg:"the line break stays in the edited block" (member "uuid" (draft response)) (`String Q.alpha);
+    check_eq (member "title" (draft response)) (`String "Alpha\nBeta");
+    check_eq (member "caretUTF16Offset" (draft response)) (`Int 6);
+    save session;
+    check_eq (List.length (Graph_runtime.blocks_for_page runtime Q.page)) before;
+    check_eq (value runtime Q.alpha "block/title") (Some (Ds.String "Alpha\nBeta"))))
+    [App_test.ios_backend; App_test.kotlin_backend]
+
 let temporal_command_inputs_open_empty () =
   List.iter (fun backend -> List.iter (fun label -> R.with_runtime (fun session _ _ ->
     ignore (run session label);
@@ -550,7 +609,7 @@ let temporal_command_inputs_open_empty () =
       check ~msg:"the calendar retains its initial selection"
         (App_test.extension_property app calendar "value" <> Some (Lui_protocol.StringValue ""));
       check_eq ~msg:"opening the picker does not initialize NLP"
-        (Natural_date.initialization_count ()) before))) ["Date picker"; "Scheduled"; "Deadline"])
+        (Natural_date.initialization_count ()) before))) ["Date picker"])
     [App_test.ios_backend; App_test.kotlin_backend]
 
 let temporal_command_previews_follow_valid_input () =
@@ -582,11 +641,7 @@ let temporal_command_previews_follow_valid_input () =
       App_test.flush app;
       check_eq ~msg:"manual calendar selection does not populate the NLP input"
         (App_test.property_string host input Lui_protocol.TextValue) "")))
-    ["Date picker", ["January 1, 2000", "2000-01-01"; "0044-03-15", "0044-03-15"];
-     "Scheduled", ["January 1, 2000 at 3:20pm", string_of_int (int_of_float (Natural_date_test.reference 2000 1 1 15 20));
-       "January 2, 2000 at 9:45:37am", string_of_int (int_of_float (Natural_date_test.reference 2000 1 2 9 45))];
-     "Deadline", ["January 1, 2000 at 3:20pm", string_of_int (int_of_float (Natural_date_test.reference 2000 1 1 15 20));
-       "January 2, 2000 at 9:45:37am", string_of_int (int_of_float (Natural_date_test.reference 2000 1 2 9 45))]])
+    ["Date picker", ["January 1, 2000", "2000-01-01"; "0044-03-15", "0044-03-15"]])
     [App_test.ios_backend; App_test.kotlin_backend]
 
 let temporal_commands_submit_the_previewed_selection () =
@@ -607,7 +662,7 @@ let temporal_commands_submit_the_previewed_selection () =
       check ~msg:"invalid or cleared drafts preserve the previewed selection when submitting"
         (List.exists (function Model.EditorOutlinerEventEffect (_, payload) ->
           member "value" (J.from_string payload) = expected | _ -> false) (App.model app).pending_effects))))
-    ["Date picker", "January 1, 2000"; "Scheduled", "in 3 hours"; "Deadline", "in 3 hours"])
+    ["Date picker", "January 1, 2000"])
     [App_test.ios_backend; App_test.kotlin_backend]
 
 let natural_date_input_forwards_submit () =
@@ -646,18 +701,61 @@ let date_command_accepts_natural_language () =
       (Graph_read.journal_page_uuid (Graph_runtime.db runtime) 20000101 <> None)))
     [App_test.ios_backend; App_test.kotlin_backend]
 
-let datetime_commands_accept_natural_language () =
-  List.iter (fun backend -> List.iter (fun (label, attr) -> R.with_runtime (fun session _ _ ->
-    ignore (run session label);
+let task_date_commands_use_the_native_sheet () =
+  List.iter (fun backend -> List.iter (fun (label, field) -> R.with_runtime (fun session runtime _ ->
+    ignore (start session "Edited task /");
+    ignore (command session label);
     Q.with_ui backend (Rpc_session.snapshot_visible session) (fun app ->
-      let host = Lui_app.runtime app in
-      let find id = App_test.descendant_with_identifier host (Lui_app.root_node app) id in
-      check ~msg:"date-time commands expose the shared text input" (find "view.edit.date.input.editor-command" <> -1));
-    ignore (submit session "January 1, 2000 at 3pm"); save session;
-    let prop = Node_property_test.property attr (Node_property_test.result (Node_property_test.read session Q.alpha)) in
-    let expected = Natural_date_test.reference 2000 1 1 15 0 |> int_of_float |> string_of_int in
-    check_eq (member "editorValue" prop) (`String expected)))
-    ["Deadline", "logseq.property/deadline"; "Scheduled", "logseq.property/scheduled"])
+      let send action = App_test.send app action; App_test.flush app in
+      let apply response = match Response_snapshot.decode_response response with
+        | Ok projection -> send (Model.ApplyCoreSnapshot projection)
+        | Error message -> fail message in
+      let effects () = (App.model app).pending_effects in
+      let identifier = "native-task-date-sheet" in
+      let sheet = App_test.extension_node app identifier in
+      check ~msg:"slash command opens the native task date sheet" (sheet <> -1);
+      let key, load_id, load = List.find_map (function
+        | Model.LoadPropertyValuesEffect (id, key, payload) -> Some (key, id, payload)
+        | _ -> None) (effects ()) |> Option.get in
+      let dismiss_id, dismiss = match List.find_map (function
+        | Model.EditorOutlinerEventEffect (id, payload)
+          when member "type" (J.from_string payload) = `String "dismissAutocomplete" -> Some (id, payload)
+        | _ -> None) (effects ()) with
+        | Some dismissal -> dismissal
+        | None -> fail "Expected a queued autocomplete dismissal" in
+      check ~msg:"the picker is active before the dismissal and load" (dismiss_id < load_id
+        && member "kind" (member "autocomplete" (state (snapshot session))) = `String field);
+      send (Model.DequeueEffect dismiss_id);
+      let response = Rpc_test.dispatch_json session "executeEffect" (J.to_string (`Assoc [
+        "id", `Int dismiss_id; "kind", `String "editor-outliner-event"; "text", `String dismiss])) in
+      let dismissed = result response in
+      check_eq ~msg:"the dismissal clears the core picker" (member "autocomplete" (state dismissed)) `Null;
+      check_eq ~msg:"the dismissal preserves the active draft" (member "title" (draft dismissed))
+        (`String "Edited task ");
+      apply (J.to_string response);
+      send (Model.ResolveEffect (dismiss_id, true, ""));
+      check_eq ~msg:"the native sheet remains open after autocomplete dismissal"
+        (App_test.extension_node app identifier) sheet;
+      ignore (event session "caretMoved" ["caretUTF16Offset", `Int 12]);
+      apply (Rpc_session.snapshot_visible session);
+      check_eq ~msg:"a late caret event does not close the native task date sheet"
+        (App_test.extension_node app identifier) sheet;
+      send (Model.DequeueEffect load_id);
+      let dates = Rpc_test.dispatch_json session "propertyValues" load |> result in
+      let column = member "column" (member "propertyValues" dates) in
+      send (Model.ReceivePropertyValues (key, J.to_string column));
+      send (Model.ResolveEffect (load_id, true, ""));
+      App_test.dispatch app (Lui_protocol.ExtensionEvent (sheet, identifier, "submit",
+        Lui_protocol.String_map.singleton "value" (Lui_protocol.StringValue "January 1, 2000 at 3pm")));
+      App_test.flush app;
+      let save = List.find_map (function
+        | Model.NodePropertyEffect (_, name, payload) when name = key -> Some payload
+        | _ -> None) (effects ()) |> Option.get in
+      ignore (Rpc_test.dispatch_json session "nodeProperty" save |> result);
+      let expected = Natural_date_test.reference 2000 1 1 15 0 |> Int64.of_float in
+      check_eq (value runtime Q.alpha ("logseq.property/" ^ field)) (Some (Ds.Int64 expected));
+      check_eq (value runtime Q.alpha "block/title") (Some (Ds.String "Edited task ")))))
+    ["Deadline", "deadline"; "Scheduled", "scheduled"])
     [App_test.ios_backend; App_test.kotlin_backend]
 
 let date_command_accepts_typed_historical_dates () =
@@ -755,19 +853,13 @@ let embedded_outliner_bullets_open_source () = R.with_runtime (fun session runti
   check ~msg:"source blocks retain their ordinary bullet" (member "isEmbed" ordinary <> `Bool true);
   check ~msg:"the child title is separate from the embedded source title"
     (not (String_kit.includes ~sub:"Source child" (J.to_string (member "markup" embedded))));
-  List.iter (fun (backend, ios) -> Q.with_ui backend (Rpc_session.snapshot_visible session) (fun app ->
+  List.iter (fun (backend, _ios) -> Q.with_ui backend (Rpc_session.snapshot_visible session) (fun app ->
     let host = Lui_app.runtime app in
     let row = App_test.descendant_with_identifier host (Lui_app.root_node app) ("outliner.block." ^ Q.alpha) in
     check ~msg:"embedded wrapper is present in the outliner" (row <> -1);
-    let descriptor = if ios then (
-      let payload = App_test.native_row_payload app row in
-      check_eq ~msg:"embed arrows take precedence over numbered bullets" (member "listNumber" payload) `Null;
-      member "nodeIcon" payload)
-    else (
-      let icon = App_test.descendant_with_extension host app row "node-icon" in
-      match App_test.extension_property app icon "payload" with
-      | Some (Lui_protocol.StringValue raw) -> J.from_string raw
-      | _ -> `Null) in
+    let payload = App_test.native_row_payload app row in
+    check_eq ~msg:"embed arrows take precedence over numbered bullets" (member "listNumber" payload) `Null;
+    let descriptor = member "nodeIcon" payload in
     check_eq ~msg:"both platforms render the embed arrow" (member "id" descriptor) (`String "arrow-narrow-right");
     let open Lui_protocol in
     let entry = App_test.descendant_with_identifier host (Lui_app.root_node app) ("outliner.entry." ^ Q.alpha) in
@@ -776,31 +868,22 @@ let embedded_outliner_bullets_open_source () = R.with_runtime (fun session runti
     check ~msg:"the embedded child has its own row" (child_row <> -1);
     let grandchild_row = find_child grandchild in
     check ~msg:"the embedded outline renders the grandchild too" (grandchild_row <> -1);
-    if ios then begin
-      check_eq (member "depth" (App_test.native_row_payload app child_row)) (`Int 1);
-      check_eq (member "depth" (App_test.native_row_payload app grandchild_row)) (`Int 2)
-    end;
-    let collapse = if ios then
+    check_eq (member "depth" (App_test.native_row_payload app child_row)) (`Int 1);
+    check_eq (member "depth" (App_test.native_row_payload app grandchild_row)) (`Int 2);
+    let collapse =
       ExtensionEvent (App_test.native_row app row, "outliner-block-row", "collapse",
-        String_map.singleton "uuid" (StringValue Q.alpha))
-    else
-      Press (App_test.descendant_with_identifier host row ("button.outliner.collapse." ^ Q.alpha)) in
+        String_map.singleton "uuid" (StringValue Q.alpha)) in
     App_test.dispatch app collapse;
     App_test.flush app;
     check_eq ~msg:"collapsing the embed hides its outline" (find_child child) (-1);
     App_test.dispatch app collapse;
     App_test.flush app;
     check ~msg:"expanding restores the embedded outline" (find_child grandchild <> -1);
-    let event = if ios then
-      let target = member "embedSourceUuid" (App_test.native_row_payload app row) in
-      check_eq ~msg:"the native bullet receives the source UUID" target (`String Q.beta);
+    let target = member "embedSourceUuid" (App_test.native_row_payload app row) in
+    check_eq ~msg:"the native bullet receives the source UUID" target (`String Q.beta);
+    let event =
       ExtensionEvent (App_test.native_row app row, "outliner-block-row", "open-node",
-        String_map.singleton "uuid" (StringValue (text target)))
-    else
-      let bullet = App_test.descendant_with_identifier host row
-        ("button.outliner.zoom." ^ Q.alpha ^ ".Beta result") in
-      check ~msg:"the embed arrow is interactive" (bullet <> -1);
-      Press bullet in
+        String_map.singleton "uuid" (StringValue (text target))) in
     App_test.dispatch app event;
     App_test.flush app;
     check_eq (App.model app).app_navigation_path [Model.NodeRoute Q.beta]))
@@ -995,6 +1078,8 @@ let empty_journal_pages_keep_their_heading () =
         (find ("button.journal." ^ Q.page) <> -1);
       let placeholder = find ("button.outliner.placeholder." ^ Q.page) in
       check ~msg:"an empty day offers the same editable placeholder" (placeholder <> -1);
+      check_eq ~msg:"empty journals keep the same title spacing"
+        (App_test.property_int host (find "spacer.page-title") Lui_protocol.HeightValue) 20;
       check_eq ~msg:"rendering an empty journal has no writes" (App.model app).pending_effects [];
       App_test.dispatch app (Lui_protocol.Press placeholder); App_test.flush app;
       check ~msg:"the empty day is the insertion destination"
@@ -1010,7 +1095,7 @@ let zoom_placeholder_creates_a_child_in_the_same_page () = R.with_runtime (fun s
   check_eq child.parent_id (Some Q.alpha);
   check_eq child.page_id Q.page)
 
-let placeholders_hide_while_editing_and_keep_empty_journal_headings () =
+let editing_hides_only_its_own_page_placeholder () =
   List.iter (fun backend ->
     let response = J.to_string (`Assoc ["ok", `Bool true; "result", `Assoc [
       "selectedGraphId", `String "graph";
@@ -1024,7 +1109,8 @@ let placeholders_hide_while_editing_and_keep_empty_journal_headings () =
       let find id = App_test.descendant_with_identifier host (Lui_app.root_node app) id in
       check ~msg:"the fixture is actually editing" ((App.model app).outliner_editing <> None);
       check_eq ~msg:"editing hides the current page placeholder" (find ("button.outliner.placeholder." ^ Q.page)) (-1);
-      check_eq ~msg:"editing hides placeholders for other empty days" (find "button.outliner.placeholder.empty-day") (-1);
+      check ~msg:"editing leaves placeholders for other empty days visible"
+        (find "button.outliner.placeholder.empty-day" <> -1);
       check ~msg:"empty journal headings remain visible while editing" (find "button.journal.empty-day" <> -1)))
     [App_test.ios_backend; App_test.kotlin_backend]
 
@@ -1042,11 +1128,70 @@ let empty_journals_are_projected_without_writes () = R.with_runtime (fun _ runti
   let session = Rpc_session.create_session {Rpc_session.default_options with
     graph_db = Some (fun () -> Some (Graph_runtime.db runtime));
     graph_blocks = Some (fun () -> Some (Graph_runtime.blocks runtime));
+    graph_node_destination = Some (Graph_runtime.node_destination runtime);
     empty_journals = Some (fun () -> Graph_runtime.empty_journals runtime)} in
   let response = snapshot session in
   check ~msg:"the current empty journal is projected independently of its blocks"
     (List.exists (fun page -> member "uuid" page = `String uuid) (items "emptyJournals" response));
+  let opened = Q.dispatch session "openNode" (J.to_string (`Assoc ["uuid", `String uuid])) in
+  check_eq ~msg:"the empty journal screen has a day to format"
+    (List.map (member "journalDay") (items "nodeRoutes" opened)) [`Int day];
   check_eq (Graph_runtime.pending_operations runtime) pending)
+
+let empty_journals_keep_the_graph_format_outside_history () = R.with_runtime ~search:true (fun _ runtime conn ->
+  let old = "50000000-0000-4000-8000-000000000002" and recent = "50000000-0000-4000-8000-000000000003" in
+  let now = Session_types.now_ms () in
+  let day = 20001021 in
+  let journal eid uuid day = R.entity eid uuid (Journal.day_title day) @ [
+    put uuid "block/name" (Ds.String (Journal.day_title day));
+    put uuid "block/journal-day" (Ds.Int64 (Int64.of_int day))] in
+  rebase runtime conn (journal 201 old day @ journal 202 recent 20001022);
+  (match Graph_runtime.set_page_favorite runtime old true "old-journal-favorite" now with
+   | Ok () -> () | Error message -> fail message);
+  let session = Rpc_session.create_session {Rpc_session.default_options with
+    load_graph_catalog = Some (fun () -> Some Rpc_test.plain_graph_catalog);
+    graph_db = Some (fun () -> Some (Graph_runtime.db runtime));
+    graph_blocks = Some (fun () -> Some (Graph_runtime.blocks runtime));
+    graph_page_blocks = Some (fun uuid -> Some (Graph_runtime.blocks_for_page runtime uuid));
+    graph_sidebar_pages = Some (fun () -> Some (Graph_runtime.sidebar_pages runtime));
+    graph_search = Some (Graph_runtime.search runtime);
+    graph_node_destination = Some (Graph_runtime.node_destination runtime);
+    empty_journals = Some (fun () -> Graph_runtime.empty_journals runtime)} in
+  ignore (Rpc_test.configure_plain_session session);
+  let initial = snapshot session in
+  let ids field = List.map (member "uuid") (items field initial) in
+  check (List.mem (`String old) (ids "favorites"));
+  check (not (List.mem (`String old) (ids "emptyJournals")));
+  let search_query = "Oc" in
+  let search_response = Rpc_test.dispatch_json session "searchNodes" search_query in
+  let search = Result.get_ok (Response_snapshot.decode_response (J.to_string search_response)) in
+  check ~msg:"search projects the journal day alongside the title"
+    (List.exists (fun (hit : Model.search_hit) -> hit.hit_uuid = old && hit.hit_journal_day = Some day) search.search_results);
+  let opened = Rpc_test.dispatch_json session "selectPage" old in
+  let data = result opened in
+  check_eq (items "outlinerRows" data) [];
+  check_eq (member "selectedPageJournalDay" data) (`Int day);
+  List.iter (fun backend -> Q.with_ui backend (J.to_string opened) (fun app ->
+    App_test.send app (Model.ChooseSettingsLanguage "fr");
+    App_test.flush app;
+    let host = Lui_app.runtime app in
+    let root = Lui_app.root_node app in
+    let find id = App_test.descendant_with_identifier host root id in
+    let sidebar_title uuid = App_test.property_string host (find ("link.sidebar.page." ^ uuid)) Lui_protocol.AccessibilityLabel in
+    check_eq (sidebar_title old) "Oct 21st, 2000";
+    check_eq (sidebar_title recent) "Oct 22nd, 2000";
+    let detail = find "layout.selected-page.title" in
+    let heading = App_test.descendant_with_identifier host detail "title.selected-page" in
+    check_eq (App_test.property_string host heading Lui_protocol.TextValue) "Oct 21st, 2000";
+    App_test.send app Model.OpenSearch;
+    App_test.send app (Model.ChangeSearchQuery search_query);
+    App_test.send app (Model.ApplySearchResults (search_query, search.search_results));
+    App_test.flush app;
+    check_eq (App_test.property_string host (find ("search.result.title." ^ old)) Lui_protocol.TextValue) "Oct 21st, 2000";
+    App_test.send app (Model.ChooseSettingsLanguage "zh-CN");
+    App_test.flush app;
+    check_eq (App_test.property_string host (find ("search.result.title." ^ old)) Lui_protocol.TextValue) "Oct 21st, 2000"))
+    [App_test.ios_backend; App_test.kotlin_backend])
 
 let display_titles_resolve_references_without_changing_source () = R.with_runtime (fun session runtime conn ->
   let nested = "60000000-0000-4000-8000-000000000001" in
@@ -1265,11 +1410,11 @@ let task_dates_are_visible_and_editable_in_the_outline () =
         check ~msg:"date text uses a readable month rather than a numeric date"
           (not (String_kit.includes ~sub:"2026-10-" (App_test.property_string host value Lui_protocol.TextValue)));
         App_test.dispatch app (Lui_protocol.Press value); App_test.flush app;
-        check ~msg:"task date opens the existing native date editor"
-          (find ("view.edit.sheet.property." ^ Q.alpha ^ "." ^ attr) <> -1);
-        let cancel = find ("view.edit.cancel.property." ^ Q.alpha ^ "." ^ attr) in
-        check ~msg:"date editor has Cancel" (cancel <> -1);
-        App_test.dispatch app (Lui_protocol.Press cancel); App_test.flush app)
+        let identifier = "native-task-date-sheet" in
+        let node = App_test.extension_node app identifier in
+        check ~msg:"compact task dates open the same half-sheet as the editor toolbar" (node <> -1);
+        App_test.dispatch app (Lui_protocol.ExtensionEvent (node, identifier, "dismiss", Lui_protocol.String_map.empty));
+        App_test.flush app)
         ["logseq.property/scheduled"; "logseq.property/deadline"]);
     ignore (Q.dispatch session "openNode" (Yojson.Basic.to_string (`Assoc ["uuid", `String Q.alpha])));
     Q.with_ui backend (Rpc_session.snapshot_visible session) (fun app ->
@@ -1291,20 +1436,560 @@ let task_dates_are_visible_and_editable_in_the_outline () =
     check ~msg:"displaying task dates does not add extra semantic writes" (List.length (Graph_runtime.pending_operations runtime) < 10)))
     [App_test.ios_backend; App_test.kotlin_backend]
 
+let editor_task_date_buttons_follow_task_membership () =
+  List.iter (fun backend -> R.with_runtime (fun session runtime conn ->
+    ignore (event session "tapBlock" ["uuid", `String Q.alpha]);
+    Q.with_ui backend (Rpc_session.snapshot_visible session) (fun app ->
+      let host = Lui_app.runtime app in
+      let find id = App_test.descendant_with_identifier host (Lui_app.root_node app)
+        ("button.outliner.editor." ^ id) in
+      let expect_dates visible =
+        check ~msg:"the Task action remains available" (find "task" <> -1);
+        List.iter (fun field ->
+          check_eq ~msg:("visibility of " ^ field) (find field <> -1) visible)
+          ["scheduled"; "deadline"] in
+      let refresh () =
+        match Response_snapshot.decode_response (Rpc_session.snapshot_visible session) with
+        | Ok projection ->
+          App_test.send app (Model.ApplyCoreSnapshot projection);
+          App_test.flush app
+        | Error message -> fail message in
+      expect_dates false;
+      let subclass = "10000000-0000-4000-8000-000000000099" in
+      let tag = Ds.Ref_to (Q.ref_uuid subclass) in
+      rebase runtime conn [
+        Ds.Add (Ds.Entity_id 900099, "block/uuid", Ds.Uuid subclass);
+        put subclass "block/title" (Ds.String "Follow-up");
+        put subclass "logseq.property.class/extends" (Ds.Ref_to (Ds.Ident "logseq.class/Task"));
+        put Q.alpha "block/tags" tag];
+      refresh ();
+      expect_dates true;
+      rebase runtime conn [
+        Ds.Retract (Q.ref_uuid Q.alpha, "block/tags", Some tag);
+        put Q.alpha "logseq.property/status" (Ds.Ref_to (Ds.Ident "logseq.property/status.todo"))];
+      refresh ();
+      expect_dates false)))
+    [App_test.ios_backend; App_test.kotlin_backend]
+
+let journal_task_dates_partition_and_recover () = R.with_runtime (fun _ runtime conn ->
+  let local = Dev_query.Date_time_util.journal_day_to_local_ms in
+  let date uuid attr time = put uuid attr (Ds.Int64 time) in
+  let now = Int64.to_int (local 20261123) in
+  let scheduled = Journal_task_dates.scheduled and deadline = Journal_task_dates.deadline in
+  rebase runtime conn [
+    date Q.alpha scheduled (local 20261122); date Q.alpha deadline (local 20261124);
+    date Q.beta deadline (Int64.add (local 20261130) 36000000L)];
+  let db = Graph_runtime.db runtime in
+  let cache = Journal_task_dates.create_cache () in
+  let project ?read_rows ?(graph = "tasks") ?(force = false) () =
+    Journal_task_dates.project ?read_rows cache ~graph ~now ~force db in
+  let successful = project () in
+  let uuids section response = List.map (member "uuid") (items section response) in
+  List.iter (fun section -> check_eq (member section successful) `Null)
+    ["overdue"; "doing"; "planned"];
+  check_eq (uuids "today" successful) [`String Q.alpha];
+  check_eq (List.sort compare (uuids "upcoming" successful))
+    (List.sort compare [`String Q.alpha; `String Q.beta]);
+  let display = member "block" (List.hd (items "today" successful)) in
+  check_eq (member "uuid" display) (`String Q.alpha);
+  check ~msg:"agenda retains rich block markup"
+    (List.exists (fun part -> member "type" part = `String "emphasis") (items "markup" display));
+  check ~msg:"dated blocks without status still render the graph's default status"
+    (member "status" display <> `Null);
+  let other_graph = project ~graph:"other"
+    ~read_rows:(fun _ _ _ -> `List [], `List [], `Null) () in
+  check_eq (uuids "today" other_graph) [];
+  check_eq ~msg:"revisiting an unchanged resident graph reuses its task projection"
+    (project ~read_rows:(fun _ _ _ -> failwith "cache miss") ()) successful;
+  let broken = project ~read_rows:(fun _ _ _ -> failwith "injected task query failure") ~force:true () in
+  check_eq (member "error" broken) (`Bool true);
+  check_eq (member "retained" broken) (`Bool true);
+  check_eq (member "today" broken) (member "today" successful);
+  check_eq (member "upcoming" broken) (member "upcoming" successful);
+  let other = project ~graph:"unvisited" ~read_rows:(fun _ _ _ -> failwith "injected initial failure") () in
+  check_eq (member "retained" other) (`Bool false);
+  check_eq (uuids "today" other) [];
+  check_eq (member "error" (project ~force:true ())) (`Bool false))
+
+let block_selection_toggles_with_haptic_feedback () = R.with_runtime (fun session _ _ ->
+  let block_event kind uuid = event session kind ["uuid", `String uuid] in
+  let check_selection response uuids =
+    let selected = items "selectedBlockIds" (state response) |> List.map text |> List.sort String.compare in
+    check_eq selected (List.sort String.compare uuids);
+    let haptics = List.filter (fun value -> member "type" value = `String "haptic")
+        (items "outlinerCommands" response) in
+    check_eq (List.map (member "style") haptics) [`String "selection"] in
+  let swipe = block_event "toggleBlockSelection" and tap = block_event "tapBlock" in
+  check_selection (swipe Q.alpha) [Q.alpha];
+  check_selection (tap Q.beta) [Q.alpha; Q.beta];
+  check_selection (swipe Q.alpha) [Q.beta];
+  check_selection (tap Q.beta) [];
+  check_selection (swipe Q.beta) [Q.beta];
+  check_selection (swipe Q.beta) [];
+  let ordinary_tap = tap Q.alpha in
+  check_eq (items "outlinerCommands" ordinary_tap) [];
+  check_eq (member "uuid" (draft ordinary_tap)) (`String Q.alpha))
+
+let block_menu_targets_the_pressed_selection () = R.with_runtime (fun session _ _ ->
+  let select uuid = ignore (event session "toggleBlockSelection" ["uuid", `String uuid]) in
+  let copy uuid =
+    let response = event session "blockToolbar" ["uuid", `String uuid; "action", `String "copyReference"] in
+    match List.find_opt (fun command -> member "type" command = `String "setClipboardReferences")
+        (items "outlinerCommands" response) with
+    | Some command -> items "uuids" command |> List.map text |> List.sort String.compare
+    | None -> fail "Expected the copy reference command" in
+  select Q.alpha;
+  check_eq ~msg:"a menu on another block targets that block" (copy Q.beta) [Q.beta];
+  select Q.beta;
+  check_eq ~msg:"a menu on a selected block applies to the selection"
+    (copy Q.beta) (List.sort String.compare [Q.alpha; Q.beta]))
+
+let selected_task_ids_exclude_ordinary_blocks () = R.with_runtime (fun session runtime conn ->
+  let task uuid = put uuid "block/tags" (Ds.Ref_to (Ds.Ident "logseq.class/Task")) in
+  rebase runtime conn [task Q.alpha;
+    put Q.beta "logseq.property/status" (Ds.Ref_to (Ds.Ident "logseq.property/status.doing"))];
+  let tasks response = member "selectedTaskBlockIds" (state response) in
+  let long_press uuid = event session "longPressBlock" ["uuid", `String uuid] in
+  check_eq ~msg:"a plain block with a status is excluded"
+    (tasks (long_press Q.beta)) (`List []);
+  check_eq ~msg:"a Task is included before either date exists"
+    (tasks (long_press Q.alpha)) (`List [`String Q.alpha]);
+  let mixed = event session "tapBlock" ["uuid", `String Q.beta] in
+  check_eq ~msg:"a mixed selection projects only its Tasks" (tasks mixed) (`List [`String Q.alpha]);
+  rebase runtime conn [task Q.beta];
+  check_eq ~msg:"the same selection includes both blocks once both are Tasks"
+    (tasks (snapshot session)) (`List (List.map (fun uuid -> `String uuid)
+      (List.sort String.compare [Q.alpha; Q.beta]))))
+
+let task_tabs_follow_status_and_due_dates () = R.with_runtime (fun _ runtime conn ->
+  let local = Dev_query.Date_time_util.journal_day_to_local_ms in
+  let status uuid choice = put uuid "logseq.property/status"
+    (Ds.Ref_to (Ds.Ident ("logseq.property/status." ^ choice))) in
+  let date uuid day = put uuid Journal_task_dates.deadline (Ds.Int64 (local day)) in
+  rebase runtime conn [
+    status Q.alpha "doing"; status Q.beta "doing"; status Q.owner "doing";
+    status Q.definition "canceled"; date Q.beta 20261124; date Q.owner 20261122;
+    date Q.definition 20261122;
+    put Q.beta "block/updated-at" (Ds.Int64 (local 20261123));
+    put Q.alpha "block/updated-at" (Ds.Int64 (local 20261122))];
+  let cache = Journal_task_dates.create_cache () in
+  let project ?read_rows force =
+    Journal_task_dates.project ?read_rows cache ~graph:"tasks" ~now:(Int64.to_int (local 20261123))
+      ~force (Graph_runtime.db runtime) in
+  let uuids section response = List.map (member "uuid") (items section response) in
+  let initial = project false in
+  check_eq (uuids "today" initial) (List.sort compare [`String Q.alpha; `String Q.owner]);
+  check_eq (uuids "upcoming" initial) [`String Q.beta];
+  let failed = project ~read_rows:(fun _ _ _ -> failwith "query failed") true in
+  check_eq (uuids "today" failed) (uuids "today" initial);
+  rebase runtime conn [status Q.alpha "canceled"; status Q.beta "done"];
+  let changed = project false in
+  check_eq (uuids "today" changed) [`String Q.owner];
+  check_eq (uuids "upcoming" changed) [])
+
+let all_tasks_include_undated_and_out_of_range_blocks () = R.with_runtime (fun _ runtime conn ->
+  let local = Dev_query.Date_time_util.journal_day_to_local_ms in
+  let status uuid choice = put uuid "logseq.property/status"
+    (Ds.Ref_to (Ds.Ident ("logseq.property/status." ^ choice))) in
+  rebase runtime conn [
+    put Q.page "block/journal-day" (Ds.Int64 20261123L);
+    put Q.alpha "block/tags" (Ds.Ref_to (Ds.Ident "logseq.class/Task"));
+    put Q.beta Journal_task_dates.scheduled (Ds.Int64 (local 20270101));
+    put Q.beta Journal_task_dates.deadline (Ds.Int64 (local 20240101));
+    status Q.owner "done";
+    put Q.definition Journal_task_dates.scheduled (Ds.Int64 (local 20261124))];
+  let cache = Journal_task_dates.create_cache () in
+  let project ?read_rows ?(force = false) ~include_all () =
+    Journal_task_dates.project ?read_rows ~include_all cache ~graph:"tasks"
+      ~now:(Int64.to_int (local 20261123)) ~force (Graph_runtime.db runtime) in
+  let ids section snapshot = List.map (member "uuid") (items section snapshot) in
+  let agenda = project ~include_all:false () in
+  check_eq (member "all" agenda) `Null;
+  check (List.mem (`String Q.alpha) (ids "today" agenda));
+  check_eq (ids "upcoming" agenda) [`String Q.definition];
+  let all = project ~include_all:true () in
+  check_eq (ids "all" all)
+    (List.sort compare [`String Q.alpha; `String Q.beta; `String Q.definition; `String Q.owner]);
+  List.iter (fun section -> check_eq (ids section all) (ids section agenda)) ["today"; "upcoming"];
+  let payload known = Journal_task_dates.projection_payload (Journal_task_dates.All_visible known)
+    (Journal_task_dates.read_projection ~include_all:true cache ~graph:"tasks"
+      ~now:(Int64.to_int (local 20261123)) ~force:false (Graph_runtime.db runtime)) in
+  let full = payload None in
+  let revision = Journal_task_dates.projection_revision full in
+  check_eq (payload revision) `Null;
+  let before = Graph_runtime.db runtime in
+  rebase runtime conn [
+    Ds.Retract (Q.ref_uuid Q.beta, Journal_task_dates.scheduled, None);
+    Ds.Retract (Q.ref_uuid Q.beta, Journal_task_dates.deadline, None);
+    status R.gamma "canceled"];
+  let after = Graph_runtime.db runtime in
+  let eids = List.filter_map (fun uuid -> Ds.entid after "block/uuid" (Ds.Uuid uuid)) [Q.beta; R.gamma] in
+  Journal_task_dates.refresh_blocks cache ~before ~after eids;
+  let refreshed = project ~include_all:true ~read_rows:(fun _ _ _ -> fail "expected incremental reuse") () in
+  check_eq (member "error" refreshed) (`Bool false);
+  check_eq (ids "all" refreshed)
+    (List.sort compare [`String Q.alpha; `String Q.definition; `String Q.owner; `String R.gamma]);
+  let delta = payload revision in
+  check_eq (Journal_task_dates.delta_base delta) revision;
+  check_eq (member "all" delta) `Null;
+  let merged = Journal_task_dates.apply_delta full delta in
+  List.iter (fun section -> check_eq (member section merged) (member section refreshed))
+    ["today"; "upcoming"; "all"];
+  check_eq (Journal_task_dates.apply_delta merged delta) merged;
+  check_eq (Journal_task_dates.apply_delta merged full) merged;
+  check_eq (member "all" (payload (Some 0))) (member "all" merged);
+  let failed = project ~include_all:true ~force:true ~read_rows:(fun _ _ _ -> failwith "query failed") () in
+  check_eq (ids "all" failed) (ids "all" refreshed);
+  check_eq (member "all" (project ~include_all:false ())) `Null)
+
+let journal_tasks_use_a_bounded_date_window () = R.with_runtime (fun _ runtime conn ->
+  let local = Dev_query.Date_time_util.journal_day_to_local_ms in
+  let deadline uuid day = put uuid Journal_task_dates.deadline (Ds.Int64 (local day)) in
+  let doing uuid = put uuid "logseq.property/status" (Ds.Ref_to (Ds.Ident "logseq.property/status.doing")) in
+  rebase runtime conn [
+    deadline Q.alpha 20251124;
+    deadline Q.beta 20261130;
+    deadline Q.owner 20251123;
+    deadline Q.definition 20261201; doing Q.definition];
+  let cache = Journal_task_dates.create_cache () in
+  let project ?lookback () = Journal_task_dates.project ?lookback cache ~graph:"tasks" ~now:(Int64.to_int (local 20261123))
+    ~force:false (Graph_runtime.db runtime) in
+  let uuids section response = List.map (member "uuid") (items section response) in
+  let initial = project () in
+  check_eq ~msg:"Today includes six prior days plus today" (uuids "today" initial) [];
+  check_eq ~msg:"Upcoming includes dates beyond one week"
+    (List.sort compare (uuids "upcoming" initial)) (List.sort compare [`String Q.beta; `String Q.definition]);
+  let yearly = project ~lookback:(Journal_task_dates.lookback_of_string "year") () in
+  check_eq ~msg:"One year includes the day after last year's anniversary on the same graph snapshot"
+    (uuids "today" yearly) [`String Q.alpha];
+  check_eq ~msg:"The Today lookback leaves Upcoming unchanged"
+    (uuids "upcoming" yearly) (uuids "upcoming" initial);
+  rebase runtime conn [
+    put Q.alpha Journal_task_dates.scheduled (Ds.Int64 (local 20261117));
+    put Q.owner Journal_task_dates.scheduled (Ds.Int64 (local 20261123));
+    Ds.Retract (Q.ref_uuid Q.definition, Journal_task_dates.deadline, None);
+    put Q.definition "block/updated-at" (Ds.Int64 (local 20261115))];
+  let changed = project () in
+  check_eq (uuids "upcoming" changed) [`String Q.beta];
+  check_eq (List.sort compare (uuids "today" changed))
+    (List.sort compare [`String Q.alpha; `String Q.owner]);
+  let db = Graph_runtime.db runtime in
+  let schema = List.map (fun (attr, spec) ->
+    if List.mem attr [Journal_task_dates.scheduled; Journal_task_dates.deadline]
+      then attr, {spec with Ds.indexed = false}
+    else attr, spec) (Ds.schema db) in
+  let unindexed = Ds.with_schema db schema in
+  let fallback = Journal_task_dates.project cache ~graph:"tasks" ~now:(Int64.to_int (local 20261123))
+    ~force:false unindexed in
+  check_eq ~msg:"graphs without date indexes produce the same agenda" fallback changed)
+
+let tasks_tab_includes_tasks_from_journal_pages () = R.with_runtime (fun _ runtime conn ->
+  let today = 20261123 in
+  let local = Dev_query.Date_time_util.journal_day_to_local_ms in
+  let deadline uuid day = put uuid Journal_task_dates.deadline (Ds.Int64 (local day)) in
+  rebase runtime conn [
+    put Q.page "block/journal-day" (Ds.Int64 (Int64.of_int today));
+    put Q.project "block/journal-day" (Ds.Int64 20261122L);
+    put Q.alpha "logseq.property/status" (Ds.Ref_to (Ds.Ident "logseq.property/status.doing"));
+    put Q.alpha "block/updated-at" (Ds.Int64 (local today));
+    deadline Q.beta 20261124; deadline Q.definition 20261122;
+    put Q.owner "block/page" (Ds.Ref_to (Q.ref_uuid Q.project));
+    put Q.owner "block/parent" (Ds.Ref_to (Q.ref_uuid Q.project));
+    put Q.owner "block/title" (Ds.String "Alpha **result**");
+    deadline Q.owner 20261122];
+  let projected = Journal_task_dates.project (Journal_task_dates.create_cache ()) ~graph:"tasks"
+    ~now:(Int64.to_int (local today)) ~force:false (Graph_runtime.db runtime) in
+  let task uuid = List.find (fun row -> member "uuid" row = `String uuid) (items "today" projected) in
+  check_eq (member "pageJournalDay" (task Q.alpha)) (`Int today);
+  check_eq (member "pageJournalDay" (task Q.owner)) (`Int 20261122);
+  check_eq (List.map (member "uuid") (items "upcoming" projected)) [`String Q.beta])
+
+let journal_task_projection_survives_page_navigation () = R.with_runtime (fun session runtime conn ->
+  let now = Session_types.now_ms () in
+  rebase runtime conn [put Q.alpha Journal_task_dates.scheduled (Ds.Int64 (Int64.of_int now))];
+  let journal_tasks () = member "journalTasks" (snapshot session) in
+  let expected = journal_tasks () in
+  check_eq (List.map (member "uuid") (items "today" expected)) [`String Q.alpha];
+  ignore (Q.dispatch session "openNode" (J.to_string (`Assoc ["uuid", `String Q.beta])));
+  check_eq ~msg:"an unrelated page keeps the graph's task projection in its snapshot"
+    (journal_tasks ()) expected)
+
+let journal_task_dates_batch_is_atomic_and_guarded () = R.with_runtime (fun session runtime conn ->
+  let local = Dev_query.Date_time_util.journal_day_to_local_ms in
+  let timestamp = Int64.to_int (local 20261123) in
+  let deadline = Journal_task_dates.deadline and scheduled = Journal_task_dates.scheduled in
+  rebase runtime conn [put Q.alpha deadline (Ds.Int64 (local 20261124))];
+  let db = Graph_runtime.db runtime in
+  let targets = Journal_task_dates.values db
+    (Journal_task_dates.targets db [`String Q.alpha; `String Q.beta]) |> member "targets" in
+  let request changes = Rpc_test.dispatch_json session "nodeProperty" (J.to_string (`Assoc [
+    "action", `String "saveTaskDates"; "targets", targets; "changes", `Assoc changes])) in
+  ignore (result (request ["scheduled", `Int timestamp]));
+  check_eq (value runtime Q.alpha scheduled) (Some (Ds.Int64 (Int64.of_int timestamp)));
+  check_eq (value runtime Q.beta scheduled) (Some (Ds.Int64 (Int64.of_int timestamp)));
+  check_eq (value runtime Q.alpha deadline) (Some (Ds.Int64 (local 20261124)));
+  check_eq (List.length (Graph_runtime.pending_operations runtime)) 1;
+  check_eq (member "ok" (request ["scheduled", `Null; "deadline", `Null])) (`Bool false);
+  check_eq (value runtime Q.alpha deadline) (Some (Ds.Int64 (local 20261124)));
+  check_eq (value runtime Q.beta scheduled) (Some (Ds.Int64 (Int64.of_int timestamp)));
+  ignore (result (request ["deadline", `Null]));
+  let db = Graph_runtime.db runtime in
+  let reloaded = Journal_task_dates.values db
+    (Journal_task_dates.targets db [`String Q.alpha; `String Q.beta]) in
+  check_eq (List.map (member "deadline") (items "targets" reloaded)) [`Null; `Null])
+
+let journal_task_dates_calendar_preserves_each_task_time () =
+  let module Date = Dev_query.Date_time_util in
+  let at day hour minute = Date.date_at_local_ms (Date.journal_day_to_local_ms day) hour minute 0 0 in
+  let deadline = Journal_task_dates.deadline in
+  let request session runtime uuids day =
+    let db = Graph_runtime.db runtime in
+    let targets = Journal_task_dates.values db (Journal_task_dates.targets db uuids) |> member "targets" in
+    Rpc_test.dispatch_json session "nodeProperty" (J.to_string (`Assoc [
+      "action", `String "saveTaskDates"; "targets", targets;
+      "changes", `Assoc ["deadline", `Assoc ["day", `Int day]]])) |> result |> ignore in
+  R.with_runtime (fun session runtime conn ->
+    rebase runtime conn [
+      put Q.alpha deadline (Ds.Int64 (at 20261123 9 30));
+      put Q.beta deadline (Ds.Int64 (at 20261124 15 45))];
+    request session runtime [`String Q.alpha; `String Q.beta] 20261127;
+    check_eq (value runtime Q.alpha deadline) (Some (Ds.Int64 (at 20261127 9 30)));
+    check_eq (value runtime Q.beta deadline) (Some (Ds.Int64 (at 20261127 15 45))));
+  (* Both 01:30 instants on November 1 in America/New_York. *)
+  List.iter (fun stamp -> R.with_runtime (fun session runtime conn ->
+    rebase runtime conn [put Q.alpha deadline (Ds.Int64 stamp)];
+    let day = Cache_model.journal_day_for_ms (Int64.to_int stamp) in
+    request session runtime [`String Q.alpha] day;
+    check_eq (value runtime Q.alpha deadline) (Some (Ds.Int64 stamp));
+    check_eq (Graph_runtime.pending_operations runtime) []))
+    [1793511000000L; 1793514600000L]
+
+let recurring_tasks_advance_when_completed () = R.with_runtime (fun session runtime conn ->
+  let module Date = Dev_query.Date_time_util in
+  let now = Int64.of_int (Session_types.now_ms ()) in
+  let scheduled = Date.minus Days 2 now and deadline = Date.minus Days 1 now in
+  let status ident = Ds.Ref_to (Ds.Ident ("logseq.property/status." ^ ident)) in
+  rebase runtime conn [
+    put Q.alpha Journal_task_dates.scheduled (Ds.Int64 scheduled);
+    put Q.alpha Journal_task_dates.deadline (Ds.Int64 deadline);
+    put Q.alpha "logseq.property/status" (status "doing")];
+  let db = Graph_runtime.db runtime in
+  let targets = Journal_task_dates.values db
+    (Journal_task_dates.targets db [`String Q.alpha]) |> member "targets" in
+  let request = `Assoc ["action", `String "saveTaskDates"; "targets", targets;
+    "changes", `Assoc []; "repeat", `String "week"] in
+  ignore (result (Rpc_test.dispatch_json session "nodeProperty" (J.to_string request)));
+  ignore (event session "setTaskStatus"
+    ["uuid", `String Q.alpha; "statusIdent", `String "logseq.property/status.done"]);
+  check_eq (value runtime Q.alpha Journal_task_dates.scheduled)
+    (Some (Ds.Int64 (Date.plus Weeks 1 scheduled)));
+  check_eq (value runtime Q.alpha Journal_task_dates.deadline)
+    (Some (Ds.Int64 (Date.plus Weeks 1 deadline)));
+  let db = Graph_runtime.db runtime in
+  let eid = Option.get (Ds.entid db "block/uuid" (Ds.Uuid Q.alpha)) in
+  check_eq (Task_recurrence.recurrence_json db eid |> member "unit") (`String "week");
+  check_eq (Option.bind (Graph_read.status_for_eid Result.ok db eid) (fun value -> value.Cache_model.ident))
+    (Some "logseq.property/status.todo");
+  let upcoming = items "upcoming" (member "journalTasks" (snapshot session)) in
+  check (List.exists (fun row -> member "uuid" row = `String Q.alpha) upcoming))
+
+let recurring_task_modes_keep_calendar_cadence () =
+  let module Date = Dev_query.Date_time_util in
+  let midnight day = Int64.to_int (Date.journal_day_to_local_ms day) in
+  let current = midnight 20260131 and now = midnight 20260301 in
+  let next mode = Task_recurrence.next_repetition ~current ~now {unit_name = "month"; frequency = 1; mode} in
+  check_eq (next From_scheduled) (Some (midnight 20260228));
+  check_eq (next Skip_to_future) (Some (midnight 20260331));
+  check_eq (next From_completion) (Some (midnight 20260401))
+
+let recurring_task_dates_advance_as_one_occurrence () =
+  let module Date = Dev_query.Date_time_util in
+  let start = Int64.to_int (Date.journal_day_to_local_ms 20260307) + 9 * 3_600_000 in
+  let deadline = start + 8 * 3_600_000 in
+  let now = Int64.to_int (Date.plus Days 1 (Int64.of_int start)) + 3 * 3_600_000 in
+  let rule = {Task_recurrence.unit_name = "day"; frequency = 1; mode = Skip_to_future} in
+  let dates = [Task_recurrence.scheduled, start; Task_recurrence.deadline, deadline] in
+  let next = Task_recurrence.next_dates ~now rule dates in
+  check_eq (List.map (fun (c : Pending_ops.property_change) -> c.value) next)
+    (List.map (fun (_, date) -> Some (Pending_ops.Int_value (Int64.to_int (Date.plus Days 2 (Int64.of_int date))))) dates)
+
+let task_date_sheet_rejects_invalid_text () =
+  List.iter (fun backend -> R.with_runtime (fun session _ _ ->
+    Q.with_ui backend (Rpc_session.snapshot_visible session) (fun app ->
+      let send action = App_test.send app action; App_test.flush app in
+      let dispatch event = App_test.dispatch app event; App_test.flush app in
+      send (Model.OpenBlockTaskDate (Q.alpha, "deadline"));
+      let key = match (App.model app).task_date_editor with
+        | Some editor -> editor.task_date_key | None -> fail "Expected task date editor" in
+      let load_id = List.find_map (function
+        | Model.LoadPropertyValuesEffect (id, name, _) when name = key -> Some id
+        | _ -> None) (App.model app).pending_effects |> Option.get in
+      send (Model.DequeueEffect load_id);
+      send (Model.ReceivePropertyValues (key, J.to_string (`Assoc ["targets", `List [
+        `Assoc ["uuid", `String Q.alpha; "deadline", `Null]]])));
+      send (Model.ResolveEffect (load_id, true, ""));
+      let submitted () = List.find_map (function
+        | Model.NodePropertyEffect (_, name, payload) when name = key -> Some (J.from_string payload)
+        | _ -> None) (App.model app).pending_effects in
+      let identifier = "native-task-date-sheet" in
+      let node = App_test.extension_node app identifier in
+      check (node <> -1);
+      let submit value = dispatch (Lui_protocol.ExtensionEvent (node, identifier, "submit",
+        Lui_protocol.String_map.singleton "value" (Lui_protocol.StringValue value))) in
+      submit "invalid date";
+      check_eq ~msg:"invalid text cannot save the midnight default" (submitted ()) None;
+      (match App_test.extension_property app node "payload" with
+       | Some (Lui_protocol.StringValue payload) ->
+         check_eq (member "error" (J.from_string payload)) (`String "Choose a valid date and time")
+       | _ -> fail "Expected task date sheet state");
+      submit "October 15, 2030 at 3:00pm";
+      match submitted () with
+      | Some request ->
+        check_eq (member "deadline" (member "changes" request))
+          (`Int (int_of_float (Natural_date_test.reference 2030 10 15 15 0)))
+      | None -> fail "Expected the corrected date to be submitted")))
+    [App_test.ios_backend; App_test.kotlin_backend]
+
+let agenda_date_save_releases_hidden_editor () = R.with_runtime (fun session runtime conn ->
+  let now = Session_types.now_ms () in
+  let date = Journal_task_dates.scheduled in
+  let future = now + (30 * 86400000) in
+  rebase runtime conn [put Q.alpha date (Ds.Int64 (Int64.of_int now))];
+  ignore (start session "Edited agenda task");
+  let db = Graph_runtime.db runtime in
+  let targets = Journal_task_dates.values db
+    (Journal_task_dates.targets db [`String Q.alpha]) |> member "targets" in
+  let save targets collapsed time = Rpc_test.dispatch_json session "nodeProperty" (J.to_string (`Assoc [
+    "action", `String "saveTaskDates"; "targets", targets; "editingUuid", `String Q.alpha;
+    "agendaCollapsedSections", `List collapsed;
+    "tasksView", `Assoc ["section", `String "today"; "groupByPage", `Bool true;
+      "showCompleted", `Bool true; "showPast", `Bool true];
+    "changes", `Assoc ["scheduled", `Int time]])) in
+  let stale = `List [`Assoc ["uuid", `String Q.alpha; "scheduled", `Null]] in
+  check_eq (member "ok" (save stale [] future)) (`Bool false);
+  check_eq (member "uuid" (draft (snapshot session))) (`String Q.alpha);
+  let visible = result (save targets [] (now + 1)) in
+  check_eq (member "uuid" (draft visible)) (`String Q.alpha);
+  let targets time = `List [`Assoc ["uuid", `String Q.alpha; "scheduled", `Int time]] in
+  let collapsed = result (save (targets (now + 1)) [`String (Journal_task_dates.task_group_key "today" Q.page)] (now + 2)) in
+  check_eq ~msg:"a date in a collapsed section releases the scoped editor" (draft collapsed) `Null;
+  ignore (event session "tapBlock" ["uuid", `String Q.alpha]);
+  let hidden = result (save (targets (now + 2)) [] future) in
+  check_eq ~msg:"a date outside the agenda releases the scoped editor" (draft hidden) `Null;
+  check_eq ~msg:"the title draft is saved before closing" (value runtime Q.alpha "block/title")
+    (Some (Ds.String "Edited agenda task")))
+
+let today_date_save_keeps_visible_journal_task_editing () = R.with_runtime (fun session runtime conn ->
+  let now = Session_types.now_ms () in
+  let day = Cache_model.journal_day_for_ms now in
+  rebase runtime conn [put Q.page "block/journal-day" (Ds.Int64 (Int64.of_int day));
+    put Q.alpha Task_recurrence.scheduled (Ds.Int64 (Int64.of_int now))];
+  ignore (start session "Draft in Today");
+  let save collapsed original next =
+    let input = `Assoc [
+      "action", `String "saveTaskDates"; "editingUuid", `String Q.alpha;
+      "targets", `List [`Assoc ["uuid", `String Q.alpha; "scheduled", `Int original]];
+      "agendaCollapsedSections", `List collapsed;
+      "tasksView", `Assoc ["section", `String "today"; "groupByPage", `Bool true;
+        "showCompleted", `Bool true; "showPast", `Bool true];
+      "changes", `Assoc ["scheduled", `Int next]] in
+    result (Rpc_test.dispatch_json session "nodeProperty" (J.to_string input)) in
+  check_eq (member "uuid" (draft (save [] now (now + 1)))) (`String Q.alpha);
+  let group = Journal_task_dates.task_group_key "today" Q.page in
+  check_eq (draft (save [`String group] (now + 1) (now + 2))) `Null)
+
+let starting_old_task_makes_it_recent () = R.with_runtime (fun session runtime conn ->
+  let before = Session_types.now_ms () in
+  let old = Int64.of_int (before - (30 * 86400000)) in
+  rebase runtime conn [put Q.alpha "block/created-at" (Ds.Int64 old);
+    put Q.alpha "block/updated-at" (Ds.Int64 old)];
+  let today response = List.map (member "uuid") (items "today" (member "journalTasks" response)) in
+  check (not (List.mem (`String Q.alpha) (today (snapshot session))));
+  let started = event session "setTaskStatus" ["uuid", `String Q.alpha;
+    "statusIdent", `String "logseq.property/status.doing"] in
+  check_eq ~msg:"edit responses no longer carry the agenda" (member "journalTasks" started) `Null;
+  let operations = Graph_runtime.pending_operations runtime in
+  (match operations with
+   | [{Pending_ops.intent = Pending_ops.Set_properties {updated_at = Some time; _} as intent; _}] ->
+     check (time >= before);
+     check_eq (Pending_ops.intent_of_json (Pending_ops.intent_json intent)) intent
+   | _ -> fail "Expected a single durable status and activity write");
+  rebase runtime conn [];
+  check (List.mem (`String Q.alpha) (today (snapshot session))))
+
+let splitting_query_result_focuses_new_outline_row () =
+  List.iter (fun backend -> R.with_runtime (fun session _ _ ->
+    Q.with_ui backend (Rpc_session.snapshot_visible session) (fun app ->
+      let runtime = Lui_app.runtime app in
+      let root = Lui_app.root_node app in
+      let find = App_test.descendant_with_identifier runtime root in
+      let editor parent = App_test.descendant_with_extension runtime app parent "outliner-editor" in
+      let result_row = find ("query.result." ^ Q.owner ^ ".0") in
+      check (result_row <> -1);
+      let source = App_test.descendant_with_identifier runtime result_row ("outliner.block." ^ Q.alpha) in
+      check (source <> -1);
+      let native = App_test.descendant_with_extension runtime app source "outliner-block-row" in
+      let node, extension = if native <> -1 then native, "outliner-block-row"
+        else App_test.descendant_with_extension runtime app source "outliner-block-content", "outliner-block-content" in
+      check (node <> -1);
+      App_test.dispatch app (Lui_protocol.ExtensionEvent (node, extension, "edit",
+        Lui_protocol.String_map.singleton "uuid" (Lui_protocol.StringValue Q.alpha)));
+      App_test.flush app;
+      let apply kind fields =
+        let response = Rpc_test.dispatch_json session "outlinerEvent"
+          (J.to_string (`Assoc (("type", `String kind) :: fields))) in
+        let projection = match Response_snapshot.decode_response (J.to_string response) with
+          | Ok projection -> projection | Error message -> fail message in
+        App_test.send app (Model.ApplyCoreSnapshot projection);
+        App_test.flush app;
+        member "result" response in
+      let active = apply "tapBlock" ["uuid", `String Q.alpha] in
+      check ~msg:"the query result receives the first editor" (editor result_row <> -1);
+      let title = text (member "title" (draft active)) in
+      let split = apply "returnPressed" ["title", `String title;
+        "caretUTF16Offset", `Int (Outliner_state.utf16_length title)] in
+      let uuid = text (member "uuid" (draft split)) in
+      check (uuid <> "" && uuid <> Q.alpha);
+      let row = find ("outliner.entry." ^ uuid) in
+      check ~msg:"the new outline row receives the editor" (row <> -1 && editor row <> -1);
+      check_eq (App.model app).outliner_edit_scope None))) [App_test.ios_backend; App_test.kotlin_backend]
+
 let cases = [
+  case "task date sheet rejects invalid text" task_date_sheet_rejects_invalid_text;
+  case "agenda date save releases the hidden editor" agenda_date_save_releases_hidden_editor;
+  case "saving a date preserves a visible Today task editor" today_date_save_keeps_visible_journal_task_editing;
+  case "starting an old undated task makes it recent" starting_old_task_makes_it_recent;
+  case "splitting a query result focuses the new outline row" splitting_query_result_focuses_new_outline_row;
+  case "editor date buttons follow Task membership" editor_task_date_buttons_follow_task_membership;
+  case "journal task buckets recover from query failure" journal_task_dates_partition_and_recover;
+  case "selected Task IDs exclude ordinary blocks" selected_task_ids_exclude_ordinary_blocks;
+  case "block selection toggles with haptic feedback" block_selection_toggles_with_haptic_feedback;
+  case "block menu targets the pressed selection" block_menu_targets_the_pressed_selection;
+  case "journal Doing tasks follow status and due dates" task_tabs_follow_status_and_due_dates;
+  case "All tasks include undated and out-of-range blocks" all_tasks_include_undated_and_out_of_range_blocks;
+  case "journal tasks use a bounded date window" journal_tasks_use_a_bounded_date_window;
+  case "Tasks includes tasks from journal pages" tasks_tab_includes_tasks_from_journal_pages;
+  case "journal task projection survives page navigation" journal_task_projection_survives_page_navigation;
+  case "journal task dates batch uses atomic guarded properties" journal_task_dates_batch_is_atomic_and_guarded;
+  case "recurring tasks advance when completed" recurring_tasks_advance_when_completed;
+  case "recurring task modes keep their calendar cadence" recurring_task_modes_keep_calendar_cadence;
+  case "recurring task dates advance as one occurrence" recurring_task_dates_advance_as_one_occurrence;
+  case "calendar task dates preserve individual times" journal_task_dates_calendar_preserves_each_task_time;
   case "date command NLP inputs open empty without initializing the engine" temporal_command_inputs_open_empty;
   case "date command calendars preview valid NLP input on both hosts" temporal_command_previews_follow_valid_input;
   case "date commands submit the previewed selection" temporal_commands_submit_the_previewed_selection;
   case "natural date input forwards Submit events" natural_date_input_forwards_submit;
-  case "date-time commands accept natural language" datetime_commands_accept_natural_language;
+  case "task date commands use the native sheet" task_date_commands_use_the_native_sheet;
   case "date commands accept natural language on both hosts" date_command_accepts_natural_language;
   case "typed quote markers match master without changing literal blocks" typed_quote_marker_converts_only_ordinary_blocks;
+  case "composing quote markers convert only on commit" composing_quote_marker_converts_only_on_commit;
   case "Code and Calculator toolbars create blocks with software keyboards" code_toolbar_creates_a_block_without_a_hardware_keyboard;
+  case "toolbar inserts a line break with software keyboards" toolbar_inserts_line_break_without_a_hardware_keyboard;
   case "date commands accept directly typed historical dates" date_command_accepts_typed_historical_dates;
   case "code commands immediately update the active editor presentation" code_commands_update_the_active_editor_style;
   case "calculator last remembers successful expressions across blank and comment lines" calculator_last_tracks_successful_lines;
   case "embedded outliner bullets open the source" embedded_outliner_bullets_open_source;
-  case "editing hides placeholders but keeps journal headings" placeholders_hide_while_editing_and_keep_empty_journal_headings;
+  case "editing hides only its own page placeholder" editing_hides_only_its_own_page_placeholder;
   case "Backspace keeps the caret at the merge boundary" backspace_at_start_keeps_the_caret_at_the_merge_boundary;
   case "unrelated edits do not create issue number tags" unrelated_edit_does_not_create_issue_number_tags;
   case "Enter on a parent matches master placement" enter_on_a_parent_matches_master_placement;
@@ -1316,6 +2001,7 @@ let cases = [
   case "zoom placeholder creates a child in its page" zoom_placeholder_creates_a_child_in_the_same_page;
   case "rapid placeholder taps create one editor" repeated_placeholder_taps_create_one_editor;
   case "empty journals project without writes" empty_journals_are_projected_without_writes;
+  case "older empty journals use the graph title format" empty_journals_keep_the_graph_format_outside_history;
   case "page placeholders are lazy and editable" page_placeholders_are_lazy_and_editable;
   case "empty journal headings stay visible" empty_journal_pages_keep_their_heading;
   case "Return selects completion and special blocks create siblings" return_selects_completion_and_special_blocks_create_siblings;
@@ -1331,6 +2017,7 @@ let cases = [
   case "inline commands preserve caret and suffix" inline_commands_preserve_caret_and_suffix;
   case "graph choices headings and block types" graph_choices_headings_and_block_types;
   case "links and dates use shared prompts" links_and_dates_use_shared_prompts;
+  case "date commands survive late native caret events" date_commands_survive_late_native_caret_events;
   case "embeds delete only the wrapper" embeds_delete_only_the_wrapper;
   case "linked blocks edit source contents" linked_blocks_edit_source_contents;
   case "linked pages edit the unrendered source" linked_pages_edit_the_unrendered_source;

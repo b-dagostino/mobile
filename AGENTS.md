@@ -1,6 +1,10 @@
 # Logseq
 
-Logseq uses native SwiftUI on iOS and Kotlin/Jetpack Compose on Android, backed by an OCaml DataScript core. Canonical setup is in `README.md`.
+Logseq uses native SwiftUI on iOS and Kotlin/Jetpack Compose on Android, backed by an OCaml DataScript core. Build and test setup is in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+See [Mobile UX Rules](UX_RULES.md) when changing navigation, safe areas, or outliner interactions.
+
+Follow [Mobile Performance Rules](PERFORMANCE.md) when changing code that runs during outliner editing, property interactions, or composer use on iOS or Android. This includes shared core, sync, and rendering changes.
 
 ## Testing
 
@@ -11,6 +15,25 @@ Logseq uses native SwiftUI on iOS and Kotlin/Jetpack Compose on Android, backed 
 - If a Swift compile check is needed, use `swift build --package-path apple` (build only, no test
   run) with sandbox disabled; SwiftPM's own sandbox conflicts with the agent
   sandbox.
+
+## UI/UX pull requests
+
+Every PR that changes UI or UX must include a screen recording of the changed
+experience. Upload the video with GitHub CLI's `--attach` flag and verify that it
+plays inline in the PR description. Keep video files out of Git commits.
+
+GitHub CLI introduced `--attach` in v2.99.0.
+
+In the PR body file, put `![](/absolute/path/to/demo.mp4)` in its own paragraph.
+Use the same local path for `--attach` so GitHub CLI replaces the reference with
+the uploaded video.
+
+```sh
+gh pr create --body-file "$pr_body" --attach "$demo_video"
+gh pr edit "$pr_number" --body-file "$pr_body" --attach "$demo_video"
+```
+
+See [Attaching files with GitHub CLI](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli).
 
 ## Build system
 
@@ -58,4 +81,4 @@ A representative core action is the Swift FFI RPC `dispatch` / `send`, which opt
 
 ### iOS / Android
 
-On a Mac, follow `README.md`: open `apple/Project.xcworkspace`, run the `Logseq App` scheme. Native core builds (`scripts/build-mobile-ios-*.sh`, `scripts/build-android-native.sh`) bootstrap their own cross toolchains under `_build/` via the `scripts/bootstrap-*.sh` helpers. Do not start Android emulators or Maestro from Cloud Agent unless that stack is explicitly in scope.
+On a Mac, follow the [iOS setup guide](CONTRIBUTING.md#ios) to build and run the app. Native core builds (`scripts/build-mobile-ios-*.sh`, `scripts/build-android-native.sh`) bootstrap their own cross toolchains under `_build/` via the `scripts/bootstrap-*.sh` helpers. Do not start Android emulators or Maestro from Cloud Agent unless that stack is explicitly in scope.

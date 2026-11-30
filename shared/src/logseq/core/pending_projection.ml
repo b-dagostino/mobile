@@ -240,6 +240,11 @@ let outliner_block db uuid =
   Some
     { Outliner.uuid; title; page_uuid; parent_uuid; order }
 
+let image_dimension_values dimensions =
+  Option.fold ~none:[] ~some:(fun (width, height) ->
+    ["logseq.property.asset/width", Ds.Int64 (Int64.of_int width);
+     "logseq.property.asset/height", Ds.Int64 (Int64.of_int height)]) dimensions
+
 let entity_tx reference attrs =
   Ds.Entity { Ds.db_id = Some reference; attrs }
 
@@ -410,6 +415,10 @@ let create_attrs db uuid title created_at =
   | Some eid -> ("block/tags", Ds.Many_values [Ds.Ref eid]) :: attrs
   | None -> attrs
 
+let is_query_definition db eid =
+  not (Node_title.is_page db eid)
+  && not (Seq.is_empty (Datascript_value.datoms_by_ref db Ds.Aevt "logseq.property/query" eid))
+
 (* Resolve pasted and directly typed page refs at the transaction boundary, so
    nested clipboard operations share the same creation and deduplication rules. *)
 let resolve_page_references literal_blocks db intent =
@@ -453,20 +462,132 @@ let resolve_page_references literal_blocks db intent =
           (Ds.entid db "block/uuid" (Ds.Uuid uuid)) in
     if literal then text else Ref_text.to_ids resolve (Graph_read.unique_named_uuid true db) text in
   let next = match intent with
-    | Ops.Save_title value -> Ops.Save_title {value with title = title value.uuid value.title}
+    | Ops.Save_title value ->
+      if Option.exists (is_query_definition db) (Ds.entid db "block/uuid" (Ds.Uuid value.uuid))
+      then intent
+      else Ops.Save_title {value with title = title value.uuid value.title}
     | Ops.Insert_block value -> Ops.Insert_block {value with title = title value.uuid value.title}
     | Ops.Split_block value -> Ops.Split_block {value with before = title value.uuid value.before; after = title value.uuid value.after}
     | Ops.Merge_backward value -> Ops.Merge_backward {value with title = title value.uuid value.title}
     | Ops.Create_journal value -> Ops.Create_journal {value with block_title = title value.block_uuid value.block_title}
-    | Ops.Create_property_value ({content = Ops.String_value text; _} as value) ->
+    | Ops.Create_property_value ({content = Ops.String_value text; _} as value)
+      when value.property_ident <> "logseq.property/query" ->
       Ops.Create_property_value {value with content = Ops.String_value (title value.uuid text)}
     | _ -> intent in
   if !created = [] then next else Ops.Atomic (List.rev !created @ [next])
+
+let activity_at_least db uuid timestamp =
+  Option.exists (fun current -> current >= timestamp)
+    (Graph_read.int_value (one_value db (lookup uuid) "block/updated-at"))
+
+let discussion_block_tx ~uuid ~title ~page ~parent ~order ~created_at ~tag extra =
+  entity_tx (Ds.Temp_id ("pending/" ^ uuid)) ([
+    "block/uuid", Ds.One_value (Ds.Uuid uuid);
+    "block/title", Ds.One_value (Ds.String title);
+    "block/page", Ds.One_value (Ds.Ref_to (lookup page));
+    "block/parent", Ds.One_value (Ds.Ref_to (lookup parent));
+    "block/order", Ds.One_value (Ds.String order);
+    "block/tags", Ds.Many_values [Ds.Ref_to (Ds.Ident tag)];
+    "block/created-at", Ds.One_value (Ds.Int64 (Int64.of_int created_at));
+    "block/updated-at", Ds.One_value (Ds.Int64 (Int64.of_int created_at))]
+    @ extra)
+
+let compile_comment db (write : Collaboration.comment_write) =
+  let module C = Collaboration in
+  let ( let* ) = Result.bind in
+  let required message = Option.to_result ~none:message in
+  if C.entity db write.uuid <> None then Ok []
+  else if String_kit.is_blank write.text || String.length write.text > 32_768 then Error "Enter a comment up to 32 KB"
+  else
+  let seen = Hashtbl.create 8 in
+  let targets = List.filter_map (fun uuid ->
+    match C.write_target db uuid with
+    | Some eid when not (C.is_comment db eid) && not (Hashtbl.mem seen eid) ->
+      Hashtbl.add seen eid (); Some eid
+    | _ -> None) write.targets in
+  let* anchor = required "Comment target no longer exists" (List.nth_opt (List.rev targets) 0) in
+  let* anchor_uuid = required "Missing comment target ID" (Graph_read.uuid_for_eid db anchor) in
+  let end_order parent = Fractional_order.between (Graph_read.last_order db "block/parent" parent) None in
+  let related = match write.reply_to with
+    | None -> Ok (C.existing_thread db targets)
+    | Some uuid ->
+      (match C.entity db uuid with
+       | Some thread when List.mem thread (C.threads db anchor) -> Ok (Some thread)
+       | _ -> Error "This discussion is unavailable") in
+  let* existing = related in
+  let page_of eid =
+    if Graph_read.value db eid "block/name" <> None then Graph_read.uuid_for_eid db eid
+    else List.find_map (Graph_read.uuid_for_eid db) (C.refs db eid "block/page") in
+  let* thread_uuid, page, comment_order, thread_tx = match existing with
+    | Some thread ->
+      let* uuid = required "Missing discussion ID" (Graph_read.uuid_for_eid db thread) in
+      let* page = required "Comment page no longer exists" (page_of thread) in
+      let* order = end_order thread in
+      let tx = if C.refs db thread C.thread_targets = [] then
+        [Ds.Add (Ds.Entity_id thread, C.thread_targets, Ds.Ref_to (Ds.Entity_id anchor))] else [] in
+      Ok (uuid, page, order, tx)
+    | None ->
+      let* page = required "Comment page no longer exists" (page_of anchor) in
+      let is_page = Graph_read.value db anchor "block/name" <> None in
+      let shared = List.length targets > 1 && not is_page in
+      let sibling_orders parent =
+        C.referring db "block/parent" parent |> List.filter_map (fun child -> C.text db child "block/order")
+        |> List.sort String.compare in
+      let* parent, order =
+        if shared then
+          let* parent = required "Comment parent no longer exists"
+            (List.nth_opt (C.refs db anchor "block/parent") 0) in
+          let* parent_uuid = required "Missing comment parent ID" (Graph_read.uuid_for_eid db parent) in
+          let previous = C.text db anchor "block/order" in
+          let next = Option.bind previous (fun previous ->
+            List.find_opt (fun order -> String.compare order previous > 0) (sibling_orders parent)) in
+          let* order = Fractional_order.between previous next in
+          Ok (parent_uuid, order)
+        else
+          let* order = if is_page then Fractional_order.between None (List.nth_opt (sibling_orders anchor) 0)
+            else end_order anchor in
+          Ok (anchor_uuid, order) in
+      let* comment_order = Fractional_order.between None None in
+      let title = if is_page && List.length targets = 1 then "Comments on this page" else "Comments" in
+      let links = List.map (fun eid -> Ds.Ref_to (Ds.Entity_id eid)) targets in
+      let tx = discussion_block_tx ~uuid:write.thread ~title ~page ~parent
+        ~order ~created_at:write.created_at ~tag:C.thread_class [C.thread_targets, Ds.Many_values links] in
+      Ok (write.thread, page, comment_order, [tx]) in
+  Ok (thread_tx @ [discussion_block_tx ~uuid:write.uuid ~title:write.text ~page ~parent:thread_uuid
+    ~order:comment_order ~created_at:write.created_at ~tag:C.comment_class []])
+
+let reaction_satisfied db (write : Collaboration.reaction_write) =
+  let reactions = Collaboration.own_reactions db ~target:write.target ~actor:write.actor ~emoji:write.emoji in
+  (reactions <> []) = write.active
+
+let compile_reaction db (write : Collaboration.reaction_write) =
+  let module C = Collaboration in
+  if not (C.valid_emoji write.emoji) then Error "Invalid reaction"
+  else match C.write_target db write.target with
+  | None -> Error "Reaction target no longer exists"
+  | Some target ->
+    if write.active then
+      if reaction_satisfied db write then Ok []
+      else if C.entity db write.uuid <> None then Error "Reaction ID already exists"
+      else
+        let author = match C.entity db write.actor with
+          | Some actor -> [C.creator, Ds.One_value (Ds.Ref_to (Ds.Entity_id actor))]
+          | None -> [] in
+        Ok [entity_tx (Ds.Temp_id ("pending/" ^ write.uuid)) ([
+          "block/uuid", Ds.One_value (Ds.Uuid write.uuid);
+          "block/created-at", Ds.One_value (Ds.Int64 (Int64.of_int write.created_at));
+          C.reaction_emoji, Ds.One_value (Ds.String write.emoji);
+          C.reaction_target, Ds.One_value (Ds.Ref_to (Ds.Entity_id target))] @ author)]
+    else
+      Ok (C.own_reactions db ~target:write.target ~actor:write.actor ~emoji:write.emoji
+          |> List.map (fun reaction -> Ds.RetractEntity (Ds.Entity_id reaction)))
 
 let rec compile_with_literals literal_blocks db (intent : Ops.pending_intent) =
   let resolved = resolve_page_references literal_blocks db intent in
   if resolved <> intent then compile_with_literals literal_blocks db resolved else
   match intent with
+  | Ops.Add_comment write -> compile_comment db write
+  | Ops.Set_reaction write -> compile_reaction db write
   | Ops.Create_property value ->
     let existing = Ds.entid db "block/uuid" (Ds.Uuid value.uuid) in
     let valid_name = Dev_query.Unicode.trim value.title <> "" && not (String.contains value.title '#')
@@ -525,7 +646,10 @@ let rec compile_with_literals literal_blocks db (intent : Ops.pending_intent) =
     else if Ds.entid db "block/uuid" (Ds.Uuid value.owner_uuid) = None then Error "property owner no longer exists"
     else if Ds.entid db "db/ident" (Ds.Keyword value.property_ident) = None then Error "property no longer exists"
     else Ok (entity_tx (Ds.Temp_id ("pending/" ^ value.uuid)) (property_value_attrs db value)
-      :: (match value.content with Ops.String_value text -> title_tx db value.uuid text | _ -> []))
+      :: (match value.content with
+          | Ops.String_value text when value.property_ident <> "logseq.property/query" ->
+            title_tx db value.uuid text
+          | _ -> []))
   | Ops.Save_title value ->
     (match
        string_value (one_value db (lookup value.uuid) "block/title")
@@ -533,7 +657,9 @@ let rec compile_with_literals literal_blocks db (intent : Ops.pending_intent) =
      | Some current ->
        if current = value.expected_title then
          let id = Option.get (Ds.entid db "block/uuid" (Ds.Uuid value.uuid)) in
-         Result.map (fun () -> title_tx db value.uuid value.title) (Node_title.validate db id value.title)
+         Result.map (fun () ->
+           if is_query_definition db id then [Ds.Add (lookup value.uuid, "block/title", Ds.String value.title)]
+           else title_tx db value.uuid value.title) (Node_title.validate db id value.title)
        else Error "title changed on the server"
      | None -> Error "block no longer exists")
   | Ops.Set_property value ->
@@ -561,11 +687,12 @@ let rec compile_with_literals literal_blocks db (intent : Ops.pending_intent) =
            value.changes)
     then Error "property changed on the server"
     else
-      Ok
-        (List.concat_map
-           (fun (change : Ops.property_change) ->
-             property_txs db value.uuid change.attr change.value)
-           value.changes)
+      let writes = List.concat_map (fun (change : Ops.property_change) ->
+        property_txs db value.uuid change.attr change.value) value.changes in
+      Ok (match value.updated_at with
+        | Some timestamp when not (activity_at_least db value.uuid timestamp) ->
+          Ds.Add (lookup value.uuid, "block/updated-at", Ds.Int64 (Int64.of_int timestamp)) :: writes
+        | _ -> writes)
   | Ops.Insert_block value ->
     if Ds.entid db "block/uuid" (Ds.Uuid value.uuid) <> None then
       Error "inserted block UUID already exists"
@@ -613,7 +740,7 @@ let rec compile_with_literals literal_blocks db (intent : Ops.pending_intent) =
         ([
           entity_tx
             (match existing with Some _ -> lookup value.uuid | None -> Ds.Temp_id ("pending/" ^ value.uuid))
-            [ ("block/uuid", Ds.One_value (Ds.Uuid value.uuid))
+            ([ ("block/uuid", Ds.One_value (Ds.Uuid value.uuid))
             ; ("block/title", Ds.One_value (Ds.String value.title))
             ; ( "block/page"
               , Ds.One_value (Ds.Ref_to (lookup value.page_uuid)) )
@@ -645,7 +772,8 @@ let rec compile_with_literals literal_blocks db (intent : Ops.pending_intent) =
                        , Ds.String value.asset_checksum )
                      ; (Ds.Keyword "type", Ds.String value.asset_type)
                      ]) )
-            ];
+            ] @ List.map (fun (attr, dimension) -> attr, Ds.One_value dimension)
+              (image_dimension_values value.image_dimensions));
         ] @ (match value.transcript with
           | None -> []
           | Some child -> insert_tx db
@@ -1018,6 +1146,8 @@ let block_location_matches db uuid page_uuid parent_uuid order =
 let rec satisfied db (intent : Ops.pending_intent) =
   match intent with
   | Ops.Atomic intents -> intents <> [] && List.for_all (satisfied db) intents
+  | Ops.Add_comment write -> Collaboration.entity db write.uuid <> None
+  | Ops.Set_reaction write -> reaction_satisfied db write
   | Ops.Set_key_value {key; value} ->
     semantic_value_equal db (property_value db (Ds.Ident key) "kv/value") value
   | Ops.Create_property_value value ->
@@ -1035,6 +1165,7 @@ let rec satisfied db (intent : Ops.pending_intent) =
       value.value
   | Ops.Set_properties value ->
     value.changes <> []
+    && Option.fold ~none:true ~some:(activity_at_least db value.uuid) value.updated_at
     && List.for_all
          (fun (change : Ops.property_change) ->
            semantic_value_equal db
@@ -1060,6 +1191,8 @@ let rec satisfied db (intent : Ops.pending_intent) =
     && string_value
          (one_value db reference "logseq.property.asset/checksum")
        = Some value.asset_checksum
+    && List.for_all (fun (attr, dimension) -> one_value db reference attr = Some dimension)
+         (image_dimension_values value.image_dimensions)
     && semantic_value_equal db
          (one_value db reference "logseq.property.asset/remote-metadata")
          (Some

@@ -5,11 +5,17 @@ val host_kind : int -> Lui_protocol.host_kind
 val app :
   unit -> (Model.logseq_model, Model.logseq_action) Lui_app.reducer_app
 
+val show_journal_tasks : unit -> bool
+val all_tasks_request : unit -> Journal_task_dates.all_request
+val task_lookback : unit -> Journal_task_dates.lookback
+val show_notifications : unit -> bool
+
 val flush_event : Lui_protocol.event -> string
 
 val flush_action : Model.logseq_action -> string
 
 val apply_response : string -> string
+val complete_effect_with_response : int -> string -> string
 
 val apply_host_update : string -> string -> string
 
@@ -33,9 +39,9 @@ val encode_runtime_log_record : Model.runtime_log_record -> string
 
 val encode_runtime_log_records : Model.runtime_log_record list -> string
 
-val encode_effect : Model.logseq_effect -> string
+val encode_effect : ?model:Model.logseq_model -> Model.logseq_effect -> string
 
-val encode_effect_dispatch : Model.logseq_effect -> string -> string
+val encode_effect_dispatch : ?model:Model.logseq_model -> Model.logseq_effect -> string -> string
 
 val set_search_index_source : (unit -> string option) -> unit
 

@@ -11,6 +11,9 @@ extension EnvironmentValues {
 @MainActor
 enum LGPropertyExtension {
     static func register(in registry: LUIAppleExtensionRegistry) throws {
+        #if os(iOS)
+        try LGTaskDateSheetExtension.register(in: registry)
+        #endif
         try registry.register(LUIAppleExtension(
             identifier: "native-table-viewport",
             fingerprint: "lui-extension-v1|21:native-table-viewport|profiles:android/kotlin,ios/swiftui|standard-children:1|children:|properties:10:identifier:string:required:none|events:16:viewport-changed[5:width:int:required,6:offset:int:required]",
@@ -57,18 +60,218 @@ enum LGPropertyExtension {
                     #endif
                 })
         })
+        #if os(iOS)
+        try registry.register(LUIAppleExtension(
+            identifier: "journal-task-transition",
+            fingerprint: "lui-extension-v1|23:journal-task-transition|profiles:ios/swiftui|standard-children:1|children:|properties:9:collapsed:string:required:none|events:",
+            acceptsStandardChildren: true,
+            properties: [.init(name: "collapsed", kind: .string, isRequired: true)]
+        ) { AnyView(LGJournalTaskTransition(context: $0)) })
+        try registry.register(LUIAppleExtension(
+            identifier: "task-filter-strip",
+            fingerprint: "lui-extension-v1|17:task-filter-strip|profiles:android/kotlin,ios/swiftui|standard-children:1|children:|properties:8:selected:string:required:none|events:",
+            acceptsStandardChildren: true,
+            properties: [.init(name: "selected", kind: .string, isRequired: true)]
+        ) { AnyView(LGTaskFilterStrip(context: $0)) })
+        try registry.register(LUIAppleExtension(
+            identifier: "task-filter-label",
+            fingerprint: "lui-extension-v1|17:task-filter-label|profiles:android/kotlin,ios/swiftui|standard-children:1|children:|properties:8:selected:bool:required:none|events:",
+            acceptsStandardChildren: true,
+            properties: [.init(name: "selected", kind: .bool, isRequired: true)]
+        ) { AnyView(LGTaskFilterLabel(context: $0)) })
+        try registry.register(LUIAppleExtension(
+            identifier: "outliner-bottom-spacer",
+            fingerprint: "lui-extension-v1|22:outliner-bottom-spacer|profiles:ios/swiftui|standard-children:0|children:|properties:6:height:int:required:none|events:",
+            properties: [.init(name: "height", kind: .int, isRequired: true)]
+        ) { context in
+            guard case let .int(height) = context.property("height") else { return AnyView(EmptyView()) }
+            return AnyView(LGOutlinerBottomSpacer(height: CGFloat(height)))
+        })
+        try registry.register(LUIAppleExtension(
+            identifier: "journal-task-chevron",
+            fingerprint: "lui-extension-v1|20:journal-task-chevron|profiles:ios/swiftui|standard-children:1|children:|properties:9:collapsed:bool:required:none|events:",
+            acceptsStandardChildren: true,
+            properties: [.init(name: "collapsed", kind: .bool, isRequired: true)]
+        ) { AnyView(LGJournalTaskChevron(context: $0)) })
+        #endif
         try registry.register(LUIAppleExtension(
             identifier: "native-property-date",
-            fingerprint: "lui-extension-v1|20:native-property-date|profiles:android/kotlin,ios/swiftui|standard-children:0|children:|properties:10:identifier:string:required:none,4:kind:string:required:none,5:value:string:required:none|events:6:change[5:value:string:required]",
+            fingerprint: "lui-extension-v1|20:native-property-date|profiles:android/kotlin,ios/swiftui|standard-children:0|children:|properties:10:identifier:string:required:none,4:kind:string:required:none,10:time-label:string:required:none,5:value:string:required:none|events:6:change[5:value:string:required]",
             properties: [
                 .init(name: "identifier", kind: .string, isRequired: true),
                 .init(name: "kind", kind: .string, isRequired: true),
+                .init(name: "time-label", kind: .string, isRequired: true),
                 .init(name: "value", kind: .string, isRequired: true),
             ],
             events: [.init(name: "change", fields: [.init(name: "value", kind: .string, isRequired: true)])]
         ) { AnyView(LGPropertyDatePicker(context: $0)) })
     }
 }
+
+#if os(iOS)
+private let journalDisclosureAnimation = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.2)
+
+private struct LGJournalTaskTransition: View {
+    let context: LUIAppleExtensionViewContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var scrollRetention = OutlinerScrollRetention()
+
+    var body: some View {
+        let _ = context.revision
+        ForEach(context.childIDs, id: \.self) { id in
+            context.content(for: id)
+        }
+        .environment(\.outlinerScrollRetention, scrollRetention)
+        .animation(
+            reduceMotion ? nil : journalDisclosureAnimation,
+            value: context.property("collapsed")
+        )
+    }
+}
+
+private struct LGTaskFilterStrip: View {
+    let context: LUIAppleExtensionViewContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var animatedSelection: LUIExtensionValue?
+
+    init(context: LUIAppleExtensionViewContext) {
+        self.context = context
+        _animatedSelection = State(initialValue: context.property("selected"))
+    }
+
+    var body: some View {
+        let _ = context.revision
+        let selected = context.property("selected")
+        // The shared screen mounts the three filters in this order.
+        LGTaskFilterStripContent(context: context, fixedWidth: !dynamicTypeSize.isAccessibilitySize,
+            progress: AnimatablePair(
+                animatedSelection == .string("today") ? 1 : 0,
+                AnimatablePair(animatedSelection == .string("upcoming") ? 1 : 0,
+                    animatedSelection == .string("all") ? 1 : 0)))
+        .onChange(of: selected) { _, selection in
+            withAnimation(reduceMotion ? nil : journalDisclosureAnimation) {
+                animatedSelection = selection
+            }
+        }
+        .sensoryFeedback(.selection, trigger: selected)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var lgTaskFilterProgress: CGFloat? = nil
+}
+
+private struct LGTaskFilterStripContent: View, Animatable {
+    typealias Progress = AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>>
+    let context: LUIAppleExtensionViewContext
+    let fixedWidth: Bool
+    nonisolated var progress: Progress
+
+    nonisolated var animatableData: Progress {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        let progresses = [progress.first, progress.second.first, progress.second.second]
+        HStack(spacing: 8) {
+            ForEach(Array(context.childIDs.enumerated()), id: \.element) { index, id in
+                context.content(for: id)
+                    .fixedSize(horizontal: fixedWidth, vertical: false)
+                    .environment(\.lgTaskFilterProgress, progresses.indices.contains(index) ? progresses[index] : nil)
+            }
+        }
+        // The shared progress drives all positions and opacities. Do not animate
+        // each of their intermediate values again as a separate layout change.
+        .transaction { $0.animation = nil }
+    }
+}
+
+private struct LGTaskFilterLabel: View {
+    let context: LUIAppleExtensionViewContext
+    @Environment(\.lgTaskFilterProgress) private var animatedProgress
+
+    var body: some View {
+        let _ = context.revision
+        let progress = animatedProgress ?? (context.property("selected") == .bool(true) ? 1 : 0)
+        let labelOpacity = Double(min(max((progress - 0.32) / 0.68, 0), 1))
+        LGTaskFilterLabelLayout(progress: progress) {
+            ForEach(Array(context.childIDs.enumerated()), id: \.element) { index, id in
+                context.content(for: id)
+                    .opacity(index == 0 ? 1 : labelOpacity)
+            }
+        }
+        .clipped()
+    }
+}
+
+private struct LGTaskFilterLabelLayout: Layout {
+    let progress: CGFloat
+    private let collapsedWidth: CGFloat = 44
+    private let expandedMinimum: CGFloat = 76
+    private let gap: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else { return .zero }
+        let icon = subviews[0].sizeThatFits(.unspecified)
+        let label = subviews[1].sizeThatFits(.unspecified)
+        let expandedWidth = max(expandedMinimum, icon.width + gap + label.width)
+        let width = collapsedWidth + (expandedWidth - collapsedWidth) * progress
+        return CGSize(width: min(width, proposal.width ?? width), height: max(icon.height, label.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let icon = subviews[0].sizeThatFits(.unspecified)
+        let inset = max(0, (collapsedWidth - icon.width) / 2) * (1 - progress)
+        let layoutDirection = subviews.layoutDirection
+        let origin = layoutDirection == .leftToRight ? bounds.minX : bounds.maxX
+        let direction: CGFloat = layoutDirection == .leftToRight ? 1 : -1
+        let anchor: UnitPoint = layoutDirection == .leftToRight ? .leading : .trailing
+        subviews[0].place(at: CGPoint(x: origin + direction * inset, y: bounds.midY),
+            anchor: anchor, proposal: ProposedViewSize(icon))
+        let labelLeading = inset + icon.width + gap
+        let labelWidth = progress < 1 ? subviews[1].sizeThatFits(.unspecified).width
+            : max(0, bounds.width - labelLeading)
+        subviews[1].place(at: CGPoint(x: origin + direction * labelLeading, y: bounds.midY),
+            anchor: anchor, proposal: ProposedViewSize(width: labelWidth, height: bounds.height))
+    }
+}
+
+private struct LGOutlinerBottomSpacer: View {
+    let height: CGFloat
+    @Environment(\.outlinerScrollRetention) private var scrollRetention
+    @Environment(\.outlinerToolbarReserve) private var toolbarReserve
+
+    var body: some View {
+        // Keep the reserve in the content so UIKit does not treat it as keyboard occlusion.
+        Color.clear
+            .frame(height: height + (scrollRetention?.bottomSpace ?? 0) + (toolbarReserve?.extraSpace ?? 0))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct LGJournalTaskChevron: View {
+    let context: LUIAppleExtensionViewContext
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    var body: some View {
+        let _ = context.revision
+        let collapsed = context.property("collapsed") == .bool(true)
+        let leftToRight = layoutDirection == .leftToRight
+        ForEach(context.childIDs, id: \.self) { id in
+            context.content(for: id)
+                .rotationEffect(.degrees(collapsed ? (leftToRight ? 0 : 180) : 90))
+        }
+        .animation(reduceMotion ? nil : journalDisclosureAnimation, value: collapsed)
+        .accessibilityHidden(true)
+    }
+}
+
+#endif
 
 private struct LGPropertyRowLayout: Layout {
     let stacked: Bool
@@ -125,10 +328,17 @@ private struct LGPropertyDatePicker: View {
         })
     }
     var body: some View {
-        DatePicker("Value", selection: selection, displayedComponents: includesTime ? [.date, .hourAndMinute] : [.date])
-            .datePickerStyle(.graphical)
-            .labelsHidden()
-            .accessibilityIdentifier(string("identifier"))
+        VStack(spacing: 16) {
+            DatePicker("Value", selection: selection, displayedComponents: .date)
+                .datePickerStyle(.graphical)
+                .labelsHidden()
+                .accessibilityIdentifier(string("identifier"))
+            if includesTime {
+                DatePicker(string("time-label"), selection: selection, displayedComponents: .hourAndMinute)
+                    .datePickerStyle(.compact)
+                    .accessibilityIdentifier(string("identifier") + ".time")
+            }
+        }
     }
 }
 

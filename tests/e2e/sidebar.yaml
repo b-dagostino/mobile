@@ -6,10 +6,12 @@ appId: com.logseq.logseq
     visible:
       id: "button.sidebar"
     timeout: 30000
+- assertVisible:
+    id: "button.graph-switch"
 - tapOn:
     id: "button.sidebar"
 - assertVisible:
-    id: "button.graph-switch"
+    id: "button.sidebar.settings"
 - assertVisible:
     id: "link.sidebar.graphs"
 - assertVisible: "Favorites"
@@ -19,7 +21,13 @@ appId: com.logseq.logseq
 - assertVisible:
     id: "section.sidebar.recent"
 - tapOn:
-    id: "button.sidebar"
+    id: "button.sidebar.settings"
+- assertVisible:
+    id: "screen.settings"
+- tapOn:
+    id: "button.connection.cancel"
+- tapOn:
+    id: "button.sidebar.dismiss"
 - assertNotVisible:
     id: "link.sidebar.graphs"
 - swipe:
@@ -34,3 +42,17 @@ appId: com.logseq.logseq
     duration: 500
 - assertNotVisible:
     id: "link.sidebar.graphs"
+- tapOn:
+    id: "button.sidebar"
+- tapOn:
+    id: "link.sidebar.flashcards"
+- assertVisible:
+    id: "menu.flashcards.deck"
+- assertNotVisible:
+    id: "button.graph-switch"
+- tapOn:
+    id: "tab.bottom.home"
+- extendedWaitUntil:
+    visible:
+      id: "button.graph-switch"
+    timeout: 5000

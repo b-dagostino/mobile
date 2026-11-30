@@ -2,10 +2,30 @@
 import PackageDescription
 import Foundation
 
+let sentryEnabled = ProcessInfo.processInfo.environment["LOGSEQ_ENABLE_SENTRY"] == "1"
+let sentryPackages: [Package.Dependency] = sentryEnabled ? [
+    // Sentry Cocoa 9.27.0. Pin the release build even when the local lockfile omits Sentry.
+    .package(url: "https://github.com/getsentry/sentry-cocoa.git", revision: "aaf96c4a417d30208b3c25d90910d6156ddc973d")
+] : []
+let sentryDependencies: [Target.Dependency] = sentryEnabled ? [
+    .product(name: "SentrySPM", package: "sentry-cocoa", condition: .when(platforms: [.iOS]))
+] : []
+let sentrySwiftSettings: [SwiftSetting] = sentryEnabled ? [.define("LOGSEQ_ENABLE_SENTRY", .when(platforms: [.iOS]))] : []
+
 let logseqNativeLinkInputs = ProcessInfo.processInfo.environment["LOGSEQ_NATIVE_LINK_INPUTS"]?
     .split(separator: ":")
     .map(String.init) ?? []
 let logseqSimulatorEntitlements = ProcessInfo.processInfo.environment["LOGSEQ_SIMULATOR_ENTITLEMENTS"]
+let logseqAppIntentsValuesPath = ProcessInfo.processInfo.environment["LOGSEQ_APP_INTENTS_VALUES_PATH"]
+let logseqAppIntentsSwiftSettings: [SwiftSetting] = logseqAppIntentsValuesPath.map { path in
+    let protocols = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("scripts/app-intents-protocols.json").path
+    return [.unsafeFlags([
+        "-emit-const-values-path", path,
+        "-Xfrontend", "-const-gather-protocols-file", "-Xfrontend", protocols
+    ], .when(platforms: [.iOS]))]
+} ?? []
 // Ctypes resolves these by name, so the static linker cannot see their uses.
 // Retain and export them even when a Release executable strips unused code.
 let logseqRuntimeExports = [
@@ -44,22 +64,22 @@ let package = Package(
         .library(name: "LogseqModel", type: .dynamic, targets: ["LogseqModel"]),
     ],
     dependencies: [
-        .package(url: "ssh://git@github.com/logseq/lui.git", revision: "87fcf6af90728bca313b9de991e5bf30564bbc05"),
-        .package(url: "https://github.com/getsentry/sentry-cocoa.git", exact: "9.27.0")
-    ],
+        .package(url: "ssh://git@github.com/logseq/lui.git", revision: "c44bfe549470d68c578814e603f10ca34fa7384e")
+    ] + sentryPackages,
     targets: [
         .executableTarget(
             name: "LogseqShell",
             dependencies: ["Logseq"],
             path: "App/Sources",
+            swiftSettings: logseqAppIntentsSwiftSettings,
             linkerSettings: logseqShellLinkerSettings
         ),
         .target(name: "Logseq", dependencies: [
             "LogseqModel",
-            .product(name: "LUIAppleBackendStatic", package: "lui"),
-            .product(name: "SentrySPM", package: "sentry-cocoa", condition: .when(platforms: [.iOS]))
-        ],
+            .product(name: "LUIAppleBackendStatic", package: "lui")
+        ] + sentryDependencies,
         resources: [.process("Resources")],
+        swiftSettings: sentrySwiftSettings,
         linkerSettings: logseqLinkerSettings),
         .testTarget(
             name: "LogseqTests",
