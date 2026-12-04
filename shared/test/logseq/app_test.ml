@@ -2006,7 +2006,7 @@ let native_search_presentation_extension_contract_is_pinned () =
     (Some
        "lui-extension-v1|26:native-search-presentation|profiles:android/kotlin,ios/swiftui|standard-children:1|children:|properties:10:back-title:string:optional:none,11:clear-title:string:optional:none,11:close-title:string:optional:none,12:status-title:string:optional:none,28:bottom-occupies-layout-space:bool:required:none,5:depth:int:required:none,5:query:string:required:none,5:title:string:required:none,9:presented:bool:required:none|events:13:query-changed[5:query:string:required],4:back[5:count:int:required],7:dismiss[],7:present[]")
 
-let liquid_glass_remains_an_ios_local_tweak () =
+let liquid_glass_is_a_native_local_tweak () =
   let registry = View.extension_registry () in
   let schema = Lui_extension.schema registry "liquid-glass" in
   check ~msg:"app-specific appearance does not expand the standard LUI protocol"
@@ -2016,7 +2016,7 @@ let liquid_glass_remains_an_ios_local_tweak () =
      | Some current -> Some (Lui_extension.tweak_fingerprint current)
      | None -> None)
     (Some
-       "lui-tweak-v1|12:liquid-glass|profiles:ios/swiftui|properties:5:shape:string:required:none")
+       "lui-tweak-v1|12:liquid-glass|profiles:android/kotlin,ios/swiftui|properties:5:shape:string:required:none")
 
 let extension_kind runtime node =
   Hashtbl.find_opt runtime.Lui_runtime.runtime_extension_nodes node
@@ -7759,6 +7759,64 @@ let journal_agenda_is_retained_across_navigation () =
     check_eq (due ()) (-1)
   ) [true, ios_backend; false, kotlin_backend]
 
+let tasks_sort_by_status_uses_configured_order () =
+  let todo, done_ = match Model.built_in_task_statuses () with
+    | _ :: todo :: _ :: _ :: done_ :: _ -> todo, done_
+    | _ -> fail "Missing built-in task statuses" in
+  let custom uuid title = task_status uuid None title None None None in
+  let waiting = custom "waiting" "Waiting" in
+  let tasks =
+    let task ?(status = `Null) uuid page scheduled =
+      `Assoc ["uuid", `String uuid; "page", `String page; "scheduled", `Int scheduled;
+        "block", `Assoc ["uuid", `String uuid; "pageId", `String page;
+          "title", `String uuid; "status", status]] in
+    let status (choice : Model.task_status) =
+      `Assoc ["uuid", `String choice.uuid; "title", `String choice.title;
+         "ident", Option.fold ~none:`Null ~some:(fun ident -> `String ident) choice.ident] in
+    let legacy_todo = status {todo with uuid = "legacy-todo"} in
+    `List [task ~status:(status done_) "done" "A" 1;
+      task ~status:legacy_todo "todo-later" "A" 5;
+      task ~status:(status todo) "todo-earlier" "A" 2;
+      task ~status:(status waiting) "waiting" "A" 4;
+      task "missing" "A" 1;
+      task ~status:(status (custom "paused" "Paused")) "paused" "B" 1;
+      task ~status:(status (custom "blocked" "Blocked")) "blocked" "B" 6] in
+  let agenda = `Assoc ["today", tasks; "upcoming", tasks; "all", tasks] in
+  let projection = { (empty_core_projection ()) with selected_graph_id = Some "work";
+    graph_name = Some "Work"; journal_tasks = agenda; task_statuses = [todo; waiting; done_] } in
+  List.iter (fun backend ->
+    let app = App.create (backend ()) in
+    start app;
+    let apply action = send app action; flush app in
+    apply (Model.ApplyCoreSnapshot projection);
+    let renderer = Lui_app.runtime app and root = Lui_app.root_node app in
+    let find = descendant_with_identifier renderer root in
+    let tap id = dispatch app (Lui_protocol.Press (find id)); flush app in
+    let rec rendered_tasks node =
+      let identifier = property_string renderer node Lui_protocol.AccessibilityIdentifier in
+      let prefix = "journal-task." in
+      if String.starts_with ~prefix identifier then
+        [String.sub identifier (String.length prefix) (String.length identifier - String.length prefix)]
+      else List.concat_map rendered_tasks (children renderer node) in
+    let order () = rendered_tasks (find "screen.tasks") in
+    tap "tab.bottom.tasks";
+    tap "tasks.menu.status";
+    check_eq (App.model app).tasks_view.sort_tasks Model.Status;
+    check (property_bool renderer (find "tasks.menu.status") Lui_protocol.Selected);
+    check_eq ~msg:"page sorting still controls the order of groups" (order ())
+      ["todo-earlier"; "todo-later"; "waiting"; "done"; "missing"; "blocked"; "paused"];
+    tap "tasks.menu.ungrouped";
+    let expected = ["todo-earlier"; "todo-later"; "waiting"; "done"; "blocked"; "paused"; "missing"] in
+    check_eq (order ()) expected;
+    tap "tasks.tab.upcoming";
+    check_eq (order ()) expected;
+    tap "tasks.tab.all";
+    check_eq (order ()) expected;
+    apply (Model.ApplyCoreSnapshot {projection with task_statuses = [waiting; todo; done_]});
+    check_eq ~msg:"changing only the status catalog reorders visible tasks" (order ())
+      ["waiting"; "todo-earlier"; "todo-later"; "done"; "blocked"; "paused"; "missing"]
+  ) [ios_backend; kotlin_backend]
+
 let journal_task_results_edit_and_select_the_source_block () =
   List.iter (fun (ios, backend) ->
     let app = App.create (backend ()) in
@@ -11265,13 +11323,18 @@ let composer_stages_multiple_assets_until_confirmed () =
       (Model.update (Model.initial ()) (Model.StageComposerAsset asset))
       (Model.StageComposerAsset other)
   in
+  let pending_sends model =
+    List.filter (function Model.SendAssetEffect _ -> true | _ -> false) model.Model.pending_effects in
   let sent = Model.update staged Model.SendComposer in
   check_eq ~msg:"selection stages all assets"
     (List.length staged.composer_assets) 2;
   check_eq ~msg:"selection does not create blocks"
-    (List.length staged.pending_effects) 0;
+    (List.length (pending_sends staged)) 0;
+  let saved = List.find_map (function Model.PersistUISessionEffect (_, session) -> Some session
+    | _ -> None) (List.rev staged.pending_effects) |> Option.get in
+  check_eq ~msg:"staging persists the attachments for relaunch" saved.assets [asset; other];
   check_eq ~msg:"confirmation creates each asset"
-    (List.length sent.pending_effects) 2;
+    (List.length (pending_sends sent)) 2;
   check_eq ~msg:"capture releases the composer before local effects or uploads finish"
     sent.composer_assets [];
   check_eq ~msg:"pending local captures survive a background session save"
@@ -11284,11 +11347,11 @@ let composer_stages_multiple_assets_until_confirmed () =
     removed.composer_assets [];
   let next_sent = Model.update next Model.SendComposer in
   check_eq ~msg:"another capture queues without waiting for the first upload"
-    (List.length next_sent.pending_effects) 3;
+    (List.length (pending_sends next_sent)) 3;
   check_eq ~msg:"the next capture also clears its attachment draft"
     next_sent.composer_assets [];
   check_eq ~msg:"repeated confirmation does not duplicate assets"
-    (List.length (Model.update sent Model.SendComposer).pending_effects)
+    (List.length (pending_sends (Model.update sent Model.SendComposer)))
     2;
   check_eq ~msg:"removing a draft attachment does not create a block"
     (List.length
@@ -11309,18 +11372,24 @@ let composer_asset_failure_retains_draft_and_success_removes_it () =
     Model.update (Model.initial ()) (Model.StageComposerAsset asset)
   in
   let sent = Model.update staged Model.SendComposer in
-  let active = Model.update sent (Model.DequeueEffect 1) in
+  let send_id = List.find_map (function Model.SendAssetEffect (id, _, _, _) -> Some id
+    | _ -> None) sent.pending_effects |> Option.get in
+  let active = Model.update sent (Model.DequeueEffect send_id) in
   let newer = { asset with Model.uuid = "asset-newer" } in
   let with_newer = Model.update active (Model.StageComposerAsset newer) in
-  let failed_with_newer = Model.update with_newer (Model.ResolveEffect (1, false, "local persistence failed")) in
+  let failed_with_newer = Model.update with_newer (Model.ResolveEffect (send_id, false, "local persistence failed")) in
   check_eq ~msg:"a local save failure restores only that attachment beside the new draft"
     failed_with_newer.composer_assets [newer; asset];
-  let failed = Model.update active (Model.ResolveEffect (1, false, "offline")) in
-  let completed = Model.update active (Model.ResolveEffect (1, true, "{}")) in
+  let failed = Model.update active (Model.ResolveEffect (send_id, false, "offline")) in
+  let completed = Model.update with_newer (Model.ResolveEffect (send_id, true, "{}")) in
   check_eq ~msg:"failed assets remain available for retry"
     failed.composer_assets [ asset ];
-  check_eq ~msg:"successful assets leave the draft"
-    completed.composer_assets []
+  check_eq ~msg:"successful assets leave the other draft intact"
+    completed.composer_assets [newer];
+  let saved = List.find_map (function Model.PersistUISessionEffect (_, session) -> Some session
+    | _ -> None) (List.rev completed.pending_effects) |> Option.get in
+  check_eq ~msg:"success removes the submitted attachment from the saved draft"
+    saved.assets [newer]
 
 let quick_capture_confirms_only_successful_local_saves () =
   List.iter (fun (backend, confirmation_duration) ->
@@ -11606,7 +11675,12 @@ let composer_attachment_previews_remove_only_the_selected_draft () =
     (List.nth (App.model application).composer_assets 0).Model.uuid
     "asset-b";
   check_eq ~msg:"removing an attachment never submits it"
-    (List.length (App.model application).pending_effects) 0
+    (List.filter (function Model.SendAssetEffect _ -> true | _ -> false)
+      (App.model application).pending_effects) [];
+  let saved = List.find_map (function Model.PersistUISessionEffect (_, session) -> Some session
+    | _ -> None) (List.rev (App.model application).pending_effects) |> Option.get in
+  check_eq ~msg:"removing an attachment updates the saved session"
+    (List.map (fun (asset : Model.composer_asset) -> asset.uuid) saved.assets) ["asset-b"]
 
 let ui_session_relaunch_opens_home_and_preserves_capture () =
   let original =
@@ -11644,7 +11718,14 @@ let ui_session_relaunch_opens_home_and_preserves_capture () =
   check_eq ~msg:"saving a warm session does not navigate away" suspended.app_navigation_path original.app_navigation_path;
   check_eq ~msg:"saving a warm session keeps the current destination" suspended.destination original.destination;
   check_eq ~msg:"never restore another graph's state"
-    (Model.update (Model.initial ()) (Model.RestoreUISession saved)) (Model.initial ())
+    (Model.update (Model.initial ()) (Model.RestoreUISession saved)) (Model.initial ());
+  let draft_only = { saved with graph_id = None } in
+  List.iter (fun graph ->
+    let fresh = { (Model.initial ()) with selected_graph_id = graph } in
+    let restored = Model.update fresh (Model.RestoreUISession draft_only) in
+    check_eq ~msg:"an API reset preserves attachments without restoring graph navigation"
+      restored { fresh with composer_assets = original.composer_assets }
+  ) [None; Some "new-server-graph"]
 
 let ui_session_preserves_independently_restored_composer_draft () =
   let previous =
@@ -11787,7 +11868,7 @@ let cases =
     case "outliner-block-content-extension-contract-is-pinned" outliner_block_content_extension_contract_is_pinned;
     case "native-navigation-stack-extension-contract-is-pinned" native_navigation_stack_extension_contract_is_pinned;
     case "native-search-presentation-extension-contract-is-pinned" native_search_presentation_extension_contract_is_pinned;
-    case "liquid-glass-remains-an-ios-local-tweak" liquid_glass_remains_an_ios_local_tweak;
+    case "liquid-glass-is-a-native-local-tweak" liquid_glass_is_a_native_local_tweak;
     case "outliner-drag-selects-once-and-drop-keeps-placement" outliner_drag_selects_once_and_drop_keeps_placement;
     case "initial-shell-renders-the-graph-picker-without-a-selected-graph" initial_shell_renders_the_graph_picker_without_a_selected_graph;
     case "graph-picker-not-ready-status-matches-main-copy" graph_picker_not_ready_status_matches_main_copy;
@@ -11908,6 +11989,7 @@ let cases =
     case "downloaded-graph-rearms-initially-exhausted-journals" downloaded_graph_rearms_initially_exhausted_journals;
     case "graph-switch-rearms-journal-pagination" graph_switch_rearms_journal_pagination;
     case "journal-agenda-is-retained-across-navigation" journal_agenda_is_retained_across_navigation;
+    case "tasks-sort-by-status-uses-configured-order" tasks_sort_by_status_uses_configured_order;
     case "journal-task-results-edit-and-select-the-source-block" journal_task_results_edit_and_select_the_source_block;
     case "task view changes settle the editor and respect selection" task_view_changes_settle_the_editor_and_respect_selection;
     case "older-journals-only-appear-at-the-journal-root" older_journals_only_appear_at_the_journal_root;

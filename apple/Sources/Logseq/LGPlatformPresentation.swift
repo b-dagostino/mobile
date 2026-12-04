@@ -5,6 +5,9 @@ import LogseqModel
 import PhotosUI
 import UniformTypeIdentifiers
 #if os(iOS)
+import AVKit
+import Combine
+import ObjectiveC
 import QuickLook
 import UIKit
 #endif
@@ -90,6 +93,7 @@ public final class LGPlatformPresentationCoordinator {
     }
 
     #if os(iOS)
+    private static var videoFailureObservationKey: UInt8 = 0
     private(set) var taskDateSheet: LGTaskDateSheetRequest?
     var shortcutCameraGraph: LogseqJournalShortcutCapture.Graph?
 
@@ -124,6 +128,47 @@ public final class LGPlatformPresentationCoordinator {
     public func presentFile(_ url: URL) -> Bool {
         guard FileManager.default.fileExists(atPath: url.path) else { return false }
         return presentShareSheet([url])
+    }
+
+    static func playVideo(_ url: URL) -> Bool {
+        guard let presenter = topmostPresenter(), !presenter.isBeingDismissed else { return false }
+        if presenter is AVPlayerViewController { return true }
+        let item = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: item)
+        let controller = AVPlayerViewController()
+        controller.player = player
+        controller.modalPresentationStyle = .fullScreen
+        presenter.present(controller, animated: true) {
+            observeVideoFailure(item, in: controller)
+            player.play()
+        }
+        return true
+    }
+
+    private static func observeVideoFailure(_ item: AVPlayerItem, in controller: AVPlayerViewController) {
+        let failedStatus = item.publisher(for: \.status, options: [.initial, .new])
+            .filter { $0 == .failed }
+            .map { _ in () }
+        let failedToFinish = NotificationCenter.default
+            .publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
+            .map { _ in () }
+        let observation = failedStatus.merge(with: failedToFinish)
+            .prefix(1)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak controller] in
+                guard let controller, let presenter = controller.presentingViewController,
+                      !controller.isBeingDismissed, presenter.presentedViewController === controller else { return }
+                controller.player?.pause()
+                presenter.dismiss(animated: true) {
+                    guard presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return }
+                    let alert = UIAlertController(title: String(localized: "Unable to play this video", bundle: .module),
+                                                  message: nil, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: String(localized: "OK", bundle: .module), style: .cancel))
+                    presenter.present(alert, animated: true)
+                }
+            }
+        // The native player owns the observation until its presentation ends.
+        objc_setAssociatedObject(controller, &videoFailureObservationKey, observation, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
 
     /// Presents the activity sheet on the topmost presented controller so it
@@ -235,6 +280,7 @@ struct LGPlatformPresentationHost: ViewModifier {
     @Bindable var coordinator: LGPlatformPresentationCoordinator
     let confirmOutlinerDelete: @MainActor () -> Void
     let stageAsset: @MainActor (String) throws -> Void
+    var saveOutlinerAsset: (@MainActor (String) async -> Bool)? = nil
     var openJournal: @MainActor (Int) async throws -> Void = { _ in }
 
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
@@ -276,12 +322,8 @@ struct LGPlatformPresentationHost: ViewModifier {
             }
             #if os(iOS)
             .environment(\.lgPlatformPresentation, coordinator)
-            .onChange(of: coordinator.journalCalendarPresented || coordinator.graphDownloadProgress != nil
-                      || coordinator.taskDateSheet != nil || coordinator.attachmentService != nil
-                      || coordinator.shortcutCameraGraph != nil
-                      || !coordinator.pendingDeletionBlockIDs.isEmpty,
-                      initial: true) { _, open in
-                LogseqCrashReporting.presentation(.platform, open: open)
+            .onChange(of: presentationKind, initial: true) { _, kind in
+                LogseqCrashReporting.presentation(.platform, kind: kind)
             }
             .sheet(item: Binding(
                 get: { coordinator.graphDownloadProgress },
@@ -322,9 +364,9 @@ struct LGPlatformPresentationHost: ViewModifier {
                         importPhotos(items, closeWhenFinished: false, request: request)
                     } onCapture: { data in
                         importCapturedData(data, targetBlockID: target)
-                    } onPhotoData: { data, fileExtension in
-                        importCapturedData(data, targetBlockID: target,
-                                           title: "Photo-\(UUID().uuidString).\(fileExtension)")
+                    } onPhotoData: { data, fileExtension, previousAssetUuid in
+                        try await importPhoto(data, fileExtension: fileExtension, targetBlockID: target,
+                                              afterAssetUuid: previousAssetUuid)
                     }
                 }
                 .modifier(LGSheetSurface())
@@ -357,6 +399,18 @@ struct LGPlatformPresentationHost: ViewModifier {
             }
             #endif
     }
+
+    #if os(iOS)
+    private var presentationKind: LogseqCrashReporting.PresentationKind? {
+        if coordinator.journalCalendarPresented { return .calendar }
+        if coordinator.graphDownloadProgress != nil { return .graphDownload }
+        if coordinator.taskDateSheet != nil { return .taskDate }
+        if coordinator.attachmentService != nil { return .attachment }
+        if coordinator.shortcutCameraGraph != nil { return .shortcutCamera }
+        if !coordinator.pendingDeletionBlockIDs.isEmpty { return .deleteBlock }
+        return nil
+    }
+    #endif
 
     var mediaPanelBinding: Binding<Bool> {
         let request = coordinator.attachmentRequest
@@ -408,9 +462,12 @@ struct LGPlatformPresentationHost: ViewModifier {
             return
         }
         Task {
+            var previousAssetUuid: String?
             for url in urls {
                 do {
-                    try addImportedAsset(try await LGAssetImporter.persist(url), targetBlockID: request.targetBlockID)
+                    let asset = try await LGAssetImporter.persist(url)
+                    previousAssetUuid = try await importAttachment(asset,
+                        targetBlockID: request.targetBlockID, afterAssetUuid: previousAssetUuid)
                 } catch {
                     logger.error("Asset import failed: \(String(describing: error))")
                 }
@@ -425,10 +482,12 @@ struct LGPlatformPresentationHost: ViewModifier {
         selectedPhotoItems = []
         let request = request ?? coordinator.attachmentRequest
         Task {
+            var previousAssetUuid: String?
             for item in items {
                 do {
                     let (data, fileExtension) = try await item.loadImageForAttachment()
-                    try await importPhoto(data, fileExtension: fileExtension, targetBlockID: request.targetBlockID)
+                    previousAssetUuid = try await importPhoto(data, fileExtension: fileExtension,
+                        targetBlockID: request.targetBlockID, afterAssetUuid: previousAssetUuid)
                 } catch {
                     logger.error("Photo import failed: \(String(describing: error))")
                 }
@@ -437,19 +496,20 @@ struct LGPlatformPresentationHost: ViewModifier {
         }
     }
 
-    private func importPhoto(_ data: Data, fileExtension: String, targetBlockID: String?) async throws {
+    @discardableResult
+    private func importPhoto(_ data: Data, fileExtension: String, targetBlockID: String?,
+                             afterAssetUuid: String? = nil) async throws -> String? {
         let title = "Photo-\(UUID().uuidString).\(fileExtension)"
         let asset = try await LGAssetImporter.persist(data: data, title: title)
-        try addImportedAsset(asset, targetBlockID: targetBlockID)
+        return try await importAttachment(asset, targetBlockID: targetBlockID, afterAssetUuid: afterAssetUuid)
     }
 
     #if os(iOS)
-    private func importCapturedData(_ data: Data, targetBlockID: String?,
-                                    title: String = "Camera-\(UUID().uuidString).jpg") {
+    private func importCapturedData(_ data: Data, targetBlockID: String?) {
         Task {
             do {
-                try addImportedAsset(
-                    try await LGAssetImporter.persist(data: data, title: title),
+                _ = try await importAttachment(
+                    try await LGAssetImporter.persist(data: data, title: "Camera-\(UUID().uuidString).jpg"),
                     targetBlockID: targetBlockID
                 )
             } catch {
@@ -459,8 +519,25 @@ struct LGPlatformPresentationHost: ViewModifier {
     }
     #endif
 
+    private func importAttachment(_ asset: LGImportedAsset, targetBlockID: String?, afterAssetUuid: String? = nil)
+        async throws -> String? {
+        guard let targetBlockID, let saveOutlinerAsset else {
+            try addImportedAsset(asset, targetBlockID: targetBlockID)
+            return nil
+        }
+        let payload = LGStagedAssetPayload(asset, targetBlockID: targetBlockID, insertAfterTarget: true,
+                                           afterAssetUuid: afterAssetUuid)
+        defer { try? FileManager.default.removeItem(atPath: asset.path) }
+        let data = try JSONEncoder().encode(payload)
+        guard await saveOutlinerAsset(String(decoding: data, as: UTF8.self)) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return payload.uuid
+    }
+
     private func addImportedAsset(_ asset: LGImportedAsset, targetBlockID: String? = nil, transcript: String? = nil) throws {
-        let payload = LGStagedAssetPayload(asset, targetBlockID: targetBlockID, transcript: transcript)
+        let draft = try LGAssetImporter.moveToDraftStorage(asset)
+        let payload = LGStagedAssetPayload(draft, targetBlockID: targetBlockID, transcript: transcript)
         let data = try JSONEncoder().encode(payload)
         try stageAsset(String(decoding: data, as: UTF8.self))
     }

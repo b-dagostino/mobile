@@ -240,6 +240,7 @@ let rebase_operation runtime server_t projected operation =
          Ops.save runtime.path { operation with state = Ops.Conflicted message };
          Ops.Conflicted message
        | Ok tx ->
+         let tx = Journal_sync.pending_tx !projected tx in
          projected := Journal_sync.replay !projected operation.operation_id
                         (Ops.outliner_op operation.intent) tx;
          if operation.base_t <> server_t then
@@ -554,13 +555,14 @@ let prepare_sync_batch runtime operations =
       else Ok ()
     in
     let* tx = stored_transaction runtime before operation in
-    let items = Dev_sync.Sync_apply.normalize_tx_data_for_rebase (Dev_sync.Transit_codec.of_string tx) in
+    let tx = Journal_sync.pending_tx before tx in
+    let items = Dev_sync.Sync_apply.normalize_tx_data_for_rebase tx in
     Hashtbl.iter (fun uuid value -> Hashtbl.replace created uuid value)
       (Dev_sync.Sync_replay.tx_self_created items);
     if Dev_sync.Sync_replay.pending_tx_unresolvable (Ds.conn_db runtime.conn) ~created items then
       Error "pending transaction is waiting for confirmed dependencies"
     else
-      let* wire = Journal_sync.encode runtime.encrypt_title tx in
+      let* wire = Journal_sync.encode runtime.encrypt_title items in
       Ok (tx, (Ops.outliner_op operation.intent, wire))
   in
   let rec loop before reversed = function
@@ -726,9 +728,10 @@ let stage ?journal_tasks runtime (operation : Ops.pending_operation) =
       in
       let ( let* ) = Result.bind in
       let* normalized = Ops.normalize_operation before operation in
-      let* operations = Projection.compile before normalized.intent in
-      let report = Ds.with_tx (Dev_sync.Sync_replay.display_db_from_server before) operations in
       let now = int_of_float (Unix.gettimeofday () *. 1000.) in
+      (* Persist the edit time in the resolved transaction so retries reuse it. *)
+      let* operations = Projection.compile ~updated_at:now before normalized.intent in
+      let report = Ds.with_tx (Dev_sync.Sync_replay.display_db_from_server before) operations in
       (* Template copies can add tags too (a date variable creates a journal), so
          repeat until no new template applies; each template applies in one pass. *)
       let rec apply_templates applied templates additions txs db pass =
@@ -736,7 +739,7 @@ let stage ?journal_tasks runtime (operation : Ops.pending_operation) =
         match template with
         | None -> Ok (templates, additions, txs, db)
         | Some template ->
-          let* operations = Projection.compile db template in
+          let* operations = Projection.compile ~updated_at:now db template in
           let pass = Ds.with_tx db operations in
           let applied = List.fold_left (fun applied (d : Ds.datom) ->
             if d.added && d.a = "logseq.property/used-template" then

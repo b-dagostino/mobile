@@ -26,6 +26,7 @@ import UIKit
         var saved: [[String: Any]] = [["id": areaID, "page": 1, "content": ["image": "desktop-area"],
             "position": ["page": 1, "bounding": areaBounds, "rects": []], "properties": ["color": "yellow"]]]
         var requests: [[String: Any]] = []
+        var annotationLoad: AsyncStream<Void>?
         func snapshot(pdf: Bool = false, patch: Bool = false) -> String {
             var result: [String: Any] = ["graphName": "PDF workspace", "selectedGraphId": "pdf-test",
                 "outlinerRows": [["depth": 0, "hasChildren": false, "isCollapsed": false,
@@ -47,7 +48,9 @@ import UIKit
                 if command["action"] as? String == "close" {
                     return "{\"ok\":true,\"result\":{\"isPdfPatch\":true}}"
                 }
-                if command["action"] as? String == "load" { try? await Task.sleep(for: .milliseconds(600)) }
+                if command["action"] as? String == "load", let annotationLoad {
+                    for await _ in annotationLoad {}
+                }
                 if command["action"] as? String == "save", let highlight = command["highlight"] as? [String: Any] {
                     saved.append(highlight)
                 }
@@ -60,6 +63,9 @@ import UIKit
         try runtime.applyHostUpdate(kind: "graph-loading", payload: "false")
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
         let window = UIWindow(windowScene: scene)
+        if ProcessInfo.processInfo.environment["LOGSEQ_DUO_REGULAR_WIDTH"] == "1" {
+            window.traitOverrides.horizontalSizeClass = .regular
+        }
         let host = UIHostingController(rootView: LGRendererRoot(renderer: runtime.renderer))
         window.rootViewController = host
         window.makeKeyAndVisible()
@@ -72,17 +78,37 @@ import UIKit
             }
             throw failure(description)
         }
+        func hitTarget(_ identifier: String) throws -> UIButton {
+            guard let button = views(window).compactMap({ $0 as? UIButton }).first(where: {
+                $0.accessibilityIdentifier == identifier
+            }), button.isEnabled, button.bounds.width >= 44, button.bounds.height >= 44 else {
+                throw failure("\(identifier) must have an enabled 44-point touch target")
+            }
+            for x in [CGFloat(2), button.bounds.midX, button.bounds.width - 2] {
+                let point = button.convert(CGPoint(x: x, y: button.bounds.midY), to: window)
+                let hitView = window.hitTest(point, with: nil)
+                guard let hitView, hitView === button || hitView.isDescendant(of: button) else {
+                    throw failure("\(identifier) must receive touches across its width at \(point), got \(String(describing: hitView))")
+                }
+            }
+            return button
+        }
         let opening = String(decoding: try JSONSerialization.data(withJSONObject:
             ["uuid": asset, "title": "Research.pdf", "path": url.path]), as: UTF8.self)
         for cycle in 0..<3 {
+            let (stream, loadResponse) = AsyncStream<Void>.makeStream()
+            annotationLoad = stream
+            defer { loadResponse.finish() }
+
             try runtime.applyHostUpdate(kind: "open-pdf", payload: opening)
-            try await wait("Opening a PDF must show a native PDFView beside main") {
-                views(window).contains { $0 is PDFView }
+            try await wait("Opening a PDF must load the native document beside main") {
+                views(window).compactMap { $0 as? PDFView }.contains { $0.document != nil }
             }
-            try await Task.sleep(for: .milliseconds(300))
-            let pdf = views(window).compactMap { $0 as? PDFView }.first!
+            let pdf = views(window).compactMap { $0 as? PDFView }.first { $0.document != nil }!
             pdf.scaleFactor = 1
             pdf.go(to: pdf.document!.page(at: 0)!)
+            // Hold the annotation response until PDFKit has loaded and the reader is on page one.
+            loadResponse.finish()
             try await wait("A delayed annotation load must restore the last visited page") {
                 pdf.currentPage.flatMap { pdf.document?.index(for: $0) } == 2
             }
@@ -92,21 +118,22 @@ import UIKit
             guard let fullScreenButton = views(window).compactMap({ $0 as? UIButton }).first(where: { $0.accessibilityIdentifier == "pdf.toggle-fullscreen" }) else {
                 throw failure("The PDF reader needs a visible full-screen and split-view switch")
             }
-            let compact = window.bounds.width < 600
+            let contentFrame = window.safeAreaLayoutGuide.layoutFrame
+            let compact = contentFrame.width < 600
             let initialFrame = pdf.convert(pdf.bounds, to: window)
-            guard compact ? initialFrame.width > window.bounds.width - 12 : initialFrame.maxX < window.bounds.width - 100 else {
+            guard compact ? initialFrame.width > contentFrame.width - 12 : initialFrame.maxX < contentFrame.maxX - 100 else {
                 throw failure("PDFs must open full-screen on narrow windows and split on wide windows")
             }
             if compact {
                 fullScreenButton.sendActions(for: .touchUpInside)
-                try await wait("A narrow screen must still allow explicit split view") { pdf.bounds.width < window.bounds.width * 0.7 }
+                try await wait("A narrow screen must still allow explicit split view") { pdf.bounds.width < contentFrame.width * 0.7 }
             }
             let splitWidth = pdf.bounds.width
             let originalDocument = pdf.document
             let originalMain = views(window).first { $0.accessibilityIdentifier == "outliner.block-action.main-note" }
             let originalPage = pdf.currentPage
             fullScreenButton.sendActions(for: .touchUpInside)
-            try await wait("Full-screen PDF must occupy the entire content width") { pdf.bounds.width > window.bounds.width - 12 }
+            try await wait("Full-screen PDF must occupy the entire content width") { pdf.bounds.width > contentFrame.width - 12 }
             guard pdf.document === originalDocument, pdf.currentPage === originalPage else {
                 throw failure("Full-screen reading must preserve the document and reading page")
             }
@@ -115,7 +142,7 @@ import UIKit
             guard views(window).first(where: { $0.accessibilityIdentifier == "outliner.block-action.main-note" }) === originalMain else {
                 throw failure("Main must retain its native content while full-screen PDF is open")
             }
-            guard let divider = views(window).first(where: { $0.accessibilityIdentifier == "pdf.divider" }), divider.bounds.width >= 44 else {
+            guard let divider = views(window).compactMap({ $0 as? LGPDFResizeHandleView }).first, divider.bounds.width >= 44 else {
                 throw failure("The split divider needs a real 44-point touch target")
             }
             for x in [CGFloat(2), divider.bounds.width - 2] {
@@ -132,10 +159,43 @@ import UIKit
             try await wait("Resizing back must preserve the original split") { abs(pdf.bounds.width - beforeResize) < 1 }
             guard pdf.document === documentBeforeResize else { throw failure("Resizing must retain the PDF document") }
             let frame = pdf.convert(pdf.bounds, to: window)
-            guard frame.width > 100, frame.maxX < window.bounds.width - 100 else {
+            guard frame.width > 100, frame.maxX < contentFrame.maxX - 100 else {
                 throw failure("The PDF must occupy the left column and leave main on the right: \(frame)")
             }
             guard host.presentedViewController == nil else { throw failure("PDF opening must not present Quick Look or a modal") }
+            if cycle == 0 {
+                let narrowPhone = contentFrame.width <= 430
+                if narrowPhone {
+                    divider.onDelta(-contentFrame.width)
+                    try await wait("Dragging the divider must reach the narrowest split") {
+                        pdf.bounds.width < beforeResize - 25
+                    }
+                    _ = try hitTarget("pdf.close")
+                    _ = try hitTarget("pdf.toggle-fullscreen")
+                }
+                let share = try hitTarget("pdf.share")
+                if narrowPhone {
+                    guard share.superview !== fullScreenButton.superview else {
+                        throw failure("Share must move into the toolbar at the narrowest split")
+                    }
+                }
+                let currentPage = pdf.currentPage
+                share.sendActions(for: .touchUpInside)
+                try await wait("Tapping Share must present the iOS activity sheet") {
+                    host.presentedViewController is UIActivityViewController
+                }
+                host.dismiss(animated: false)
+                try await wait("Dismissing Share must return to the PDF") { host.presentedViewController == nil }
+                guard pdf.document === documentBeforeResize, pdf.currentPage === currentPage else {
+                    throw failure("Sharing must preserve the open document and reading page")
+                }
+                if narrowPhone {
+                    divider.onReset()
+                    try await wait("Widening the split must restore the header Share action") {
+                        abs(pdf.bounds.width - beforeResize) < 1 && share.superview === fullScreenButton.superview
+                    }
+                }
+            }
             guard pdf.gestureRecognizers?.contains(where: {
                 $0 is UIPanGestureRecognizer && $0.allowedTouchTypes == [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
             }) == true else { throw failure("Pencil text selection needs a direct pencil drag without hijacking finger scrolling") }
@@ -214,7 +274,7 @@ import UIKit
             throw failure("Annotation operations must keep their graph and asset identity")
         }
         guard runtime.lastError == nil else { throw failure(runtime.lastError!) }
-        print("PASS: PDF/main split, Pencil selection gesture, text highlights on normal/rotated/cropped pages, zoom and reopening")
+        print("PASS: PDF/main split, system sharing, Pencil selection, text highlights on normal/rotated/cropped pages, zoom and reopening")
     }
 
     static func failure(_ message: String) -> NSError {

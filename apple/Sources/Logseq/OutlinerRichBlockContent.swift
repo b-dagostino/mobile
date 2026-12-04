@@ -3,6 +3,7 @@ import LogseqModel
 
 #if os(iOS)
 import AVKit
+import Combine
 import UIKit
 import WebKit
 #endif
@@ -512,16 +513,31 @@ private struct EmbeddedVideo: View {
 }
 
 #if os(iOS)
-private struct NativeAppleVideo: View {
+struct NativeAppleVideo: View {
     @State private var player: AVPlayer
+    @State private var playbackFailed = false
 
     init(url: URL) {
         _player = State(initialValue: AVPlayer(url: url))
     }
 
     var body: some View {
-        VideoPlayer(player: player)
+        if let item = player.currentItem {
+            Group {
+                if playbackFailed {
+                    ContentUnavailableView("Unable to play this video", systemImage: "exclamationmark.triangle")
+                        .accessibilityIdentifier("asset.video.playback-error")
+                } else {
+                    VideoPlayer(player: player)
+                }
+            }
+            .onReceive(item.publisher(for: \.status, options: [.initial, .new]).receive(on: DispatchQueue.main)) {
+                if $0 == .failed { playbackFailed = true }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
+                .receive(on: DispatchQueue.main)) { _ in playbackFailed = true }
             .onDisappear { player.pause() }
+        }
     }
 }
 #endif

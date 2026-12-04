@@ -40,30 +40,44 @@ private struct LGPDFWorkspace: View {
     }
 }
 
+private enum LGPDFControlsLayout {
+    static let buttonSize: CGFloat = 44
+    static let panePadding: CGFloat = 4
+    static let headerSpacing: CGFloat = 4
+    static let dividerOverlap: CGFloat = 15
+
+    static func headerWidth(buttons: Int, dividerInset: CGFloat) -> CGFloat {
+        CGFloat(buttons) * (buttonSize + headerSpacing) + 2 * panePadding + dividerInset
+    }
+}
+
 private struct LGPDFSplitContent: View {
     let context: LUIAppleExtensionViewContext
     let payload: [String: Any]?
     @State private var fraction = 0.5
     @State private var isResizing = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
         GeometryReader { geometry in
             let open = payload != nil
             let fullScreen = open && ((payload?["fullScreen"] as? Bool) ?? (geometry.size.width < 600))
             let available = max(1, geometry.size.width - 14)
-            let minimum = min(CGFloat(240), available * 0.35)
+            let minimumHeaderWidth = LGPDFControlsLayout.headerWidth(buttons: 2, dividerInset: LGPDFControlsLayout.dividerOverlap)
+            let minimum = min(240, max(available * 0.35, min(minimumHeaderWidth, available / 2)))
             let width = min(max(minimum, available * fraction), available - minimum)
+            let readerWidth = fullScreen ? geometry.size.width : width
             HStack(spacing: 0) {
                 #if os(iOS)
                 if let payload {
-                    LGPDFReader(payload: payload.merging(["fullScreen": fullScreen]) { _, mode in mode }, send: { value in
+                    LGPDFReader(payload: payload.merging(["fullScreen": fullScreen]) { _, mode in mode }, width: readerWidth, send: { value in
                         var value = value
                         value["assetUuid"] = payload["assetUuid"]
                         value["graphId"] = payload["graphId"]
                         send(value)
                     })
-                        .frame(width: fullScreen ? geometry.size.width : width)
+                        .frame(width: readerWidth)
                         .accessibilityIdentifier("pdf.reader")
                     LGPDFResizeHandle(onDelta: { delta in
                         let current = min(max(minimum, available * fraction), available - minimum)
@@ -78,7 +92,7 @@ private struct LGPDFSplitContent: View {
                         withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { fraction = 0.5 }
                     })
                     .frame(width: 44, height: geometry.size.height)
-                    .padding(.horizontal, -15)
+                    .padding(.horizontal, -LGPDFControlsLayout.dividerOverlap)
                     .zIndex(1)
                     .opacity(fullScreen ? 0 : 1)
                     .allowsHitTesting(!fullScreen)
@@ -92,6 +106,12 @@ private struct LGPDFSplitContent: View {
                 .opacity(fullScreen ? 0 : 1)
                 .allowsHitTesting(!fullScreen)
                 .accessibilityHidden(fullScreen)
+                #if os(iOS)
+                // The phone's PDF workspace owns the split. A second adaptive
+                // split inside its narrower main pane can loop during resize.
+                .environment(\.horizontalSizeClass,
+                    open && UIDevice.current.userInterfaceIdiom == .phone ? .compact : horizontalSizeClass)
+                #endif
                 .environment(\.lgPDFWorkspaceOpen, open)
                 .environment(\.lgPDFMainHidden, fullScreen)
                 .environment(\.lgOpenPDF, { uuid, title, url in
@@ -187,16 +207,17 @@ final class LGPDFResizeHandleView: UIView {
 
 private struct LGPDFReader: UIViewControllerRepresentable {
     let payload: [String: Any]
+    let width: CGFloat
     let send: ([String: Any]) -> Void
     func makeUIViewController(context: Context) -> LGPDFReaderController {
         let controller = LGPDFReaderController()
         controller.send = send
-        controller.apply(payload)
+        controller.apply(payload, paneWidth: width)
         return controller
     }
     func updateUIViewController(_ controller: LGPDFReaderController, context: Context) {
         controller.send = send
-        controller.apply(payload)
+        controller.apply(payload, paneWidth: width)
     }
 }
 
@@ -288,12 +309,16 @@ final class LGPDFReaderController: UIViewController {
     private var color = "yellow"
     private let titleLabel = UILabel()
     private let status = UILabel()
+    private let header = UIStackView()
+    private let toolbar = UIStackView()
     private let highlightButton = UIButton(type: .system)
     private let copyButton = UIButton(type: .system)
     private let copyFeedback = UIStackView()
     private var copyFeedbackTask: Task<Void, Never>?
     private let deleteButton = UIButton(type: .system)
     private let colorButton = UIButton(type: .system)
+    private let shareButton = UIButton(type: .system)
+    private var isPreparingShare = false
     private let fullScreenButton = UIButton(type: .system)
     private var documentTask: Task<Void, Never>?
     private var visitTask: Task<Void, Never>?
@@ -315,6 +340,9 @@ final class LGPDFReaderController: UIViewController {
         titleLabel.adjustsFontForContentSizeCategory = true
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        configure(shareButton, title: "Share PDF", image: "square.and.arrow.up", id: "pdf.share") { [weak self] in
+            self?.shareDocument()
+        }
         configure(fullScreenButton, title: "Full-screen PDF", image: "arrow.up.left.and.arrow.down.right", id: "pdf.toggle-fullscreen") { [weak self] in
             guard let self else { return }
             let fullScreen = !(payload["fullScreen"] as? Bool ?? false)
@@ -322,10 +350,12 @@ final class LGPDFReaderController: UIViewController {
             if fullScreen { view.window?.endEditing(true) }
             send(["action": "set-fullscreen", "fullScreen": fullScreen])
         }
-        let header = UIStackView(arrangedSubviews: [close, titleLabel, fullScreenButton])
+        [close, titleLabel, fullScreenButton].forEach(header.addArrangedSubview)
         header.alignment = .center
-        header.spacing = 4
-        let toolbar = UIStackView()
+        header.spacing = LGPDFControlsLayout.headerSpacing
+        header.isLayoutMarginsRelativeArrangement = true
+        header.insetsLayoutMarginsFromSafeArea = false
+        header.directionalLayoutMargins = .zero
         toolbar.alignment = .center
         toolbar.spacing = 2
         configure(highlightButton, title: "Highlight selected text", image: "highlighter", id: "pdf.highlight") { [weak self] in self?.highlightSelection() }
@@ -358,7 +388,7 @@ final class LGPDFReaderController: UIViewController {
             if pdfView.document == nil { identity = ""; apply(payload) }
             send(["action": "load"])
         }
-        [highlightButton, colorButton, annotations, copyButton, deleteButton, previous, next, retry].forEach(toolbar.addArrangedSubview)
+        [shareButton, highlightButton, colorButton, annotations, copyButton, deleteButton, previous, next, retry].forEach(toolbar.addArrangedSubview)
         let scroller = UIScrollView()
         scroller.showsHorizontalScrollIndicator = false
         scroller.addSubview(toolbar)
@@ -381,8 +411,8 @@ final class LGPDFReaderController: UIViewController {
         stack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: LGPDFControlsLayout.panePadding),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -LGPDFControlsLayout.panePadding),
             stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             stack.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             scroller.heightAnchor.constraint(equalToConstant: 44),
@@ -441,11 +471,12 @@ final class LGPDFReaderController: UIViewController {
         if payload["fullScreen"] as? Bool == true { view.window?.endEditing(true) }
     }
 
-    func apply(_ payload: [String: Any]) {
+    func apply(_ payload: [String: Any], paneWidth: CGFloat? = nil) {
         self.payload = payload
         loadViewIfNeeded()
         titleLabel.text = payload["title"] as? String
         let fullScreen = payload["fullScreen"] as? Bool ?? false
+        if let paneWidth { layoutHeader(paneWidth: paneWidth, fullScreen: fullScreen) }
         fullScreenButton.setImage(UIImage(systemName: fullScreen ? "rectangle.split.2x1" : "arrow.up.left.and.arrow.down.right"), for: .normal)
         fullScreenButton.accessibilityLabel = fullScreen ? "Show PDF and notes" : "Full-screen PDF"
         highlights = payload["highlights"] as? [[String: Any]] ?? []
@@ -513,12 +544,24 @@ final class LGPDFReaderController: UIViewController {
         }
     }
 
+    private func layoutHeader(paneWidth: CGFloat, fullScreen: Bool) {
+        let dividerInset = fullScreen ? 0 : LGPDFControlsLayout.dividerOverlap
+        if header.directionalLayoutMargins.trailing != dividerInset {
+            header.directionalLayoutMargins.trailing = dividerInset
+        }
+        let fitsShare = paneWidth >= LGPDFControlsLayout.headerWidth(buttons: 3, dividerInset: dividerInset)
+        let destination = fitsShare ? header : toolbar
+        guard shareButton.superview !== destination else { return }
+        shareButton.removeFromSuperview()
+        destination.insertArrangedSubview(shareButton, at: fitsShare ? 2 : 0)
+    }
+
     private func configure(_ button: UIButton, title: String, image: String, id: String, action: @escaping () -> Void) {
         button.setImage(UIImage(systemName: image), for: .normal)
         button.accessibilityLabel = title
         button.accessibilityIdentifier = id
-        button.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        button.widthAnchor.constraint(equalToConstant: LGPDFControlsLayout.buttonSize).isActive = true
+        button.heightAnchor.constraint(equalToConstant: LGPDFControlsLayout.buttonSize).isActive = true
         button.addAction(UIAction { _ in action() }, for: .touchUpInside)
     }
 
@@ -528,7 +571,53 @@ final class LGPDFReaderController: UIViewController {
         return button
     }
 
+    private func shareDocument() {
+        guard !isPreparingShare, presentedViewController == nil, let document = pdfView.document,
+              let source = document.documentURL else { return }
+        let title = titleLabel.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = title.isEmpty ? source.lastPathComponent : title.replacingOccurrences(of: "/", with: "-")
+        let filename = name.lowercased().hasSuffix(".pdf") ? name : name + ".pdf"
+        let directory = URL.temporaryDirectory.appendingPathComponent("logseq-pdf-share-" + UUID().uuidString, isDirectory: true)
+        let sharedFile = directory.appendingPathComponent(filename)
+        isPreparingShare = true
+        shareButton.isEnabled = false
+        Task { [weak self] in
+            var presented = false
+            defer {
+                if !presented { try? FileManager.default.removeItem(at: directory) }
+                self?.isPreparingShare = false
+                self?.updateSelection()
+            }
+            do {
+                try await Self.preparePDFShare(from: source, to: sharedFile)
+            } catch {
+                guard let self, pdfView.document === document, viewIfLoaded?.window != nil,
+                      presentedViewController == nil else { return }
+                let alert = UIAlertController(title: "Unable to Share PDF", message: error.localizedDescription, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .default))
+                present(alert, animated: true)
+                return
+            }
+            guard let self, pdfView.document === document, viewIfLoaded?.window != nil,
+                  presentedViewController == nil else { return }
+            let activity = UIActivityViewController(activityItems: [sharedFile], applicationActivities: nil)
+            activity.popoverPresentationController?.sourceView = shareButton
+            activity.popoverPresentationController?.sourceRect = shareButton.bounds
+            activity.completionWithItemsHandler = { _, _, _, _ in
+                try? FileManager.default.removeItem(at: directory)
+            }
+            present(activity, animated: true)
+            presented = true
+        }
+    }
+
+    @concurrent private static func preparePDFShare(from source: URL, to destination: URL) async throws {
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: false)
+        try FileManager.default.copyItem(at: source, to: destination)
+    }
+
     private func updateSelection() {
+        shareButton.isEnabled = !isPreparingShare && pdfView.document?.documentURL != nil
         let selection = pdfView.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !selection.isEmpty { selectedID = nil }
         highlightButton.isEnabled = !selection.isEmpty

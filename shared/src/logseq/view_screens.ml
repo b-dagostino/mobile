@@ -272,9 +272,7 @@ let bottom_tab_row ~android ~tab_width ~action_width model_source send : t =
     action "capture-circle" "Capture" "button.composer.expand" Model.ExpandComposer
       ?on_long_press:(if android then None else Some (press send (Model.ChooseAttachment "quick-photos")));
   ] in
-  let actions =
-    if android then box ~background:"glass" ~border_width:1 ~border_color:"border" ~corner_radius:29 [actions]
-    else View_base.with_liquid_glass "bottom-actions" actions in
+  let actions = View_base.with_native_liquid_glass "bottom-actions" actions in
   row ~grow:1.0 ~gap:8 ~main:`space_between ~cross:`center
     ~accessibility_identifier:"row.bottom.capture" [tabs; actions]
 
@@ -463,6 +461,7 @@ let root_outliner_view ?scroll_to_top (context : Lui_ui.ui_context) model_source
           [Option.value ~default:"local" current.selected_graph_id]) model_source)
         ~key:Fun.id ~cmp:String.compare
         ~mount:(fun _ -> View_outliner.with_result_page ~root:true context model_source send
+        (View_outliner.with_outliner_scroll_retention
         (View_base.with_selected_signal visible_source
         (View_base.with_string_prop_signal StyleClass list_style
         (virtual_list ~grow:1.0
@@ -516,8 +515,8 @@ let root_outliner_view ?scroll_to_top (context : Lui_ui.ui_context) model_source
                     []);
             ];
           View_outliner.page_loading_view model_source;
-          View_outliner.outliner_bottom_spacer ();
-          ]))));
+          View_outliner.outliner_bottom_spacer model_source;
+          ])))));
     ])
 
 let retained_journal_pane (context : Lui_ui.ui_context) model_source send
@@ -528,22 +527,26 @@ let retained_journal_pane (context : Lui_ui.ui_context) model_source send
         if current.home_scroll_request = 0 then ""
         else "home-top-" ^ string_of_int current.home_scroll_request) model_source)
     else None in
+  let visible =
+    Signal.map
+      (fun (current : Model.logseq_model) ->
+        View_base.journal_home_visible_
+          { current with
+            Model.node_routes = [];
+            app_navigation_path = [];
+            search_open = false;
+            search_navigation_path = [];
+          })
+      model_source in
   let content =
     root_outliner_view ?scroll_to_top context
       (Signal.map View_base.journal_navigation_model model_source)
-      (Signal.map
-         (fun (current : Model.logseq_model) ->
-           View_base.journal_home_visible_
-             { current with
-               Model.node_routes = [];
-               app_navigation_path = [];
-               search_open = false;
-               search_navigation_path = [];
-             })
-         model_source)
-      send
-  in
-  box ~grow:1.0 ~accessibility_identifier:"pane.journals" [content]
+      visible send in
+  let ios = uses_ios_native_header context in
+  let pane = box ~grow:1.0 ~accessibility_identifier:"pane.journals"
+    ?style_class:(if ios then Some "retained-pane" else None) [content] in
+  (* The retained Home pane sits above the selected page in the SwiftUI stack. *)
+  if ios then View_base.with_selected_signal visible pane else pane
 
 let journal_tree_panes (context : Lui_ui.ui_context) model_source send : t
     =
@@ -616,7 +619,7 @@ let logseq_main_view (context : Lui_ui.ui_context) model_source send : t
            ~uses_header:(uses_ios_native_header context || Lui_ui.host context = KotlinHost)
            ~bottom_spacing:(if uses_ios_native_header context then 64 else 88)
            shell_model send);
-      View_collaboration.notification_screen
+      View_collaboration.notification_screen context
         ~bottom_spacing:(if uses_ios_native_header context then 72 else 80) shell_model send;
       if_
         ~test:(Signal.map View_base.graphs_destination_ shell_model)
@@ -716,8 +719,9 @@ let journal_overflow_menu ~android model_source send =
   ]
 
 let android_header_action action =
-  column ~width:44 ~height:44 ~corner_radius:22
-    ~background:"glass" ~main:`center ~cross:`center [action]
+  View_base.with_native_liquid_glass "circle"
+    (column ~width:44 ~height:44 ~corner_radius:22
+       ~main:`center ~cross:`center [action])
 
 let tasks_options_visible current =
   View_base.tasks_destination_ current && View_base.node_navigation_inactive_ current

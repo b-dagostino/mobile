@@ -61,6 +61,25 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Accept Android SDK licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+      - name: Install the Android NDK
+        run: |
+          ndk_version=$(sed -nE 's/^[[:space:]]*ndkVersion = "([^"]+)".*/\1/p' android/app/build.gradle.kts)
+          test -n "$ndk_version"
+          ndk_properties="$ANDROID_HOME/ndk/$ndk_version/source.properties"
+          if [ -f "$ndk_properties" ]; then
+            exit 0
+          fi
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          for attempt in 1 2 3; do
+            if "$sdkmanager" --install "ndk;$ndk_version" && [ -f "$ndk_properties" ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((attempt * 5))"
+            fi
+          done
+          echo "::error::Failed to install Android NDK $ndk_version after three attempts"
+          exit 1
       - name: Run Android JVM tests
         working-directory: android
         run: ./gradlew :app:testDebugUnitTest -PlogseqRequireNativeCore=false
@@ -77,12 +96,29 @@ jobs:
           mode: prepare
 
   ios-simulator:
-    name: iOS simulator tests
+    name: ${{ matrix.name }}
     needs: duniverse
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: iOS simulator tests
+            runner: macos-15
+            xcode: "26.3"
+            configuration: debug
+            duo: false
+          - name: iPhone Duo PDF simulator test
+            runner: xcode-27
+            xcode: "27.2"
+            configuration: release
+            duo: true
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
       LOGSEQ_OPAM_SWITCH: ${{ github.workspace }}
+      LOGSEQ_IOS_CONFIGURATION: ${{ matrix.configuration }}
+      LOGSEQ_IOS_RUNTIME_CHECK_BUILD: ${{ matrix.duo && '1' || '0' }}
+      LOGSEQ_RUNTIME_CHECK_BOOT_SIMULATOR: "1"
       HOMEBREW_NO_AUTO_UPDATE: "1"
       GIT_CONFIG_COUNT: 1
       GIT_CONFIG_KEY_0: url.https://github.com/.insteadOf
@@ -90,41 +126,70 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode
-        run: sudo xcode-select --switch /Applications/Xcode_26.3.app
-      - name: Boot an iOS simulator
+        run: sudo xcode-select --switch /Applications/Xcode_${{ matrix.xcode }}.app
+      - name: Boot an iPhone 16
+        if: ${{ !matrix.duo }}
         run: |
           runtime_id=$(xcrun simctl list -j runtimes | python3 -c 'import json,sys; rs=[r for r in json.load(sys.stdin)["runtimes"] if r.get("isAvailable") and ".iOS-" in r["identifier"]]; rs.sort(key=lambda r: [int(x) for x in r["version"].split(".")]); print(rs[-1]["identifier"])')
+          # The journal tests measure the viewport with the docked software keyboard.
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool NO
           udid=$(xcrun simctl create "Native tests" com.apple.CoreSimulator.SimDeviceType.iPhone-16 "$runtime_id")
+          xcrun simctl boot "$udid"
+          open -g -a "$(xcode-select -p)/Applications/Simulator.app" --args -CurrentDeviceUDID "$udid" -ConnectHardwareKeyboard NO
+          echo "LOGSEQ_IOS_SIMULATOR=$udid" >> "$GITHUB_ENV"
+      - name: Boot an iPhone Duo
+        if: matrix.duo
+        run: |
+          udid=$(xcrun simctl create "PDF regression" com.apple.CoreSimulator.SimDeviceType.iPhone-Duo com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4)
           xcrun simctl boot "$udid"
           echo "LOGSEQ_IOS_SIMULATOR=$udid" >> "$GITHUB_ENV"
       - name: Install system dependencies
         run: brew install sdl2 sdl2_ttf
       - uses: ./.github/actions/ocaml-tools
         with:
-          image: macos-15
+          image: ${{ matrix.runner }}
       - uses: ./.github/actions/ocaml-vendor
       - name: Restore the iOS OCaml toolchain
+        id: ios-toolchain
         uses: actions/cache/restore@v4
         with:
           path: |
             _build/apple-toolchains/ios/host-5.5.0
             _build/apple-toolchains/ios/arm64-apple-ios17.0-simulator-5.5.0
             _build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator
-          key: apple-toolchain-${{ runner.os }}-xcode26.3-ios-simulator-5.5.0-${{ hashFiles('scripts/bootstrap-ios-ocaml.sh', 'scripts/build-mobile-libffi.sh') }}
+          key: apple-toolchain-${{ runner.os }}-xcode${{ matrix.xcode }}-ios-simulator-5.5.0-${{ hashFiles('scripts/bootstrap-ios-ocaml.sh', 'scripts/build-mobile-libffi.sh') }}
       - name: Build the simulator app with testable Swift modules
         env:
           LOGSEQ_IOS_ENABLE_TESTING: "1"
         run: opam exec -- ./scripts/build-mobile-ios-simulator.sh
+      - name: Save the Duo simulator OCaml toolchain
+        # The Xcode 26.3 simulator cache is populated by E2E.
+        if: >-
+          !cancelled() && matrix.duo && github.ref == 'refs/heads/main' &&
+          steps.ios-toolchain.outputs.cache-primary-key != '' &&
+          steps.ios-toolchain.outputs.cache-hit != 'true' &&
+          hashFiles('_build/apple-toolchains/ios/host-5.5.0/.logseq-toolchain-complete') != '' &&
+          hashFiles('_build/apple-toolchains/ios/arm64-apple-ios17.0-simulator-5.5.0/.logseq-toolchain-complete') != '' &&
+          hashFiles('_build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator/.libffi-*-complete') != '' &&
+          hashFiles('_build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator/lib/libffi.a') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            _build/apple-toolchains/ios/host-5.5.0
+            _build/apple-toolchains/ios/arm64-apple-ios17.0-simulator-5.5.0
+            _build/apple-toolchains/ios/libffi-arm64-apple-ios17.0-simulator
+          key: ${{ steps.ios-toolchain.outputs.cache-primary-key }}
       - name: Wait for the simulator
         id: boot-ready
         run: xcrun simctl bootstatus "$LOGSEQ_IOS_SIMULATOR" -b
       - name: Check sync recovery
+        if: ${{ !matrix.duo }}
         run: python3 scripts/test-ios-sync-recovery.py --simulator
       - name: Check editor focus
-        if: ${{ !cancelled() && steps.boot-ready.outcome == 'success' }}
+        if: ${{ !matrix.duo && !cancelled() && steps.boot-ready.outcome == 'success' }}
         run: python3 apple/Tests/UI/run-simulator-runtime-check.py apple/Tests/UI/outliner-editor-focus.swift OutlinerEditorFocusCheck
       - name: Check journal editing and keyboard layout
-        if: ${{ !cancelled() && steps.boot-ready.outcome == 'success' }}
+        if: ${{ !matrix.duo && !cancelled() && steps.boot-ready.outcome == 'success' }}
         env:
           LOGSEQ_RUNTIME_CHECK_TIMEOUT: "200"
         run: |
@@ -132,6 +197,12 @@ jobs:
           python3 "$runner" apple/Tests/UI/journal-task-insertion.swift JournalTaskInsertionCheck
           python3 "$runner" apple/Tests/UI/journal-keyboard-layout.swift JournalKeyboardCheck
           python3 "$runner" apple/Tests/UI/journal-keyboard-stress.swift JournalKeyboardStressCheck
+      - name: Check PDF resize on a regular-width iPhone Duo
+        if: matrix.duo
+        env:
+          LOGSEQ_RUNTIME_CHECK_TIMEOUT: "45"
+          SIMCTL_CHILD_LOGSEQ_DUO_REGULAR_WIDTH: "1"
+        run: python3 apple/Tests/UI/run-simulator-runtime-check.py apple/Tests/UI/pdf-workspace.swift PDFWorkspaceCheck
 
   android-instrumentation:
     name: Android instrumentation tests

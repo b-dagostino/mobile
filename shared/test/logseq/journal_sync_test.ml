@@ -31,19 +31,30 @@ let message ?before ?(typ = "pull/ok") t rows =
        ([ "type", `String typ; "t", `Int t; "txs", `List rows ]
         @ match before with None -> [] | Some t -> [ "t-before", `Int t ]))
 
-let with_graph ?(encrypted = false) f =
+let with_graph ?(encrypted = false) ?child_title f =
   Mobile_graph_test.with_directory (fun dir ->
     let path = Filename.concat dir "graph.sqlite" in
     Graph_sqlite.prepare_staging path;
     let db =
       Ds.db_with
-        [ Ds.Add (Ds.Entity_id 1, "block/uuid", Ds.Uuid page);
+        ([ Ds.Add (Ds.Entity_id 1, "block/uuid", Ds.Uuid page);
           Ds.Add (Ds.Entity_id 1, "block/title", Ds.String "Page");
           Ds.Add (Ds.Entity_id 10, "block/uuid", Ds.Uuid block);
           Ds.Add (Ds.Entity_id 10, "block/title", Ds.String "Old");
           Ds.Add (Ds.Entity_id 10, "block/page", Ds.Ref 1);
           Ds.Add (Ds.Entity_id 10, "block/parent", Ds.Ref 1);
           Ds.Add (Ds.Entity_id 10, "block/order", Ds.String "a0") ]
+         @ match child_title with
+           | None -> []
+           | Some title ->
+             [ Ds.Add (Ds.Entity_id 1, "block/name", Ds.String "page");
+               Ds.Add (Ds.Entity_id 11, "block/uuid", Ds.Uuid child);
+               Ds.Add (Ds.Entity_id 11, "block/title", Ds.String title);
+               Ds.Add (Ds.Entity_id 11, "block/page", Ds.Ref 1);
+               Ds.Add (Ds.Entity_id 11, "block/parent", Ds.Ref 1);
+               Ds.Add (Ds.Entity_id 11, "block/order", Ds.String "a1");
+               Ds.Add (Ds.Entity_id 11, "block/created-at", Ds.Int64 1L);
+               Ds.Add (Ds.Entity_id 11, "block/updated-at", Ds.Int64 1L) ])
         (Ds.empty_db ~schema:Graph_runtime_test.schema
            ~storage:(Graph_store.storage path) ())
     in
@@ -77,6 +88,54 @@ let save host id before after =
         { Ops.operation_id = id; base_t = Option.get (Mobile.sync_cursor host);
           state = Ops.Queued;
           intent = Ops.Save_title { uuid = block; expected_title = before; title = after } })
+
+let outliner_edits_keep_creation_time_and_sync_edit_time () =
+  List.iter (fun (initial_title, edited_title, event) ->
+    with_graph ~child_title:initial_title (fun dir _ host _ ->
+      let updated_at expected_title =
+        let db = Option.get (Mobile.projected_db host) in
+        check_eq (title db child) (Some expected_title);
+        let read attr = Graph_read.int_value
+            (Pending_projection.one_value db (Pending_projection.lookup child) attr) in
+        check_eq (read "block/created-at") (Some 1);
+        Option.get (read "block/updated-at") in
+      check_eq (updated_at initial_title) 1;
+      let session = Rpc_test.configure_plain_session (Rpc_session.create_session
+          { Rpc_session.default_options with
+            load_graph_catalog = Some (fun () -> Some Rpc_test.plain_graph_catalog);
+            sync_cursor = Some (fun () -> Mobile.sync_cursor host);
+            graph_db = Some (fun () -> Mobile.projected_db host);
+            graph_blocks = Some (fun () -> Mobile.blocks host);
+            graph_sidebar_pages = Some (fun () -> Mobile.sidebar_pages host);
+            graph_page_blocks = Some (Mobile.blocks_for_page host);
+            stage_operation = Some (Mobile.stage host);
+            prepare_operation = Some (Mobile.prepare_sync host);
+            pending_operations = Some (fun () -> Mobile.pending_operations host) }) in
+      ignore (Rpc_test.response_result (Rpc_test.dispatch_json session "selectPage" page));
+      let tapped = Rpc_test.outliner_block_event session "tapBlock" child in
+      let member = Yojson.Basic.Util.member in
+      check_eq (member "uuid" (member "editing" (member "outlinerState" tapped))) (`String child);
+      ignore (Rpc_test.outliner_event session (Yojson.Basic.to_string (`Assoc
+        ["type", `String "textChanged"; "uuid", `String child;
+         "title", `String edited_title; "caretUTF16Offset", `Int (String.length edited_title)])));
+      ignore (Rpc_test.outliner_event session (Printf.sprintf {|{"type":"%s"}|} event));
+      let edited_at = updated_at edited_title in
+      check ~msg:event (edited_at > 1);
+      let edit = List.find (fun (op : Ops.pending_operation) ->
+          match op.intent with
+          | Ops.Save_title value -> value.uuid = child
+          | Ops.Split_block value -> value.uuid = child
+          | _ -> false)
+          (Mobile.pending_operations host) in
+      let _, wire = ok (Mobile.prepare_sync host edit) in
+      let open Dev_sync.Wire in
+      let datoms = Dev_sync.Sync_apply.normalize_tx_data_for_rebase (Dev_sync.Transit_codec.of_string wire) in
+      check ~msg:"pending transaction records the projected edit time"
+        (List.mem (Array [Keyword "db/add"; Array [Keyword "block/uuid"; Uuid child];
+        Keyword "block/updated-at"; Int64 (Int64.of_int edited_at)]) datoms);
+      ok (Mobile.open_graph host (open_payload dir false));
+      check_eq (updated_at edited_title) edited_at))
+    [ "", "19:00", "saveEditing"; "19:00", "19:00 22:03", "returnPressed" ]
 
 let journal_applies_canonical_rows_and_stable_refs () =
   with_graph (fun _ path host opened ->
@@ -113,6 +172,38 @@ let overlay_replays_stored_datoms_and_survives_restart () =
     check_eq (title (Runtime.db reopened.read_runtime) block) (Some "Mine");
     check (List.exists (fun (op : Ops.pending_operation) -> op.operation_id = "local")
              (Mobile.pending_operations host)))
+
+let offline_edit_preserves_newer_remote_activity () =
+  with_graph ~child_title:"Old" (fun dir _ host _ ->
+    ok (Mobile.stage host
+          { Ops.operation_id = "local"; base_t = 42; state = Ops.Queued;
+            intent = Ops.Save_title { uuid = child; expected_title = "Old"; title = "Mine" } });
+    let read db attr =
+      Pending_projection.one_value db (Pending_projection.lookup child) attr in
+    let projected () = Option.get (Mobile.projected_db host) in
+    let edited_at = Option.get (Graph_read.int_value (read (projected ()) "block/updated-at")) in
+    let remote_at = Int64.of_int (edited_at + 1) in
+    ok (Mobile.apply_sync_event host
+          (message 43 [ row 43 [ add (lookup child) "block/order" (V.String "a2");
+                                add (lookup child) "block/updated-at" (V.Int64 remote_at) ] ]));
+    let check_projection () =
+      let db = projected () in
+      check_eq (title db child) (Some "Mine");
+      check_eq (read db "block/order") (Some (Ds.String "a2"));
+      check_eq (read db "block/updated-at") (Some (Ds.Int64 remote_at)) in
+    check_projection ();
+    ok (Mobile.open_graph host (open_payload dir false));
+    check_projection ();
+    let pending = List.find (fun (op : Ops.pending_operation) -> op.operation_id = "local")
+        (Mobile.pending_operations host) in
+    let _, wire = ok (Mobile.prepare_sync host pending) in
+    let open Dev_sync.Wire in
+    let items = Dev_sync.Sync_apply.normalize_tx_data_for_rebase (Dev_sync.Transit_codec.of_string wire) in
+    check (List.mem (Array [Keyword "db/add"; Array [Keyword "block/uuid"; Uuid child];
+                           Keyword "block/title"; String "Mine"]) items);
+    check (not (List.exists (function
+      | Array (_ :: _ :: Keyword "block/updated-at" :: _) -> true
+      | _ -> false) items)))
 
 let own_ack_keeps_server_corrections_and_only_confirms_named_tx () =
   with_graph (fun _ path host opened ->
@@ -261,7 +352,10 @@ let a_late_socket_frame_cannot_write_into_another_graph () =
 
 let cases =
   [ case "canonical journal rows and stable refs" journal_applies_canonical_rows_and_stable_refs;
+    case "outliner edits preserve creation time and sync edit time"
+      outliner_edits_keep_creation_time_and_sync_edit_time;
     case "stored overlay survives remote writes and restart" overlay_replays_stored_datoms_and_survives_restart;
+    case "offline edit preserves newer remote activity" offline_edit_preserves_newer_remote_activity;
     case "ACK applies corrections and confirms only named tx" own_ack_keeps_server_corrections_and_only_confirms_named_tx;
     case "malformed journal is atomic" malformed_journal_does_not_advance_or_partially_commit;
     case "missing ref does not consume journal" missing_journal_ref_fails_without_consuming_the_row;

@@ -2,10 +2,14 @@ package com.logseq.logseq
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -172,10 +176,23 @@ class AndroidPlatformServices(private val context: Context) {
         if (!file.isFile) return false
         val contentType = asset.optString("assetType", "application/octet-stream")
             .ifBlank { "application/octet-stream" }
-        return start(Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(contentUri(file), contentType)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        })
+        return start(fileViewIntent(contentUri(file), contentType))
+    }
+
+    internal fun playVideo(file: File, assetType: String): Boolean {
+        val uri = runCatching { contentUri(file) }.getOrNull() ?: return false
+        val contentType = assetType.substringBefore(';').trim().lowercase().takeIf { it.startsWith("video/") }
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
+                ?.takeIf { it.startsWith("video/") }
+            ?: "video/*"
+        val intent = fileViewIntent(uri, contentType)
+        val launched = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            start(intent.addFlags(Intent.FLAG_ACTIVITY_REQUIRE_DEFAULT))
+        } else {
+            val match = context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            match != null && match.match != 0 && start(intent)
+        }
+        return launched || start(Intent(context, FullscreenVideoActivity::class.java).setData(uri))
     }
 
     fun presentPageShare(text: String, metadata: String): Boolean {
@@ -200,6 +217,25 @@ class AndroidPlatformServices(private val context: Context) {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         return start(Intent.createChooser(intent, "Share from Logseq"))
+    }
+
+    internal fun sharePdf(file: File, title: String): Boolean {
+        if (!file.isFile) return false
+        val name = title.trim().replace('/', '-').replace('\\', '-').ifBlank { file.name }
+        val filename = if (name.endsWith(".pdf", ignoreCase = true)) name else "$name.pdf"
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file, filename)
+        }.getOrNull() ?: return false
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(context.contentResolver, filename, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "Share PDF").apply {
+            putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(context, MainActivity::class.java)))
+        }
+        return start(chooser)
     }
 
     fun deleteLocalGraph(graphId: String): Boolean {
@@ -270,6 +306,10 @@ class AndroidPlatformServices(private val context: Context) {
         "${context.packageName}.fileprovider",
         file,
     )
+
+    private fun fileViewIntent(uri: Uri, contentType: String): Intent = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, contentType)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
     private fun start(intent: Intent): Boolean = runCatching {
         context.startActivity(intent)
