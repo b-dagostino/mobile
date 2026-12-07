@@ -447,7 +447,7 @@ let journal_outline_row uuid page_id title journal_title journal_day depth =
     Model.row_uuid = uuid;
     row_loaded = true;
     row_cached = false;
-    row_metadata_json = "{}"; row_task_dates_json = ""; row_list_number = None;
+    row_metadata_json = "{}"; row_task_dates_json = ""; row_list_number = None; row_list_marker = None;
     row_display_type = None;
     row_is_embed = false;
     row_embed_source_uuid = None;
@@ -1967,7 +1967,7 @@ let authentication_screen_uses_the_product_name_on_every_host () =
 let outliner_editor_extension_contract_is_pinned () =
   check_eq ~msg:"the native editor registry must match the LG wire schema"
     (Lui_extension.fingerprint (View.outliner_editor_schema ()))
-    "lui-extension-v1|15:outliner-editor|profiles:android/kotlin,ios/swiftui|standard-children:0|children:|properties:12:input-policy:string:required:none,13:focus-enabled:bool:required:none,18:caret-utf16-offset:int:required:none,18:selection-revision:int:required:none,5:title:string:required:none,8:block-id:string:required:none|events:11:text-change[18:caret-utf16-offset:int:required,5:title:string:required],12:caret-change[18:caret-utf16-offset:int:required],13:ime-dismissed[],13:paste-content[5:value:string:required],21:composing-text-change[18:caret-utf16-offset:int:required,5:title:string:required],5:paste[18:caret-utf16-offset:int:required,5:title:string:required],6:return[18:caret-utf16-offset:int:required,5:title:string:required],9:backspace[16:selection-length:int:required,5:title:string:required]"
+    "lui-extension-v1|15:outliner-editor|profiles:android/kotlin,ios/swiftui|standard-children:0|children:|properties:12:input-policy:string:required:none,13:focus-enabled:bool:required:none,18:caret-utf16-offset:int:required:none,18:selection-revision:int:required:none,5:title:string:required:none,8:block-id:string:required:none|events:11:text-change[18:caret-utf16-offset:int:required,5:title:string:required],12:caret-change[18:caret-utf16-offset:int:required],13:ime-dismissed[],13:paste-content[5:value:string:required],19:start-numbered-list[18:caret-utf16-offset:int:required,5:title:string:required],21:composing-text-change[18:caret-utf16-offset:int:required,5:title:string:required],5:paste[18:caret-utf16-offset:int:required,5:title:string:required],6:return[18:caret-utf16-offset:int:required,5:title:string:required],9:backspace[16:selection-length:int:required,5:title:string:required]"
 
 let outliner_block_content_extension_contract_is_pinned () =
   check_eq ~msg:"the rich block renderer must match the LG wire schema"
@@ -2710,7 +2710,7 @@ let outline_row uuid title =
     Model.row_uuid = uuid;
     row_loaded = true;
     row_cached = false;
-    row_metadata_json = "{}"; row_task_dates_json = ""; row_list_number = None;
+    row_metadata_json = "{}"; row_task_dates_json = ""; row_list_number = None; row_list_marker = None;
     row_display_type = None;
     row_is_embed = false;
     row_embed_source_uuid = None;
@@ -8497,7 +8497,7 @@ let search_query_publishes_a_core_effect_and_rejects_stale_results () =
   let hit =
     {
       Model.hit_uuid = "page-a";
-      hit_title = "Project Alpha"; hit_journal_day = None;
+      hit_title = "Project Alpha"; hit_journal_day = None; hit_tags = [];
       breadcrumb = "";
       breadcrumbs = [];
       is_page = true;
@@ -8562,7 +8562,7 @@ let native_search_accepts_nonempty_unicode_queries () =
   ) [ios_backend; kotlin_backend]
 
 let shortening_search_clears_results_and_queued_requests () =
-  let hit = {Model.hit_uuid = "found"; hit_title = "Found"; hit_journal_day = None;
+  let hit = {Model.hit_uuid = "found"; hit_title = "Found"; hit_journal_day = None; hit_tags = [];
     breadcrumb = ""; breadcrumbs = []; is_page = false} in
   let queried = Model.update (Model.initial ()) (Model.ChangeSearchQuery "中文页") in
   let loaded = Model.update queried (Model.ApplySearchResults ("中文页", [hit])) in
@@ -8596,7 +8596,7 @@ let search_results_render_as_keyed_native_rows () =
   let hit =
     {
       Model.hit_uuid = "block-a";
-      hit_title = "Project note"; hit_journal_day = None;
+      hit_title = "Project note"; hit_journal_day = None; hit_tags = [];
       breadcrumb = "Journal › Parent";
       breadcrumbs = [];
       is_page = false;
@@ -8649,7 +8649,7 @@ let search_renders_main_empty_states_and_result_sections () =
   let page =
     {
       Model.hit_uuid = "page-a";
-      hit_title = "Project"; hit_journal_day = None;
+      hit_title = "Project"; hit_journal_day = None; hit_tags = [];
       breadcrumb = "";
       breadcrumbs = [];
       is_page = true;
@@ -8658,7 +8658,7 @@ let search_renders_main_empty_states_and_result_sections () =
   let block =
     {
       Model.hit_uuid = "block-a";
-      hit_title = "Project note"; hit_journal_day = None;
+      hit_title = "Project note"; hit_journal_day = None; hit_tags = [];
       breadcrumb = "Journal";
       breadcrumbs = [];
       is_page = false;
@@ -8766,7 +8766,7 @@ let search_uses_a_regular_list_and_paginates_on_scroll () =
     send application Model.OpenSearch;
     send application (Model.ChangeSearchQuery "needle");
     let hit i = { Model.hit_uuid = Printf.sprintf "hit-%03d" i;
-      hit_title = "Needle"; hit_journal_day = None; breadcrumb = ""; breadcrumbs = []; is_page = false } in
+      hit_title = "Needle"; hit_journal_day = None; hit_tags = []; breadcrumb = ""; breadcrumbs = []; is_page = false } in
     send application (Model.ApplySearchResults ("needle", List.init 500 hit));
     flush application;
     let renderer = Lui_app.runtime application in
@@ -8833,7 +8833,7 @@ let search_navigation_preserves_the_result_list () =
   send application Model.OpenSearch;
   send application (Model.ChangeSearchQuery "needle");
   let hit i = { Model.hit_uuid = Printf.sprintf "hit-%03d" i;
-    hit_title = "Needle"; hit_journal_day = None; breadcrumb = "Journal"; breadcrumbs = []; is_page = false } in
+    hit_title = "Needle"; hit_journal_day = None; hit_tags = []; breadcrumb = "Journal"; breadcrumbs = []; is_page = false } in
   send application (Model.ApplySearchResults ("needle", List.init 500 hit));
   flush application;
   let renderer = Lui_app.runtime application in
@@ -8872,7 +8872,7 @@ let search_navigation_preserves_the_result_list () =
     (find "screen.search.results" <> list_id)
 
 let duplicate_search_query_events_preserve_completed_results () =
-  let hit = { Model.hit_uuid = "found"; hit_title = "Found"; hit_journal_day = None;
+  let hit = { Model.hit_uuid = "found"; hit_title = "Found"; hit_journal_day = None; hit_tags = [];
     breadcrumb = ""; breadcrumbs = []; is_page = false } in
   let queried = Model.update (Model.initial ()) (Model.ChangeSearchQuery "needle") in
   let loaded = Model.update queried (Model.ApplySearchResults ("needle", [hit])) in
@@ -9567,7 +9567,7 @@ let search_only_patches_preserve_the_open_outline () =
   let current = { (Model.initial ()) with Model.selected_graph_id = Some "graph";
     search_query = "latest"; search_loading = true;
     outliner_rows = [outline_row "kept" "Keep this block"] } in
-  let hit = { Model.hit_uuid = "result"; hit_title = "Result"; hit_journal_day = None; breadcrumb = ""; breadcrumbs = []; is_page = true } in
+  let hit = { Model.hit_uuid = "result"; hit_title = "Result"; hit_journal_day = None; hit_tags = []; breadcrumb = ""; breadcrumbs = []; is_page = true } in
   let projection = { (empty_core_projection ()) with Model.is_search_patch = true;
     selected_graph_id = Some "graph"; projection_search_query = "latest"; search_results = [hit] } in
   let updated = Model.update current (Model.ApplyCoreSnapshot projection) in
@@ -9612,9 +9612,10 @@ let reselecting_the_current_page_preserves_loaded_rows () =
   List.iter (fun is_tag ->
     let application = App.create (ios_backend ()) in
     let page = { Model.uuid = "page-a"; title = "Project"; page_journal_day = None} in
+    let other = {page with Model.uuid = "page-b"; title = "Other project"} in
     let rows = thousand_nested_rows () in
     let sidebar = { (empty_sidebar_projection ()) with
-      Model.favorites = [ page ]; selected_page = Some page;
+      Model.recent_pages = [ other; page ]; selected_page = Some page;
       selected_page_is_tag = is_tag;
       related_rows = if is_tag then rows else [] } in
     start application;
@@ -9635,6 +9636,8 @@ let reselecting_the_current_page_preserves_loaded_rows () =
     check ~msg:"reselecting the already loaded root does not request another full snapshot"
       (not (List.exists (function Model.SelectSidebarPageEffect _ -> true | _ -> false)
         (App.model application).pending_effects));
+    check_eq ~msg:"reselecting a loaded page keeps its position in Recent"
+      (App.model application).recent_pages [other; page];
     check_eq ~msg:"a loaded page never returns to a loading placeholder"
       (descendant_with_identifier renderer (main_root renderer application)
          "status.page-loading") (-1)
@@ -9840,15 +9843,23 @@ let active_page_actions_use_typed_core_and_platform_effects () =
     ];
   check_eq ~msg:"page deletion requires explicit confirmation"
     requested.pending_node_deletion (Some (Model.PageToDelete page));
-  check_eq ~msg:"confirmed deletion recycles the page and leaves its selected route"
+  check_eq ~msg:"confirmation stages deletion while keeping the current page visible"
     deleted.pending_effects
     [
       Model.SetPageFavoriteEffect (1, "page-a", true);
       Model.PresentPageShareEffect
         (2, "Project\n- Photo.jpg", [ "Assets/Photo.jpg" ]);
       Model.DeletePageEffect (3, "page-a");
-      Model.ClearSelectedPageEffect 4;
-    ]
+    ];
+  let deleting = Model.update deleted (Model.DequeueEffect 3) in
+  let warning = "This page has child pages. Move or delete them first." in
+  let failed = Model.update deleting (Model.ResolveEffect (3, false, warning)) in
+  check_eq ~msg:"the page remains selected when deletion fails" failed.selected_page (Some page);
+  check_eq failed.pending_node_deletion (Some (Model.PageDeletionWarning warning));
+  check_eq failed.pending_effects (List.filter (fun pending -> Model.effect_id pending <> 3) deleted.pending_effects);
+  let completed = Model.update deleting (Model.ResolveEffect (3, true, "")) in
+  check ~msg:"successful deletion leaves the selected page"
+    (List.mem (Model.ClearSelectedPageEffect 4) completed.pending_effects)
 
 let page_delete_dialog_exposes_stable_material_actions () =
   let application = App.create (kotlin_backend ()) in

@@ -63,6 +63,87 @@ let has_tag db eid ident =
   Option.exists (has_ref db eid "block/tags")
     (Ds.entid db "db/ident" (Ds.Keyword ident))
 
+let list_type_attr = "logseq.property/order-list-type"
+
+let list_type db eid =
+  let label = function
+    | Some (Ds.String value | Ds.Keyword value) -> Some (String.lowercase_ascii value)
+    | _ -> None in
+  match value db eid list_type_attr with
+  | None -> None
+  | Some value_ ->
+    match Ds_value.ref_eid db list_type_attr value_ with
+    | Some id -> (match label (value db id "block/title") with
+        | Some _ as title -> title
+        | None -> label (value db id "block/name"))
+    | None -> label (Some value_)
+
+let outline_list_item db eid =
+  value db eid "block/order" <> None
+  && value db eid "block/closed-value-property" = None
+  && value db eid "logseq.property/created-from-property" = None
+
+let has_numbered_lists db =
+  Seq.uncons (Ds.Db.datoms db Ds.Aevt ~a:list_type_attr ()) <> None
+
+let numbered_list_markers db =
+  let numbers = Hashtbl.create 8 in
+  let styles = Hashtbl.create 8 in
+  let numbered eid = list_type db eid = Some "number" in
+  let style parent =
+    let seen = Hashtbl.create 4 in
+    let rec depth count eid =
+      match Hashtbl.find_opt styles eid with
+      | Some cached -> (count + cached) mod 3
+      | None ->
+        if Hashtbl.mem seen eid || not (numbered eid) then count mod 3
+        else begin
+          Hashtbl.add seen eid ();
+          match ref_eids db eid "block/parent" with
+          | next :: _ -> depth (count + 1) next
+          | [] -> (count + 1) mod 3
+        end in
+    let result = depth 0 parent in
+    Hashtbl.replace styles parent result;
+    result in
+  let rec alphabetic n =
+    let letter = String.make 1 (Char.chr (Char.code 'a' + (n - 1) mod 26)) in
+    if n <= 26 then letter else alphabetic ((n - 1) / 26) ^ letter in
+  let roman n =
+    let result = Buffer.create 8 in
+    ignore (List.fold_left (fun remaining (value, numeral) ->
+      for _ = 1 to remaining / value do Buffer.add_string result numeral done;
+      remaining mod value) n
+      [1000, "m"; 900, "cm"; 500, "d"; 400, "cd"; 100, "c"; 90, "xc"; 50, "l";
+       40, "xl"; 10, "x"; 9, "ix"; 5, "v"; 4, "iv"; 1, "i"]);
+    Buffer.contents result in
+  let table parent =
+    match Hashtbl.find_opt numbers parent with
+    | Some table -> table
+    | None ->
+      let table = Hashtbl.create 16 in
+      let siblings = Ds_value.datoms_by_ref db Ds.Aevt "block/parent" parent
+        |> Seq.filter_map (fun (d : Ds.datom) ->
+             if outline_list_item db d.e then
+               Option.map (fun order -> order, d.e) (string_value (value db d.e "block/order"))
+             else None)
+        |> List.of_seq |> List.sort compare in
+      let style = style parent in
+      ignore (List.fold_left (fun count (_, eid) ->
+        if numbered eid then begin
+          let marker = match style with
+            | 1 -> alphabetic count | 2 when count < 4000 -> roman count | _ -> string_of_int count in
+          Hashtbl.add table eid (count, marker ^ ".");
+          count + 1
+        end else 1) 1 siblings);
+      Hashtbl.add numbers parent table;
+      table in
+  fun eid ->
+    if not (numbered eid) then None
+    else match ref_eids db eid "block/parent" with
+      | [] -> Some (1, "1.")
+      | parent :: _ -> Hashtbl.find_opt (table parent) eid
+
 let is_comments_area db eid = has_tag db eid "logseq.class/Comments"
 
 let is_comment db eid =
@@ -194,17 +275,20 @@ let tag_is_visible_in_node db eid =
   && value db eid "logseq.property.class/hide-from-node"
      <> Some (Ds.Bool true)
 
-let visible_tag_summaries decrypt_title db eid =
+let tag_summaries decrypt_title db eid visible =
   List.of_seq (Ds.Db.datoms db Ds.Eavt ~e:eid ~a:"block/tags" ())
   |> List.filter_map (fun (datom : Ds.datom) ->
     match Ds_value.ref_eid db "block/tags" datom.v with
     | Some tag_eid ->
       if
-        tag_is_visible_in_node db tag_eid
+        visible tag_eid
         && entity_is_instance_of db tag_eid "logseq.class/Tag"
       then entity_summary decrypt_title db tag_eid
       else None
     | None -> None)
+
+let visible_tag_summaries decrypt_title db eid =
+  tag_summaries decrypt_title db eid (tag_is_visible_in_node db)
 
 let rec breadcrumbs_loop decrypt_title db seen eid ancestors =
   if List.mem eid seen then ancestors
@@ -402,9 +486,21 @@ let page_is_hidden db eid =
   in
   loop [] eid
 
+let namespace_children db eid =
+  Ds_value.datoms_by_ref db Ds.Aevt "block/parent" eid
+  |> Seq.filter_map (fun (datom : Ds.datom) ->
+    match string_value (value db datom.e "block/name") with
+    | Some _ when value db datom.e "logseq.property/deleted-at" = None -> Some datom.e
+    | _ -> None)
+
 let library_entity db eid =
   value db eid "logseq.property/built-in?" = Some (Ds.Bool true)
   && string_value (value db eid "block/title") = Some "Library"
+
+let namespace_parent db eid =
+  match ref_eids db eid "block/parent" with
+  | [parent] when not (library_entity db parent) -> Some parent
+  | _ -> None
 
 let page_summary decrypt_title db eid =
   let uuid = uuid_for_eid db eid in
@@ -424,6 +520,17 @@ let page_summary decrypt_title db eid =
     then Some { Model.uuid; title = display_title decrypt_title db title }
     else None
   | _ -> None
+
+let namespace_breadcrumbs decrypt_title db eid =
+  let rec loop seen eid ancestors =
+    match namespace_parent db eid with
+    | Some parent when not (List.mem parent seen) && value db parent "block/name" <> None ->
+      (match page_summary decrypt_title db parent with
+       | Some page -> loop (parent :: seen) parent (page :: ancestors)
+       | None -> ancestors)
+    | _ -> ancestors
+  in
+  loop [eid] eid []
 
 let favorite_page_eid db =
   match
@@ -487,6 +594,8 @@ let built_in_class db eid =
   match value db eid "db/ident" with
   | Some (Ds.Keyword ident) -> S.starts_with ~prefix:"logseq.class/" ident
   | _ -> false
+
+let recent_page_limit = 15
 
 let sidebar_pages decrypt_title db =
   let favorites =
@@ -615,7 +724,7 @@ let sidebar_pages decrypt_title db =
       | Seq.Nil -> Seq.Nil
       | Seq.Cons (x, rest) -> Seq.Cons (x, take (n - 1) rest)
   in
-  { favorites; recent_pages = List.of_seq (take 15 recent_seq) }
+  { favorites; recent_pages = List.of_seq (take recent_page_limit recent_seq) }
 
 let page_block decrypt_title db eid =
   match page_summary decrypt_title db eid with
@@ -672,6 +781,14 @@ let tag_available_for_completion db eid =
          ])
   | _ -> true
 
+let search_page_tags decrypt_title db eid =
+  if entity_is_instance_of db eid "logseq.class/Tag" then []
+  else
+    tag_summaries decrypt_title db eid (fun tag ->
+      tag_available_for_completion db tag
+      && value db tag "logseq.property.class/hide-from-node" <> Some (Ds.Bool true)
+      && not (page_is_hidden db tag))
+
 let tag_last_used db eid =
   List.fold_left
     (fun latest (datom : Ds.datom) -> max latest datom.tx)
@@ -711,26 +828,35 @@ let node_is_property db uuid =
 
 let unique_named_uuid require_tag db name =
   let key = String.lowercase_ascii (S.trim name) in
+  let index = if Ds.Schema.schema_attr_is_avet_accessible db.Ds.schema "block/name"
+    then Ds.Avet else Ds.Aevt in
+  let named name = Ds.Db.datoms db index ~a:"block/name" ~v:(Ds.String name) () in
   if key = "" then None
   else if not require_tag && String.contains key '/' then (
     let rec resolve parent = function
       | [] -> Option.bind parent (uuid_for_eid db)
-      | name :: rest ->
-        let matches = Ds.Db.datoms db Ds.Avet ~a:"block/name" ~v:(Ds.String name) ()
+      | part :: rest ->
+        let name = S.trim part in
+        let matches = named name
           |> Seq.filter (fun (d : Ds.datom) -> not (page_is_hidden db d.e)
-            && ref_eids db d.e "block/parent" = Option.to_list parent)
+            && namespace_parent db d.e = parent)
           |> List.of_seq in
         match matches with [d] -> resolve (Some d.Ds.e) rest | _ -> None in
     resolve None (String.split_on_char '/' key))
   else (
     let matches =
-      List.of_seq (Ds.Db.datoms db Ds.Aevt ~a:"block/name" ~v:(Ds.String key) ())
+      List.of_seq (named key)
       |> List.map (fun (datom : Ds.datom) -> datom.e)
       |> List.filter (fun eid ->
-        (not require_tag)
-        || (entity_is_instance_of db eid "logseq.class/Tag"
-            && tag_available_for_completion db eid))
+        not (page_is_hidden db eid)
+        && (not require_tag || (entity_is_instance_of db eid "logseq.class/Tag"
+             && tag_available_for_completion db eid)))
     in
+    (* Prefer an unqualified page when a namespace also has this leaf name. *)
+    let matches = if require_tag then matches else
+      match List.filter (fun eid -> namespace_parent db eid = None) matches with
+      | [] -> matches
+      | roots -> roots in
     match matches with
     | [ eid ] -> uuid_for_eid db eid
     | _ -> None)
@@ -757,13 +883,17 @@ let normalize_title_text create_tag db uuid title =
       , entity_summaries (fun value -> Ok value) db eid "block/tags" )
     | None -> ([], [])
   in
+  let live = function
+    | Some uuid as found when Option.exists (fun eid -> not (recycled db eid))
+        (Ds.entid db "block/uuid" (Ds.Uuid uuid)) -> found
+    | _ -> None in
   Ref_text.to_ids
     (fun name ->
-      match known_title (refs @ tags) name with
+      match live (known_title (refs @ tags) name) with
       | Some uuid -> Some uuid
       | None -> unique_named_uuid false db name)
     (fun name ->
-      match known_title tags name with
+      match live (known_title tags name) with
       | Some uuid -> Some uuid
       | None ->
         (match unique_named_uuid true db name with

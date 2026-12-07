@@ -77,6 +77,7 @@ let search_hit input =
       { Model.hit_uuid; hit_title; hit_journal_day = int_member "journalDay" fields;
         breadcrumb = breadcrumb fields;
         breadcrumbs;
+        hit_tags = List.filter_map sidebar_page (list_member "tags" fields);
         is_page = bool_member "isPage" fields }
   | _ -> None
 
@@ -256,6 +257,7 @@ let rec outline_row_from_block youtube_target_url opens_as_page depth
           List.mem key ["discussionKind"; "reactions"; "commentThreads"; "pdfAnnotation"; "imageDimensions"; "isTask"]) fields));
         row_task_dates_json = (match List.assoc_opt "taskDates" fields with Some (`Assoc _ as value) -> Yojson.Basic.to_string value | _ -> "");
         row_list_number = int_member "listNumber" fields;
+        row_list_marker = string_member "listMarker" fields;
         row_is_embed = bool_member "isEmbed" fields;
         row_embed_source_uuid = string_member "embedSourceUuid" fields;
         row_embed_children = filter_map_option (fun child ->

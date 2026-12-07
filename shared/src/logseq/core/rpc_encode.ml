@@ -194,6 +194,7 @@ let search_hit_json ?(summary_json = summary_json) (hit : Search_index.indexed_s
         | Some page -> summary_json page
         | None -> `Null )
     ; ("breadcrumbs", `List (List.map summary_json hit.breadcrumbs))
+    ; ("tags", `List (List.map summary_json hit.tags))
     ]
 
 let outliner_row_json youtube_target_url serialize_block
@@ -305,9 +306,24 @@ let structural_outliner_delta anchored before_context before_state
   List.iter
     (fun (block : Model.block) -> Hashtbl.replace after_uuids block.uuid ())
     after_context.Outliner.blocks;
+  (* An item's marker can change even when its block and row are unchanged. *)
+  let renumbered = Hashtbl.create 8 in
+  (match before_context.db, after_context.db with
+   | Some before, Some after when before != after
+       && (Graph_read.has_numbered_lists before || Graph_read.has_numbered_lists after) ->
+     let before_marker = Graph_read.numbered_list_markers before in
+     let after_marker = Graph_read.numbered_list_markers after in
+     let marker db marker uuid =
+       Option.bind (Datascript.entid db "block/uuid" (Datascript.Uuid uuid)) marker in
+     List.iter (fun (row : Outliner.outliner_row) ->
+       let uuid = row.block.uuid in
+       if Hashtbl.mem before_uuids uuid && marker before before_marker uuid <> marker after after_marker uuid then
+         Hashtbl.add renumbered uuid ()) after_rows
+   | _ -> ());
   let blocks =
     List.filter
       (fun (block : Model.block) ->
+        Hashtbl.mem renumbered block.uuid ||
         match Hashtbl.find_opt before_uuids block.uuid with
         | Some prev -> prev != block && prev <> block
         | None -> true)
@@ -463,8 +479,8 @@ let outliner_command_json (command : Effects.outliner_platform_command) =
     | Effects.Set_clipboard_images (graph, images) ->
       ("setClipboardImages", "imageClipboard", `Assoc [
         "graphId", `String graph;
-        "images", `List (List.map (fun (uuid, kind) ->
-          `Assoc ["uuid", `String uuid; "assetType", `String kind]) images);
+        "images", `List (List.map (fun (uuid, kind, numbered) ->
+          `Assoc ["uuid", `String uuid; "assetType", `String kind; "numbered", `Bool numbered]) images);
       ])
     | Effects.Set_clipboard_text text ->
       ("setClipboardText", "text", `String text)

@@ -47,7 +47,10 @@ type sidebar_page =
   ; page_journal_day : int option
   }
 
-type node_deletion = PageToDelete of sidebar_page | BlockToDelete of sidebar_page
+type node_deletion =
+  | PageToDelete of sidebar_page
+  | BlockToDelete of sidebar_page
+  | PageDeletionWarning of string
 
 type tasks_tab = TasksToday | TasksUpcoming | TasksAll
 type push_preferences = { enabled : bool; comments : bool; reactions : bool }
@@ -159,6 +162,7 @@ type search_hit =
   ; hit_journal_day : int option
   ; breadcrumb : string
   ; breadcrumbs : sidebar_page list
+  ; hit_tags : sidebar_page list
   ; is_page : bool
   }
 
@@ -170,6 +174,7 @@ type outline_row =
   ; row_metadata_json : string
   ; row_task_dates_json : string
   ; row_list_number : int option
+  ; row_list_marker : string option
   ; row_display_type : string option
   ; row_is_embed : bool
   ; row_embed_source_uuid : string option
@@ -603,6 +608,7 @@ type logseq_action =
   | PasteOutlinerText of string * string * int
   | ChangeOutlinerText of string * string * int
   | ComposeOutlinerText of string * string * int
+  | StartNumberedList of string * string * int
   | ReturnOutlinerEditor of string * string * int
   | BackspaceOutlinerEditor of string * string * int
   | MoveOutlinerCaret of string * int
@@ -1650,15 +1656,21 @@ let active_page (current : logseq_model) =
     current.selected_page
   | None -> None
 
-let node_permission (current : logseq_model) uuid permission =
+let node_capability (current : logseq_model) uuid capability =
   let raw = match List.find_opt (fun (route : node_projection) -> route.node_uuid = uuid) current.node_routes with
     | Some route -> route.node_properties_json
     | None -> if Option.fold ~none:false ~some:(fun (page : sidebar_page) -> page.uuid = uuid) current.selected_page
       then current.properties_json else "" in
   match (try Yojson.Basic.from_string raw with _ -> `Null) with
   | `Assoc fields when List.assoc_opt "ownerUuid" fields = Some (`String uuid) ->
-    List.assoc_opt permission fields <> Some (`Bool false)
-  | _ -> true
+    List.assoc_opt capability fields
+  | _ -> None
+
+let node_permission current uuid permission =
+  node_capability current uuid permission <> Some (`Bool false)
+
+let page_has_children current uuid =
+  node_capability current uuid "hasChildPages" = Some (`Bool true)
 
 let active_delete_target (current : logseq_model) =
   let path = if current.search_open then current.search_navigation_path else current.app_navigation_path in
@@ -2698,6 +2710,14 @@ let rec update (current : logseq_model) action =
       (match input with
        | ComposeOutlinerText _ -> ComposeOutlinerTextEffect (id, uuid, title, caret)
        | _ -> ChangeOutlinerTextEffect (id, uuid, title, caret))
+  | StartNumberedList (uuid, title, caret) ->
+    let width = String.length Outliner_state.number_prefix in
+    if caret < width || not (String.starts_with ~prefix:Outliner_state.number_prefix title) then current
+    else
+      let updated = update_editing current uuid (String.sub title width (String.length title - width)) (caret - width) in
+      enqueue_effect updated (EditorOutlinerEventEffect (updated.next_effect_id,
+        Yojson.Basic.to_string (`Assoc ["type", `String "startNumberedList"; "uuid", `String uuid;
+          "title", `String title; "caretUTF16Offset", `Int caret])))
   | ReturnOutlinerEditor (uuid, title, caret) ->
     let updated = update_editing current uuid title caret in
     let id = updated.next_effect_id in
@@ -2978,6 +2998,19 @@ let rec update (current : logseq_model) action =
          else resolve_failed_effect current eff message
        in
        let resolved_current = match eff with
+         | DeletePageEffect (_, uuid) ->
+           let path = if current.search_open then current.search_navigation_path
+             else current.app_navigation_path in
+           let viewing_page = match last_opt path with
+             | Some route -> navigation_route_uuid route = uuid
+             | None -> Option.exists (fun (page : sidebar_page) -> page.uuid = uuid) current.selected_page in
+           if not viewing_page then resolved_current
+           else if not succeeded then
+             {resolved_current with pending_node_deletion = Some (PageDeletionWarning message)}
+           else (match last_opt path with
+             | None -> enqueue_effect resolved_current (ClearSelectedPageEffect resolved_current.next_effect_id)
+             | Some _ when current.search_open -> back_search_navigation resolved_current 1
+             | Some _ -> back_app_navigation resolved_current 1)
          | PushPreferenceEffect (_, preferences) ->
            if succeeded then {resolved_current with push_preferences = preferences; push_error = None}
            else {resolved_current with push_error = Some message}
@@ -3624,6 +3657,12 @@ let rec update (current : logseq_model) action =
      | None -> current)
   | RequestDeleteActiveNode ->
     (match active_delete_target current with
+     | Some (PageToDelete page) when List.exists (function
+         | DeletePageEffect (_, uuid) -> uuid = page.uuid | _ -> false)
+         (current.pending_effects @ current.in_flight_effects) -> current
+     | Some (PageToDelete page) when page_has_children current page.uuid ->
+       {current with connection_menu_open = false; pending_node_deletion =
+         Some (PageDeletionWarning "This page has child pages. Move or delete them first.")}
      | Some target -> {current with connection_menu_open = false; pending_node_deletion = Some target}
      | None -> current)
   | CancelDeleteActiveNode ->
@@ -3635,27 +3674,8 @@ let rec update (current : logseq_model) action =
      | Some (BlockToDelete block), Some (BlockToDelete active), Some cursor when block.uuid = active.uuid ->
        enqueue_effect updated (DeleteBlockEffect (updated.next_effect_id, block.uuid, cursor))
      | Some (PageToDelete page), Some (PageToDelete active), _ when page.uuid = active.uuid ->
-       let delete_id = updated.next_effect_id in
-       let deleting =
-         enqueue_effect updated (DeletePageEffect (delete_id, page.uuid))
-       in
-       if deleting.search_open && deleting.search_navigation_path <> [] then begin
-         let path = deleting.search_navigation_path in
-         let route = List.nth path (List.length path - 1) in
-         let closed = {deleting with search_navigation_path = pop_route path} in
-         enqueue_effect closed (CloseSearchNodeEffect (closed.next_effect_id, navigation_route_uuid route))
-       end
-       else if deleting.app_navigation_path = [] then
-         let clear_id = deleting.next_effect_id in
-         enqueue_effect deleting (ClearSelectedPageEffect clear_id)
-       else begin
-         let path = deleting.app_navigation_path in
-         let route = List.nth path (List.length path - 1) in
-         let closed = { deleting with app_navigation_path = pop_route path } in
-         let close_id = closed.next_effect_id in
-         enqueue_effect closed
-           (CloseAppNodeEffect (close_id, navigation_route_uuid route))
-       end
+       if page_has_children current page.uuid then update updated RequestDeleteActiveNode
+       else enqueue_effect updated (DeletePageEffect (updated.next_effect_id, page.uuid))
      | _ -> updated)
   | OpenJournalCalendar -> enqueue_effect current (PresentJournalCalendarEffect current.next_effect_id)
   | OpenSettings ->

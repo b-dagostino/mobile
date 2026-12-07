@@ -348,6 +348,28 @@ let page_entity db eid =
   || (match Db.datoms db Ds.Eavt ~e:eid ~a:"block/journal-day" () with
       | seq -> Seq.uncons seq <> None)
 
+let unlink_deleted_page db eid uuid =
+  let plain title = Ok title in
+  match Graph_read.entity_summary plain db eid with
+  | None -> []
+  | Some page ->
+    let ancestors = Graph_read.namespace_breadcrumbs plain db eid in
+    let label = String.concat "/" (List.map (fun (part : Cache_model.entity_summary) ->
+      part.title) (ancestors @ [page])) in
+    Datascript_value.datoms_by_ref db Ds.Aevt "block/refs" eid
+    |> Seq.filter_map (fun (datom : Ds.datom) ->
+      let source = datom.e in
+      if source = eid || has_ref db source "block/page" eid
+         || List.mem (Graph_read.display_type_for_eid db source) [Some "code"; Some "math"] then None
+      else
+        Option.bind (Graph_read.string_value (Graph_read.value db source "block/title")) (fun title ->
+          let unlinked = Ref_text.unlink uuid label title in
+          if title = unlinked then None else
+            let source = Ds.Entity_id source in
+            Some [Ds.Add (source, "block/title", Ds.String unlinked);
+                  Ds.Retract (source, "block/refs", Some datom.v)]))
+    |> List.of_seq |> List.concat
+
 let would_create_cycle db moving_eid parent_eid =
   List.exists (fun eid -> eid = parent_eid) (subtree db [ moving_eid ])
 
@@ -401,6 +423,50 @@ let property_txs db uuid attr value =
       Ds.RetractAttr (reference, attr) :: List.map (fun value ->
         Ds.Add (reference, attr, datascript_value value)) values
     | _, value -> [property_tx uuid attr value]
+
+let list_type_writer db ~now ~fresh_uuid =
+  let attr = Graph_read.list_type_attr in
+  let values = Hashtbl.create 2 in
+  let label_value label =
+    let property = Ds.entid db "db/ident" (Ds.Keyword attr) in
+    let existing = Option.bind property (fun property ->
+      Datascript_value.datoms_by_ref db Ds.Aevt "logseq.property/created-from-property" property
+      |> Seq.find_map (fun (d : Ds.datom) ->
+           if Graph_read.has_ref db d.e "block/parent" property
+              && Graph_read.string_value (Graph_read.value db d.e "block/title") = Some label
+           then Graph_read.uuid_for_eid db d.e else None)) in
+    match existing with
+    | Some uuid -> uuid, []
+    | None ->
+      let uuid = fresh_uuid () in
+      let owner_uuid = Option.get (Option.bind property (Graph_read.uuid_for_eid db)) in
+      uuid, [Ops.Create_property_value {uuid; owner_uuid; property_ident = attr;
+        content = Ops.String_value label; created_at = now}] in
+  fun ~uuid desired ->
+    let id = Ds.entid db "block/uuid" (Ds.Uuid uuid) in
+    if Option.bind id (Graph_read.list_type db) = desired then []
+    else
+      let expected = Option.bind id (fun id ->
+        Option.map (fun raw ->
+          match Datascript_value.ref_eid db attr raw with
+          | Some value ->
+            (match Graph_read.uuid_for_eid db value, Graph_read.value db value "db/ident" with
+             | Some value_uuid, _ -> Ops.Ref_uuid value_uuid
+             | None, Some (Ds.Keyword ident) -> Ops.Ref_ident ident
+             | _ -> invalid_arg "Missing list type reference")
+          | None -> Result.get_ok (Ops.semantic_value_from_datascript raw))
+          (Graph_read.value db id attr)) in
+      let write value = Ops.Set_property {uuid; attr; expected; value} in
+      match desired with
+      | None -> [write None]
+      | Some label ->
+        let value_uuid, create = match Hashtbl.find_opt values label with
+          | Some value_uuid -> value_uuid, []
+          | None ->
+            let value_uuid, create = label_value label in
+            Hashtbl.add values label value_uuid;
+            value_uuid, create in
+        create @ [write (Some (Ops.Ref_uuid value_uuid))]
 
 let property_value_attrs db (value : Ops.pending_property_value) =
   let owner = lookup value.owner_uuid in
@@ -745,8 +811,7 @@ let rec compile_with_literals literal_blocks updated_at db (intent : Ops.pending
         || Ds.entid db "block/uuid" (Ds.Uuid child.uuid) <> None)
     then Error "asset transcript identity or location is invalid"
     else
-      Ok
-        ([
+      let tx = [
           entity_tx
             (match existing with Some _ -> lookup value.uuid | None -> Ds.Temp_id ("pending/" ^ value.uuid))
             ([ ("block/uuid", Ds.One_value (Ds.Uuid value.uuid))
@@ -787,7 +852,18 @@ let rec compile_with_literals literal_blocks updated_at db (intent : Ops.pending
           | None -> []
           | Some child -> insert_tx db
               { Outliner.uuid = child.uuid; title = child.title; page_uuid = child.page_uuid;
-                parent_uuid = child.parent_uuid; order = child.order } child.created_at))
+                parent_uuid = child.parent_uuid; order = child.order } child.created_at) in
+      (match value.numbering with
+       | None -> Ok tx
+       | Some style ->
+         let desired, fresh_uuid = match style with
+           | `Bullet -> None, (fun () -> assert false)
+           | `Numbered uuid -> Some "number", (fun () -> uuid) in
+         let projected = Ds.db_with tx db in
+         let changes = list_type_writer projected ~now:value.created_at ~fresh_uuid ~uuid:value.uuid desired in
+         if changes = [] then Ok tx
+         else Result.map (fun styling -> tx @ styling)
+           (compile_with_literals literal_blocks updated_at projected (Ops.Atomic changes)))
   | Ops.Move_block value ->
     (match
        ( Ds.entid db "block/uuid" (Ds.Uuid value.uuid)
@@ -872,7 +948,7 @@ let rec compile_with_literals literal_blocks updated_at db (intent : Ops.pending
         | title :: rest ->
           let existing = Ds.Db.datoms db Ds.Avet ~a:"block/name" ~v:(Ds.String (Node_title.name title)) ()
             |> Seq.filter (fun (d : Ds.datom) -> not (Graph_read.page_is_hidden db d.e)
-              && Graph_read.ref_eids db d.e "block/parent" = Option.to_list parent)
+              && Graph_read.namespace_parent db d.e = parent)
             |> List.of_seq in
           match existing with
           | [d] -> create db (Some d.Ds.e) reversed rest
@@ -1075,6 +1151,8 @@ let rec compile_with_literals literal_blocks updated_at db (intent : Ops.pending
        else if
          not (Node_title.can_delete ~now:value.deleted_at db page_eid)
        then Error "Protected page cannot be deleted"
+       else if not (Seq.is_empty (Graph_read.namespace_children db page_eid)) then
+         Error "This page has child pages. Move or delete them first."
        else
          let parent =
            match one_value db reference "block/parent" with
@@ -1114,7 +1192,8 @@ let rec compile_with_literals literal_blocks updated_at db (intent : Ops.pending
                 ]
                 @ parent
                 @ order);
-           ] @ (subtree db [page_eid] |> List.concat_map (fun target ->
+           ] @ unlink_deleted_page db page_eid value.page_uuid
+           @ (subtree db [page_eid] |> List.concat_map (fun target ->
              List.concat_map (fun (attr, (spec : Ds.schema_attr)) ->
                if spec.value_type <> Some Ds.RefType || not
                  (String.starts_with ~prefix:"user.property/" attr
@@ -1210,6 +1289,11 @@ let rec satisfied db (intent : Ops.pending_intent) =
                  ("checksum", Ops.String_value value.asset_checksum)
                ; ("type", Ops.String_value value.asset_type)
                ]))
+    && (match value.numbering with
+        | None -> true
+        | Some style ->
+          let actual = Option.bind (Ds.entid db "block/uuid" (Ds.Uuid value.uuid)) (Graph_read.list_type db) in
+          actual = (match style with `Bullet -> None | `Numbered _ -> Some "number"))
     && (match value.transcript with None -> true | Some child -> satisfied db (Ops.Insert_block child))
   | Ops.Move_block value ->
     block_location_matches db value.uuid value.page_uuid

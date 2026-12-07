@@ -1501,12 +1501,7 @@ let set_journal_title_format session fields =
   | Error message -> Rpc.failure "date_format_failed" message
 
 let select_page session payload =
-  match
-    ( payload
-    , match (host session).Types.graph_sidebar_pages with
-      | Some load -> load ()
-      | None -> None )
-  with
+  match payload, So.load_sidebar_pages session with
   | Some uuid, Some pages ->
     (match
        List.find_opt
@@ -1515,8 +1510,9 @@ let select_page session payload =
      with
      | Some page ->
        clear_node_navigation session;
-       let _, zoom = So.sidebar_node_destination session page in
+       let destination, zoom = So.sidebar_node_destination session page in
        set_sidebar_page session page ~zoom;
+       So.record_page_visit ~sidebar:pages session destination.uuid;
        snapshot_visible session
      | None ->
        Rpc.failure "unknown_page" "The selected page is not available")
@@ -1554,6 +1550,7 @@ let open_node_with_route ~replace session fields =
        let open_route () =
          if replace then clear_node_navigation session;
          push_node_route session route;
+         So.record_page_visit session page.uuid;
          snapshot_visible session in
        if replace then after_finishing_outliner_edit session open_route
        else open_route ()
@@ -2542,14 +2539,19 @@ let rec dispatch session action payload =
            let* assets = match List.assoc_opt "assets" fields with
              | Some (`List (_ :: _ as assets)) -> Ok assets
              | _ -> Error "Image paste requires at least one image" in
-           let* assets = List.fold_left (fun result asset ->
+           let numbering = match List.assoc_opt "numbering" fields with Some (`List values) -> values | _ -> [] in
+           let* assets = List.fold_left (fun result (index, asset) ->
              let* prepared = result in
              match asset with
              | `Assoc fields ->
                (match Rpc.asset_metadata fields with
                 | Error (_, message) -> Error message
-                | Ok _ -> Ok (`Assoc (("targetBlockId", `String uuid) :: List.remove_assoc "targetBlockId" fields) :: prepared))
-             | _ -> Error "Invalid pasted image metadata") (Ok []) assets in
+                | Ok _ ->
+                  let style = match List.nth_opt numbering index with
+                    | Some (`Bool _ as numbered) -> ["copiedNumbered", numbered] | _ -> [] in
+                  let fields = List.remove_assoc "copiedNumbered" (List.remove_assoc "targetBlockId" fields) in
+                  Ok (`Assoc (("targetBlockId", `String uuid) :: style @ fields) :: prepared))
+             | _ -> Error "Invalid pasted image metadata") (Ok []) (List.mapi (fun index asset -> index, asset) assets) in
            Ok (title, caret, List.rev assets) in
          (match prepared with
           | Error message -> Rpc.failure "invalid_image_paste" message
@@ -3013,6 +3015,7 @@ let rec dispatch session action payload =
       (fun () ->
         if (state session).config <> None then
           restore_semantic_queue session;
+        refresh_retained_search session;
         snapshot_visible session)
   | "unlockGraph" ->
     (match (s.config, h.Types.unlock_graph, payload) with
@@ -3190,7 +3193,14 @@ let rec dispatch session action payload =
           && Graph_read.value db eid "logseq.property/deleted-at" = None) in
     Rpc.add_asset ~prepare_file:h.import_asset_file ~can_replace_target ~order_after_target
       payload s.model now_ms target prepare_view
-      (fun order block -> Pump.asset_datoms_operation ?order session block Ops.Applied)
+      (fun order block ->
+        Pump.asset_datoms_operation ?order session block Ops.Applied |> Result.map
+          (fun (operation : Ops.pending_operation) ->
+            match operation.intent, asset_field "copiedNumbered" with
+            | Ops.Create_asset asset, Some (`Bool numbered) ->
+              let numbering = Some (if numbered then `Numbered (fresh_squuid ()) else `Bullet) in
+              {operation with intent = Ops.Create_asset {asset with numbering}}
+            | _ -> operation))
       stage
   | "addChildBlock" ->
     Rpc.add_child_block payload s.model now_ms

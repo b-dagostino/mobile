@@ -85,6 +85,12 @@ let search_result_row model_source hit_source send : t =
                ~style_class:"search-match line-clamp-3"
                ~accessibility_identifier:("search.result.title." ^ hit.hit_uuid)
                [];
+             if_ ~test:(Signal.map (fun (hit : Model.search_hit) -> hit.hit_tags <> []) hit_source)
+               (text ~value:(reactive (Signal.map (fun (hit : Model.search_hit) ->
+                  String.concat "  " (List.map (fun (tag : Model.sidebar_page) -> "#" ^ tag.title)
+                    hit.hit_tags)) hit_source))
+                  ~style_class:"caption single-line" ~foreground:"muted-foreground"
+                  ~accessibility_identifier:("search.result.tags." ^ hit.hit_uuid) []);
            ];
        ]
    in
@@ -150,8 +156,8 @@ let search_result_list model_source send : t =
          | _ -> ())
        [search_result_entries model_source send])
 
-let search_screen model_source send : t =
-  column ~grow:1.0 ~accessibility_identifier:"screen.search"
+let search_screen ?cross model_source send : t =
+  column ~grow:1.0 ?cross ~accessibility_identifier:"screen.search"
     [
       if_
         ~test:(Signal.map View_base.search_empty_state_present_
@@ -838,13 +844,13 @@ let active_overflow_menu model_source send : t =
             ~on_press:(press send Model.ShareActivePage)
             []);
        keyed_dropdown_menu_item ~source:(own (Signal.map (fun model -> Option.to_list (Model.active_delete_target model)) model_source))
-         ~key:(function Model.BlockToDelete _ -> `Block | Model.PageToDelete _ -> `Page) ~cmp:compare
+         ~key:(function Model.BlockToDelete _ -> `Block | _ -> `Page) ~cmp:compare
          ~mount:(fun source -> match Signal.sample source with
          | Model.BlockToDelete _ ->
            dropdown_menu_item ~text:(View_base.tr (Signal.sample model_source) "Delete block") ~variant:`destructive
              ~accessibility_identifier:"button.block.delete" ?icon:(item_icon "toolbar-delete")
              ~on_press:(press send Model.RequestDeleteActiveNode) []
-         | Model.PageToDelete _ ->
+         | Model.PageToDelete _ | Model.PageDeletionWarning _ ->
            dropdown_menu_item ~text:(View_base.tr (Signal.sample model_source) "Delete") ~variant:`destructive
              ~accessibility_identifier:"button.page.delete" ?icon:(item_icon "toolbar-delete")
              ~on_press:(press send Model.RequestDeleteActiveNode) []);
@@ -1022,8 +1028,8 @@ let native_search_view ?base (_context : Lui_ui.ui_context) model_source send :
              ~test:
                (Signal.map View_base.kotlin_search_root_visible_
                   shell_model)
-             (column ~grow:1.0 ~background:"background"
-                [ search_screen shell_model send ]);
+             (column ~grow:1.0 ~cross:`stretch ~background:"background"
+                [ search_screen ~cross:`stretch shell_model send ]);
            native_node_stack context model_source
              ~source:(Signal.map View_base.search_node_routes shell_model) send;
          ])
@@ -1319,10 +1325,10 @@ let application_main_content (context : Lui_ui.ui_context) model_source
           (View_graphs.graph_password_sheet context shell_model send);
         if_
           ~test:(Signal.map View_base.node_deletion_pending_ shell_model)
-          (View_settings.page_delete_dialog shell_model context send);
+          (View_settings.page_delete_dialog shell_model send);
         if_
           ~test:(Signal.map View_base.sign_out_pending_ shell_model)
-          (View_settings.sign_out_dialog shell_model context send);
+          (View_settings.sign_out_dialog shell_model send);
         if_
           ~test:(Signal.map View_base.model_sync_details_open_
                    shell_model)
@@ -1364,10 +1370,10 @@ let application_main_content (context : Lui_ui.ui_context) model_source
           (View_graphs.graph_password_sheet context model_source send);
         if_
           ~test:(Signal.map View_base.node_deletion_pending_ model_source)
-          (View_settings.page_delete_dialog model_source context send);
+          (View_settings.page_delete_dialog model_source send);
         if_
           ~test:(Signal.map View_base.sign_out_pending_ model_source)
-          (View_settings.sign_out_dialog model_source context send);
+          (View_settings.sign_out_dialog model_source send);
         if_
           ~test:(Signal.map View_base.model_sync_details_open_
                    model_source)
